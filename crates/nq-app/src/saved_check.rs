@@ -10,10 +10,19 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::saved_check_rows::{Cell, MAX_CAPTURE_COLUMNS, MAX_CAPTURE_ROWS, SelectedRows};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+
+/// Explicit opt-in to bounded selected-row custody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowEvidenceMode {
+    /// Complete selected rows, bounded by fixed v1 caps.
+    #[serde(rename = "selected_rows_v1")]
+    SelectedRowsV1,
+}
 
 /// Supported read-only saved-check predicates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +65,9 @@ pub struct SavedCheckDefinition {
     pub column: Option<String>,
     /// Optional explanation retained with the definition.
     pub description: Option<String>,
+    /// Omitted by default, preserving existing canonical definitions and digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_evidence: Option<RowEvidenceMode>,
 }
 
 /// Append-only declaration of an expected scoped disturbance.
@@ -202,6 +214,28 @@ pub fn evaluate_read_only_at(
     observed_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<SavedCheckOutcome> {
+    Ok(evaluate_read_only_with_rows_at(definition, target, observed_at, now)?.0)
+}
+
+/// Read once, returning complete selected rows only for an opted-in settled result.
+pub fn evaluate_read_only_with_rows_at(
+    definition: &SavedCheckDefinition,
+    target: &std::path::Path,
+    observed_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(SavedCheckOutcome, Option<SelectedRows>)> {
+    let mut captured = None;
+    let outcome = evaluate_read_only_inner(definition, target, observed_at, now, &mut captured)?;
+    Ok((outcome, captured))
+}
+
+fn evaluate_read_only_inner(
+    definition: &SavedCheckDefinition,
+    target: &std::path::Path,
+    observed_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    captured: &mut Option<SelectedRows>,
+) -> Result<SavedCheckOutcome> {
     definition.validate()?;
     if now < observed_at
         || now.signed_duration_since(observed_at)
@@ -259,6 +293,18 @@ pub fn evaluate_read_only_at(
         .iter()
         .map(|v| v.to_string())
         .collect::<Vec<_>>();
+    let mut selected = if definition.row_evidence.is_some() {
+        if columns.len() > MAX_CAPTURE_COLUMNS {
+            return Ok(SavedCheckOutcome::Refused("row_evidence_column_limit"));
+        }
+        let payload = SelectedRows::new(columns.clone());
+        if payload.document().is_err() {
+            return Ok(SavedCheckOutcome::Refused("row_evidence_byte_limit"));
+        }
+        Some(payload)
+    } else {
+        None
+    };
     let threshold_index = match (&definition.mode, definition.column.as_deref()) {
         (SavedCheckMode::Threshold, Some(column)) => {
             match columns.iter().position(|name| name == column) {
@@ -289,10 +335,24 @@ pub fn evaluate_read_only_at(
                 ));
             }
         };
+        if selected.is_some()
+            && !row
+                .as_ref()
+                .column_names()
+                .iter()
+                .copied()
+                .eq(columns.iter().map(String::as_str))
+        {
+            return Ok(SavedCheckOutcome::Refused("row_evidence_schema_changed"));
+        }
         count += 1;
+        if selected.is_some() && count > MAX_CAPTURE_ROWS {
+            return Ok(SavedCheckOutcome::Refused("row_evidence_row_limit"));
+        }
         if count > MAX_RESULT_ROWS {
             return Ok(SavedCheckOutcome::Refused("result_row_limit"));
         }
+        let mut selected_row = Vec::new();
         for index in 0..columns.len() {
             let value = row.get_ref(index);
             let Ok(value) = value else {
@@ -306,6 +366,18 @@ pub fn evaluate_read_only_at(
             });
             if bytes > MAX_RESULT_BYTES {
                 return Ok(SavedCheckOutcome::Refused("result_byte_limit"));
+            }
+            if selected.is_some() {
+                let Ok(cell) = Cell::from_sqlite(value) else {
+                    return Ok(SavedCheckOutcome::Refused("row_evidence_unsupported_value"));
+                };
+                selected_row.push(cell);
+            }
+        }
+        if let Some(payload) = &mut selected {
+            payload.rows.push(selected_row);
+            if payload.document().is_err() {
+                return Ok(SavedCheckOutcome::Refused("row_evidence_byte_limit"));
             }
         }
         if let (Some(index), Some(threshold)) = (threshold_index, definition.threshold) {
@@ -321,9 +393,20 @@ pub fn evaluate_read_only_at(
             }
         }
     }
+    drop(rows);
+    if selected.is_some()
+        && !statement
+            .column_names()
+            .iter()
+            .copied()
+            .eq(columns.iter().map(String::as_str))
+    {
+        return Ok(SavedCheckOutcome::Refused("row_evidence_schema_changed"));
+    }
     if timed_out.load(Ordering::Relaxed) {
         return Ok(SavedCheckOutcome::Refused("execution_time_limit"));
     }
+    *captured = selected;
     Ok(match definition.mode {
         SavedCheckMode::NonEmpty => {
             if count > 0 {
@@ -430,6 +513,31 @@ impl MaintenanceDeclaration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_row_evidence_is_explicit_and_default_definition_bytes_stay_unchanged() {
+        let original = serde_json::json!({
+            "schema":"nq.saved-check-definition/v1", "reference":"observer.tuple",
+            "source_identity":"monitor:ordinary-observer", "currentness_seconds":60,
+            "name":"Observer tuple", "sql_text":"SELECT * FROM latest", "mode":"empty",
+            "threshold":null, "column":null, "description":null
+        });
+        let legacy: SavedCheckDefinition = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), original);
+        assert_eq!(
+            nq_store::CanonicalDocument::from_serializable(&legacy)
+                .unwrap()
+                .digest(),
+            "sha256:28f5ed526b1e08cbb13dee07f469c9d43e42ac4b9731c51a2bd9e4c1f7b88a37"
+        );
+        let mut requested = original;
+        requested["row_evidence"] = serde_json::json!("selected_rows_v1");
+        let captured: SavedCheckDefinition = serde_json::from_value(requested.clone())
+            .expect("explicit bounded selected-row custody must be supported");
+        captured.validate().unwrap();
+        assert_eq!(serde_json::to_value(&captured).unwrap(), requested);
+    }
+
     #[test]
     fn threshold_requires_complete_material_and_read_only_sql() {
         let mut c = SavedCheckDefinition {
@@ -443,6 +551,7 @@ mod tests {
             threshold: Some(1.0),
             column: Some("free_bytes".into()),
             description: None,
+            row_evidence: None,
         };
         assert!(c.validate().is_ok());
         c.column = None;
@@ -576,6 +685,7 @@ mod tests {
             threshold: None,
             column: None,
             description: None,
+            row_evidence: None,
         };
         let now = DateTime::parse_from_rfc3339("2026-09-14T00:00:02Z")
             .unwrap()
@@ -650,6 +760,7 @@ mod tests {
             threshold,
             column: column.map(str::to_owned),
             description: None,
+            row_evidence: None,
         };
         let now = Utc::now();
         evaluate_read_only_at(&definition, &path, now, now).unwrap()
@@ -814,6 +925,7 @@ mod tests {
             threshold: None,
             column: None,
             description: None,
+            row_evidence: None,
         };
         let now = Utc::now();
         assert_eq!(

@@ -483,6 +483,7 @@ fn validate_saved_check_history(store: &Store) -> Result<(usize, usize)> {
                                 })
                                 .context("saved-check claim lacks explicit binding")?;
                             crate::cli::validate_retained_saved_check_event(
+                                id,
                                 &definition.stable_reference,
                                 &typed,
                                 digest.as_str(),
@@ -518,6 +519,7 @@ fn validate_saved_check_history(store: &Store) -> Result<(usize, usize)> {
                                 );
                             }
                             crate::cli::validate_retained_saved_check_event(
+                                id,
                                 &definition.stable_reference,
                                 &typed,
                                 digest.as_str(),
@@ -2577,6 +2579,83 @@ mod tests {
             .expect("drop fixture trigger");
         connection.execute("UPDATE saved_check_events SET detail_json = ?1 WHERE definition_id = 'fixture-check' AND outcome = 'passed'", [canonical(&serde_json::json!({"binding":{"wrong":"binding"},"read_attempted_at":"2026-09-14T00:00:02Z","refusal_reason":null})).as_bytes()]).expect("substitute terminal detail");
         connection.execute_batch(&trigger).expect("restore trigger");
+        drop(connection);
+        reseal_after_database_change(&archive);
+        assert!(verify_archive(&archive).is_err());
+    }
+
+    #[test]
+    fn archive_refuses_coherent_saved_check_row_binding_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = valid_archive(dir.path());
+        let database = archive.join("db/nq.db");
+        let mut store = Store::open(&database).unwrap();
+        let definition = canonical(&serde_json::json!({"schema":"nq.saved-check-definition/v1",
+            "reference":"captured.check","source_identity":"fixture","currentness_seconds":60,
+            "name":"Captured rows","sql_text":"SELECT 1 AS v","mode":"empty","threshold":null,
+            "column":null,"description":null,"row_evidence":"selected_rows_v1"}));
+        let digest = definition.digest().to_owned();
+        store
+            .install_saved_check(&nq_store::SavedCheckDefinitionInput {
+                definition_id: "captured-check".into(),
+                stable_reference: "captured.check".into(),
+                definition_digest: digest.clone(),
+                definition,
+                installed_at: "2026-09-14T00:00:00Z".into(),
+            })
+            .unwrap();
+        let binding = serde_json::json!({"definition_digest":digest,"target_reference":"/original/source.sqlite",
+            "source_identity":"fixture","currentness_seconds":60,"source_observed_at_assertion":"2026-09-14T00:00:00Z"});
+        store
+            .claim_saved_check_evaluation(
+                "captured-check",
+                "captured-evaluation",
+                "2026-09-14T00:00:01Z",
+                &canonical(&serde_json::json!({"binding":binding})),
+            )
+            .unwrap();
+        let mut rows = crate::saved_check_rows::SelectedRows::new(vec!["v".into()]);
+        rows.rows
+            .push(vec![crate::saved_check_rows::Cell::Integer("1".into())]);
+        let evidence = crate::saved_check_rows::retain(
+            rows,
+            "captured-evaluation",
+            &binding,
+            "2026-09-14T00:00:02Z",
+            "passed",
+        )
+        .unwrap();
+        let mut detail = serde_json::json!({"binding":binding,"read_attempted_at":"2026-09-14T00:00:02Z","refusal_reason":null,"row_evidence":evidence});
+        store
+            .append_saved_check_event(&nq_store::SavedCheckEventInput {
+                definition_id: "captured-check".into(),
+                event_number: 0,
+                occurred_at: "2026-09-14T00:00:02Z".into(),
+                outcome: "passed".into(),
+                detail: canonical(&detail),
+                evaluation_id: Some("captured-evaluation".into()),
+            })
+            .unwrap();
+        drop(store);
+        reseal_after_database_change(&archive);
+        verify_archive(&archive).expect("complete captured rows verify before substitution");
+        detail["binding"]["target_reference"] = serde_json::json!("/different/source.sqlite");
+        detail["binding"]["source_observed_at_assertion"] =
+            serde_json::json!("2026-09-14T00:00:01Z");
+        detail["row_evidence"]["binding"] = detail["binding"].clone();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let trigger: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='immutable_saved_check_events_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute_batch("DROP TRIGGER immutable_saved_check_events_update")
+            .unwrap();
+        connection.execute("UPDATE saved_check_events SET detail_json=? WHERE evaluation_id='captured-evaluation' AND outcome='passed'",[canonical(&detail).as_bytes()]).unwrap();
+        connection.execute_batch(&trigger).unwrap();
         drop(connection);
         reseal_after_database_change(&archive);
         assert!(verify_archive(&archive).is_err());

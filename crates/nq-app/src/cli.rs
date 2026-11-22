@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::notification;
 use crate::saved_check::{self, MaintenanceDeclaration, SavedCheckDefinition, SavedCheckOutcome};
+use crate::saved_check_rows;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nix::libc;
@@ -753,12 +754,30 @@ fn saved_check_command(
         ),
         SavedCheckCommand::Result { evaluation_id } => {
             let store = Store::open_read_only(&config.database_path)?;
-            let event = store.saved_check_event_by_evaluation_id(&evaluation_id)?;
+            let event = store.saved_check_evaluation_by_id(&evaluation_id)?;
             match event {
-                Some(event) => print_value(
-                    &json!({"evaluation_id":evaluation_id,"outcome":event.outcome,"detail":serde_json::from_slice::<serde_json::Value>(&event.detail_json)?,"indeterminate":event.outcome == "claimed"}),
-                    json_output,
-                ),
+                Some(event) => {
+                    let definition: SavedCheckDefinition =
+                        serde_json::from_slice(&event.definition_json)?;
+                    let detail: Value = serde_json::from_slice(&event.detail_json)?;
+                    let mut value = with_row_inspection(
+                        &store,
+                        &event.definition_id,
+                        json!({"evaluation_id":evaluation_id,"outcome":event.outcome,"detail":detail,"indeterminate":event.outcome == "claimed"}),
+                        &definition,
+                        &detail,
+                        &event.outcome,
+                        &evaluation_id,
+                    )?;
+                    if value.get("row_evidence_inspection").is_some()
+                        && event.definition_digest
+                            != CanonicalDocument::from_serializable(&definition)?.digest()
+                    {
+                        value["row_evidence_inspection"] =
+                            json!({"state":"corrupt", "reason":"retained_definition_invalid"});
+                    }
+                    print_value(&value, json_output)
+                }
                 None => print_value(
                     &json!({"evaluation_id":evaluation_id,"outcome":"missing","indeterminate":true}),
                     json_output,
@@ -817,15 +836,36 @@ fn saved_check_command(
             let binding = json!({"definition_digest":record.definition_digest,"target_reference":target,"source_identity":definition.source_identity,"currentness_seconds":definition.currentness_seconds,"source_observed_at_assertion":source_observed_at});
             if let Some(event) = store.saved_check_event_by_evaluation_id(&evaluation_id)? {
                 let detail: serde_json::Value = serde_json::from_slice(&event.detail_json)?;
+                if definition.row_evidence.is_some()
+                    && !saved_check_rows::claim_matches(
+                        &store,
+                        &record.definition_id,
+                        &evaluation_id,
+                        &json!({"binding":binding}),
+                    )?
+                {
+                    bail!("evaluation_id differs from its original retained saved-check claim");
+                }
                 if detail.get("binding") != Some(&binding) {
                     bail!("evaluation_id is already bound to different saved-check material");
                 }
                 return print_value(
-                    &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":event.outcome,"detail":detail,"retained":true,"indeterminate":event.outcome == "claimed"}),
+                    &with_row_inspection(
+                        &store,
+                        &record.definition_id,
+                        json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":event.outcome,"detail":detail,"retained":true,"indeterminate":event.outcome == "claimed"}),
+                        &definition,
+                        &detail,
+                        &event.outcome,
+                        &evaluation_id,
+                    )?,
                     json_output,
                 );
             }
             let claim = CanonicalDocument::from_serializable(&json!({"binding":binding}))?;
+            if definition.row_evidence.is_some() {
+                saved_check_rows::ensure_refusal_fits(&binding)?;
+            }
             if !store.claim_saved_check_evaluation(
                 &record.definition_id,
                 &evaluation_id,
@@ -840,30 +880,81 @@ fn saved_check_command(
             // This records when the bounded read was attempted, not when an
             // external collector last refreshed the database's contents.
             let checked_at = chrono::Utc::now();
-            let outcome =
-                saved_check::evaluate_read_only_at(&definition, &target, observed_at, checked_at);
-            let (outcome_text, refusal_reason) = match outcome
-                .unwrap_or(SavedCheckOutcome::Refused("target_or_sqlite_unavailable"))
-            {
+            let (outcome, rows) = saved_check::evaluate_read_only_with_rows_at(
+                &definition,
+                &target,
+                observed_at,
+                checked_at,
+            )
+            .unwrap_or((
+                SavedCheckOutcome::Refused("target_or_sqlite_unavailable"),
+                None,
+            ));
+            let (outcome_text, refusal_reason) = match outcome {
                 SavedCheckOutcome::Passed => ("passed", None),
                 SavedCheckOutcome::Failed => ("failed", None),
                 SavedCheckOutcome::Refused(reason) => ("refused", Some(reason)),
             };
-            let detail = json!({"binding":binding,"read_attempted_at":checked_at.to_rfc3339(),"refusal_reason":refusal_reason});
+            let mut detail = json!({"binding":binding,"read_attempted_at":checked_at.to_rfc3339(),"refusal_reason":refusal_reason});
+            if let Some(rows) = rows {
+                detail["row_evidence"] = saved_check_rows::retain(
+                    rows,
+                    &evaluation_id,
+                    &binding,
+                    &checked_at.to_rfc3339(),
+                    outcome_text,
+                )?;
+            }
+            let (outcome_text, detail, document) = if definition.row_evidence.is_some() {
+                saved_check_rows::terminal_detail(outcome_text, detail)?
+            } else {
+                let document = CanonicalDocument::from_serializable(&detail)?;
+                (outcome_text, detail, document)
+            };
             store.append_saved_check_event(&SavedCheckEventInput {
-                definition_id: record.definition_id,
+                definition_id: record.definition_id.clone(),
                 event_number: 0,
                 occurred_at: checked_at.to_rfc3339(),
                 outcome: outcome_text.into(),
-                detail: CanonicalDocument::from_serializable(&detail)?,
+                detail: document,
                 evaluation_id: Some(evaluation_id.clone()),
             })?;
             print_value(
-                &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":outcome_text,"detail":detail,"retained":false,"indeterminate":false}),
+                &with_row_inspection(
+                    &store,
+                    &record.definition_id,
+                    json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":outcome_text,"detail":detail,"retained":false,"indeterminate":false}),
+                    &definition,
+                    &detail,
+                    outcome_text,
+                    &evaluation_id,
+                )?,
                 json_output,
             )
         }
     }
+}
+
+fn with_row_inspection(
+    store: &Store,
+    definition_id: &str,
+    mut value: Value,
+    definition: &SavedCheckDefinition,
+    detail: &Value,
+    outcome: &str,
+    evaluation_id: &str,
+) -> Result<Value> {
+    if let Some(inspection) = saved_check_rows::inspect_with_claim(
+        store,
+        definition_id,
+        definition,
+        detail,
+        outcome,
+        evaluation_id,
+    )? {
+        value["row_evidence_inspection"] = inspection;
+    }
+    Ok(value)
 }
 
 /// Read one retained saved-check outcome together with a caller-selected
@@ -979,6 +1070,23 @@ fn saved_check_condition_value(
         ));
     }
     let result_state = retained_result_state(&event.outcome);
+    let row_inspection = match saved_check_rows::validate_with_claim(
+        store,
+        &event.definition_id,
+        &definition,
+        &detail,
+        &event.outcome,
+        evaluation_id,
+    ) {
+        Ok(inspection) => inspection,
+        Err(_) => {
+            return Ok(saved_check_condition_refusal(
+                evaluation_id,
+                mapping,
+                "retained_row_evidence_invalid",
+            ));
+        }
+    };
     let read_attempt = match retained_read_attempt(&detail, result_state, at) {
         Ok(read_attempt) => read_attempt,
         Err(_) => {
@@ -1054,7 +1162,7 @@ fn saved_check_condition_value(
     } else {
         projection_state(result_state)
     };
-    Ok(json!({
+    let mut value = json!({
     "schema":"nq.saved-check-condition/v1", "projection_state": projection_state,
         "evaluation_id":evaluation_id, "definition_identity":{"id":event.definition_id,"reference":event.stable_reference,"digest":definition_digest.as_str(),"installed_at":event.installed_at},
         "original_result":{"state":result_state,"outcome":event.outcome,"detail":detail},
@@ -1063,7 +1171,11 @@ fn saved_check_condition_value(
     "maintenance":maintenance, "caller_mapping":mapping,
     "authority":"none", "automatic_nightshift_integration":false,
         "limitations":["Projection does not reread the source","Maintenance annotates and does not alter the original result","Retained local read evidence does not establish upstream current conditions","A retained result does not establish attention authority","The current Store read helpers do not expose one explicit cross-table read snapshot"]
-    }))
+    });
+    if let Some(inspection) = row_inspection {
+        value["row_evidence_inspection"] = inspection;
+    }
+    Ok(value)
 }
 
 struct RetainedReadAttempt<'a> {
@@ -1177,6 +1289,7 @@ fn retained_definition_binding_matches(
 
 /// Validate saved-check retained event material without reading its source target.
 pub(crate) fn validate_retained_saved_check_event(
+    evaluation_id: &str,
     stable_reference: &str,
     definition: &SavedCheckDefinition,
     definition_digest: &str,
@@ -1194,6 +1307,7 @@ pub(crate) fn validate_retained_saved_check_event(
         bail!("retained saved-check binding differs from its definition");
     }
     let _ = retained_read_attempt(detail, retained_result_state(outcome), projection_at)?;
+    saved_check_rows::validate_retained(definition, detail, outcome, evaluation_id)?;
     Ok(())
 }
 
@@ -3704,6 +3818,7 @@ mod tests {
         let definition: SavedCheckDefinition = serde_json::from_slice(&event.definition_json)?;
         let detail: Value = serde_json::from_slice(&event.detail_json)?;
         validate_retained_saved_check_event(
+            "evaluation-001",
             &event.stable_reference,
             &definition,
             &event.definition_digest,
@@ -3770,6 +3885,7 @@ helper_runtime_dir = "/run/nq/helpers"
             threshold: None,
             column: None,
             description: None,
+            row_evidence: None,
         };
         let definition_document =
             CanonicalDocument::from_serializable(&definition).expect("canonical definition");
@@ -4419,6 +4535,7 @@ helper_runtime_dir = "{}"
             threshold: None,
             column: None,
             description: None,
+            row_evidence: None,
         };
         assert!(!retained_definition_binding_matches(
             "capacity",

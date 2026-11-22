@@ -1890,6 +1890,10 @@ mod tests {
     }
 
     fn local_config(root: &TempDir) -> NqConfig {
+        // tempfile directories default to 0777 masked by the caller's umask;
+        // this owned local-delivery fixture requires a protected ancestor.
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
+            .expect("protect local inbox fixture parent");
         let inbox = root.path().join("inbox");
         fs::create_dir(&inbox).expect("create inbox");
         fs::set_permissions(&inbox, fs::Permissions::from_mode(0o711)).expect("protect inbox");
@@ -1922,6 +1926,31 @@ mod tests {
         value["route_reference"] = Value::String("local.ops".into());
         value["destination_identity"] = Value::String("local-inbox:local.ops".into());
         value
+    }
+
+    #[test]
+    fn local_fixture_protects_its_parent_and_keeps_product_mode_refusal() {
+        let root = TempDir::new().unwrap();
+        // tempfile 3.27 directories inherit 0777 & !umask; make the observed
+        // group-writable parent deterministic without changing process umask.
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        let config = local_config(&root);
+        let intent = write_intent(&root, local_intent());
+        let delivered = deliver_local(&config, &intent, "local.ops")
+            .expect("the local fixture must construct a protected owned parent");
+        assert_eq!(delivered["delivery_state"], "accepted");
+
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o775)).unwrap();
+        let error = open_runtime_root(
+            config.notification_routes[0]
+                .local_inbox_directory
+                .as_ref()
+                .unwrap(),
+        )
+        .expect_err("the product must still refuse a group-writable ancestor");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("ancestor"));
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     fn intent(summary: &str, attention_kind: &str, owner_receipt: Option<Value>) -> Value {

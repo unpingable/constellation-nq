@@ -100,6 +100,81 @@ a 2-second SQLite progress deadline and bounded lock waits. These are not a hard
 wall-clock guarantee for a stalled filesystem; use bounded process supervision
 where a whole-command deadline is necessary.
 
+## Retain bounded selected rows
+
+An optional definition field, `"row_evidence": "selected_rows_v1"`, requests
+complete custody of the selected rows from that same read. Omit it to keep the
+existing definition bytes, digest and result shape. This is a local custody
+capability, separate from the qualified profiles cited below.
+
+The opt-in limits are 64 rows, 64 columns and 65,536 canonical payload bytes,
+including names, types and JSON escaping. The existing SQL/read limits still
+apply. The existing store has a stricter 32,768-byte limit on the complete
+terminal detail, including the payload, both binding copies and all metadata.
+NQ measures that exact canonical detail before appending it. Exceeding this
+store limit produces a retained `row_evidence_terminal_detail_limit` refusal
+with no row evidence, rather than leaving a claimed evaluation unsettled.
+The caller binding must also leave room for that refusal before a claim is
+created. Overflow or unsupported text retains no partial row payload. An empty
+successful selection retains an empty row list
+with its column names. Select the required columns explicitly and use an
+explicit `ORDER BY` when row order is part of the caller's contract.
+
+Terminal `detail.row_evidence` carries `nq.saved-check-row-evidence/v1` with
+the occurrence's `evaluation_id`, exact claim `binding`, `read_attempted_at`,
+`outcome`, `payload_sha256` and `payload`. The binding retains the installed
+definition digest, target reference, source identity, currentness bound and
+caller source-time assertion. The payload is `nq.saved-check-selected-rows/v1`:
+`columns` preserves names and ordinal positions, including duplicate names;
+`rows` preserves query order. Each cell has this exact scalar representation:
+
+| SQLite scalar | Cell |
+| --- | --- |
+| NULL | `{"type":"null"}` |
+| INTEGER | `{"type":"integer","value":"-9223372036854775808"}`; canonical signed 64-bit decimal text |
+| REAL | `{"type":"real","value":"8000000000000000"}`; sixteen lowercase hexadecimal IEEE 754 binary64 bits, here negative zero |
+| TEXT | `{"type":"text","value":"exact UTF-8 text"}`; non-UTF-8 SQLite TEXT refuses capture |
+| BLOB | `{"type":"blob","value":"00ff"}`; exact bytes in lowercase hexadecimal |
+
+`payload_sha256` is `sha256:` plus the measured SHA-256 of the payload's NQ
+canonical JSON (RFC 8785 JCS), without a trailing newline. Integer strings and
+REAL bits preserve native values without JSON number rounding. The digest
+checks retained bytes; it does not authenticate the upstream collector.
+
+`saved-check result`, evaluation replay and condition output add
+`row_evidence_inspection` only for requested or present row evidence. Its state
+is `valid`, `absent` or `corrupt`. A claimed occurrence stays unsettled and has
+absent evidence; a refused capture also has absent evidence. A settled result
+missing requested evidence is explicitly absent, while mismatched bytes,
+digest or occurrence material are corrupt. Condition projection and archive
+verification refuse a settled result whose requested evidence is absent or
+corrupt. Opt-in result inspection, condition projection and replay compare
+the complete terminal binding and definition identity against the original
+separately retained claim using its indexed lookup. A missing or mismatched
+original claim is corrupt custody; replay refuses that occurrence. Exact
+replay returns the original retained bytes without reopening the target, and
+changed request material still refuses.
+
+The shared literal [observer tuple vector](../fixtures/host-duty-row-custody-v1.json)
+pins column order, SQLite types, known/unknown/unreachable distinctions and
+original source time separately from later publication. Capturing ordinary
+off-host observer testimony does not create an independent target sensor,
+native target provenance, FIELD-CLOCK admission, present support, complete host
+health or action authority. Source-time assertions and selected source-time
+values remain distinct from NQ's read-attempt time. NQ row custody does not
+change workload assignment or release authority.
+
+For that snapshot-custody consumer, `source_identity` names the logical
+snapshot/host/schema and the caller's `--source-observed-at` is the snapshot's
+actual `exported_at`, including when no target observation exists. The captured
+original `source_observed_at` stays nullable. A passed row-count predicate
+establishes snapshot custody, not target freshness or reachability. If the
+snapshot is replaced between the caller reading publication time and NQ's
+query, the retained rows describe what NQ actually read. The caller must
+compare the captured publication tuple with its assertion and report a mismatch
+as indeterminate; no pre-read or post-read SQLite file hash is verified by this
+path.
+
 ## Project a retained result into a caller condition
 
 This command and the extended local example are qualified at source
