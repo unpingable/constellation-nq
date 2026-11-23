@@ -1659,9 +1659,8 @@ mod tests {
             );
         }
         let before = store.retention_boundary().expect("boundary");
-        let expired =
-            nq_core::engine::expire_ordinary_history(&mut store, "2100-01-01T00:00:00Z")
-                .expect("typed expiry of aged evaluations");
+        let expired = nq_core::engine::expire_ordinary_history(&mut store, "2100-01-01T00:00:00Z")
+            .expect("typed expiry of aged evaluations");
         println!(
             "audit fixture: before={before:?} after={:?} deleted_rows={} latest_evaluation_sequence={}",
             expired.boundary,
@@ -1752,23 +1751,30 @@ mod tests {
                     .read_to_end(&mut response)
                     .await
                     .expect("read until close");
-                task.await.expect("request task joins").expect("handler answers");
+                task.await
+                    .expect("request task joins")
+                    .expect("handler answers");
                 let text = String::from_utf8_lossy(&response).into_owned();
                 let (head, body) = text.split_once("\r\n\r\n").expect("HTTP response");
                 (
                     head.lines().next().unwrap_or_default().to_owned(),
-                    serde_json::from_str::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null),
+                    serde_json::from_str::<serde_json::Value>(body)
+                        .unwrap_or(serde_json::Value::Null),
                 )
             }
         };
         let (status, body) = probe("/v1/evaluations?limit=10".to_owned()).await;
         assert_eq!(status, "HTTP/1.1 410 Gone", "{body}");
         assert_eq!(body["error"], "history_expired");
-        let floor = body["expired_through_evaluation_sequence"].as_i64().expect("floor");
+        let floor = body["expired_through_evaluation_sequence"]
+            .as_i64()
+            .expect("floor");
         assert!(floor > 0);
         assert!(body["retained_below_floor"].as_i64().is_some());
         assert_eq!(body["resume"]["after_sequence"].as_i64(), Some(floor));
-        let through = body["resume"]["through_sequence"].as_i64().expect("through");
+        let through = body["resume"]["through_sequence"]
+            .as_i64()
+            .expect("through");
         assert!(through >= floor);
         // `after` alone still violates the query contract.
         let (status, _) = probe(format!("/v1/evaluations?limit=10&after={floor}")).await;

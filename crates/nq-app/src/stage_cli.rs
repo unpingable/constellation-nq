@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Evaluate exact stage evidence or replay the historical receipt.
 #[derive(Debug, Subcommand)]
 pub enum StageCommand {
     /// Evaluate exact factual testimony, never caller-authored verdicts.
@@ -16,6 +17,7 @@ pub enum StageCommand {
     Replay(Replay),
 }
 
+/// Inputs and output locator for one stage evaluation.
 #[derive(Debug, Args)]
 pub struct Evaluate {
     #[arg(long)]
@@ -28,6 +30,7 @@ pub struct Evaluate {
     output: String,
 }
 
+/// Exact inputs and receipt to replay under the executing evaluator identity.
 #[derive(Debug, Args)]
 pub struct Replay {
     #[arg(long)]
@@ -40,6 +43,12 @@ pub struct Replay {
     output: String,
 }
 
+/// Run the selected qualification or realization workflow.
+///
+/// # Errors
+///
+/// Returns an error for invalid or unreadable inputs, output failures, or a
+/// replay that fails the identity check or does not reproduce the receipt.
 pub fn run(command: StageCommand, realization: bool) -> Result<()> {
     match command {
         StageCommand::Evaluate(args) => {
@@ -140,9 +149,9 @@ fn check_identity(
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let bytes = crate::bounded_input::read(path, LIMIT as usize)?;
-    nq_protocol::decode_json_document(&bytes, LIMIT as usize)
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let bytes = crate::bounded_input::read(path, LIMIT)?;
+    nq_protocol::decode_json_document(&bytes, LIMIT)
         .with_context(|| format!("parsing {}", path.display()))
 }
 

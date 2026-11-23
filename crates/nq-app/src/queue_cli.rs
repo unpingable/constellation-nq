@@ -3,15 +3,24 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use nq_core::fixed_queue;
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
+/// Offline admission, replay, and current source support for bounded predicates.
 #[derive(Debug, Subcommand)]
 pub enum QueueCommand {
+    /// Evaluate the declared concern against the pinned profile catalog.
     Admit(Inputs),
+    /// Check whether the exact admission receipt is reproduced.
     Replay(Inputs),
+    /// Evaluate source facts against the retained admission receipt.
     SupportEvaluate(Inputs),
 }
 
+/// Explicit inputs and output locator for the selected predicate operation.
 #[derive(Debug, Args)]
 pub struct Inputs {
     #[arg(long)]
@@ -32,11 +41,17 @@ pub struct Inputs {
     output: PathBuf,
 }
 
-fn read(path: &PathBuf) -> Result<Value> {
+fn read(path: &Path) -> Result<Value> {
     let bytes = crate::bounded_input::read(path, 2 * 1024 * 1024)?;
     Ok(nq_protocol::decode_json_document(&bytes, 2 * 1024 * 1024)?)
 }
 
+/// Run the selected bounded predicate workflow and emit canonical JSON.
+///
+/// # Errors
+///
+/// Returns an error for missing, invalid, or unreadable inputs, failed evaluation,
+/// or an output file that cannot be created and written.
 pub fn run(command: QueueCommand) -> Result<()> {
     let (mode, a) = match command {
         QueueCommand::Admit(a) => (0, a),

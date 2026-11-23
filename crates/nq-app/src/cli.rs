@@ -51,57 +51,73 @@ pub struct Nq {
 pub enum Command {
     /// Qualify independent held-cut, backup and restore prerequisites; no authority.
     LabelwatchCleanup {
+        /// Path to the exact held-cut and recovery evidence.
         #[arg(long)]
         source: PathBuf,
+        /// Path to the cleanup qualification request.
         #[arg(long)]
         request: PathBuf,
     },
     /// Qualify fresh read-only Labelwatch maintenance facts; no action authority.
     LabelwatchRelief {
+        /// Path to the acquired Labelwatch maintenance evidence.
         #[arg(long)]
         source: PathBuf,
+        /// Path to the relief qualification request.
         #[arg(long)]
         request: PathBuf,
     },
     /// Acquire and qualify a bounded Docket committed-attempt factual record.
     DocketPurposeSupport {
+        /// Path to the Docket executable to pin and invoke.
         #[arg(long)]
         docket_binary: PathBuf,
+        /// Expected SHA-256 digest of the Docket executable.
         #[arg(long)]
         docket_sha256: String,
+        /// Path to the existing Docket state directory.
         #[arg(long)]
         state: PathBuf,
+        /// Path to the committed-attempt qualification request.
         #[arg(long)]
         request: PathBuf,
+        /// Path to the retained snapshot history.
         #[arg(long)]
         snapshot_history: PathBuf,
     },
     /// Qualify an exact external Continuity memory rely export, not action authority.
     ContinuitySupport {
+        /// Path to the external Continuity memory rely export.
         #[arg(long)]
         source_export: PathBuf,
+        /// Path to the binding policy for this export.
         #[arg(long)]
         binding: PathBuf,
+        /// Path to the retained snapshot history.
         #[arg(long)]
         snapshot_history: PathBuf,
     },
     /// Admit or replay one compiled, content-bound factual predicate.
     BoundedPredicate {
+        /// Bounded predicate workflow.
         #[command(subcommand)]
         command: crate::queue_cli::QueueCommand,
     },
     /// Read-only compiled repository-stage qualification.
     CampaignStageQualification {
+        /// Fixed-stage qualification workflow.
         #[command(subcommand)]
         command: crate::stage_cli::StageCommand,
     },
     /// Read-only compiled reservation-realization qualification.
     CampaignStageRealization {
+        /// Reservation realization workflow.
         #[command(subcommand)]
         command: crate::stage_cli::StageCommand,
     },
     /// Bounded repository-state observation and exact replay.
     RepositoryState {
+        /// Repository-state observation workflow.
         #[command(subcommand)]
         command: crate::repository_cli::RepositoryCommand,
     },
@@ -182,6 +198,7 @@ pub enum Command {
     },
     /// Inspect an exact admitted observation using its detector evidence reference.
     Observations {
+        /// Exact observation lookup workflow.
         #[command(subcommand)]
         command: ObservationsCommand,
     },
@@ -194,16 +211,19 @@ pub enum Command {
     /// Retain and inspect bounded human-notification delivery custody. This
     /// never creates attention, admission, or execution authority.
     Notification {
+        /// Notification custody or delivery workflow.
         #[command(subcommand)]
         command: NotificationCommand,
     },
     /// Retain and locally evaluate bounded explicit saved checks.
     SavedCheck {
+        /// Saved-check workflow.
         #[command(subcommand)]
         command: SavedCheckCommand,
     },
     /// Retain append-only scoped maintenance declarations.
     Maintenance {
+        /// Maintenance declaration workflow.
         #[command(subcommand)]
         command: MaintenanceCommand,
     },
@@ -297,6 +317,7 @@ pub struct InstanceArg {
 pub enum DiagnosticsCommand {
     /// Derive explicit read-only purpose support from locally qualified history.
     PurposeSupport {
+        /// Path to the read-only purpose-support request.
         #[arg(long)]
         request: PathBuf,
     },
@@ -463,28 +484,35 @@ pub enum RefusalsCommand {
     },
 }
 
+/// Bounded notification delivery and retained outcome inspection.
 #[derive(Debug, Subcommand)]
 pub enum NotificationCommand {
     /// Retain one explicit operator/Nightshift intent and perform at most one
     /// transport attempt. Network dispatch is disabled unless explicitly named.
     Submit {
+        /// Path to the notification intent.
         #[arg(long)]
         intent: PathBuf,
+        /// Configured notification route reference.
         #[arg(long)]
         route: String,
+        /// Permit one network transport attempt.
         #[arg(long)]
         enable_network: bool,
     },
     /// Deliver one retained attention intent to an explicitly configured local inbox.
     DeliverLocal {
+        /// Path to the local inbox notification intent.
         #[arg(long)]
         intent: PathBuf,
+        /// Configured local inbox route reference.
         #[arg(long)]
         route: String,
     },
     /// Inspect retained delivery custody. A claim without terminal result is
     /// shown as unknown and is never resubmitted automatically.
     Inspect {
+        /// Optional retained notification identity.
         #[arg(long)]
         notification_id: Option<String>,
     },
@@ -506,24 +534,34 @@ pub enum NotificationCommand {
     },
 }
 
+/// Install, evaluate, and inspect bounded local saved checks.
 #[derive(Debug, Subcommand)]
 pub enum SavedCheckCommand {
+    /// Install one canonical saved-check definition.
     Install {
+        /// Path to the saved-check definition.
         #[arg(long)]
         definition: PathBuf,
     },
+    /// Inspect a retained saved-check definition.
     Inspect {
+        /// Stable reference of the installed saved check.
         reference: String,
     },
     /// Inspect retained work without touching its source or submitting again.
     Result {
+        /// Identity of the retained evaluation.
         #[arg(long)]
         evaluation_id: String,
     },
+    /// Evaluate one saved check against an explicit local target.
     Evaluate {
+        /// Stable reference of the installed saved check.
         reference: String,
+        /// Caller-selected identity for this exact evaluation.
         #[arg(long)]
         evaluation_id: String,
+        /// Absolute path to the local database to inspect.
         #[arg(long)]
         target: PathBuf,
         /// Caller-supplied observation time for this source, not inferred from a file's mtime.
@@ -533,44 +571,60 @@ pub enum SavedCheckCommand {
     /// Project one retained result and a caller-selected maintenance annotation.
     /// This is read-only and never rereads the saved-check source.
     Condition {
+        /// Identity of the retained evaluation.
         #[arg(long)]
         evaluation_id: String,
+        /// Caller-selected component for the maintenance lookup.
         #[arg(long)]
         component: String,
+        /// Caller-selected condition kind for the maintenance lookup.
         #[arg(long)]
         kind: String,
+        /// Caller-selected subject for the maintenance lookup.
         #[arg(long)]
         subject: String,
+        /// RFC3339 time at which to project the retained result.
         #[arg(long)]
         at: String,
     },
 }
 
+/// Manage and inspect scoped maintenance declarations.
 #[derive(Debug, Subcommand)]
 pub enum MaintenanceCommand {
+    /// Retain one canonical maintenance declaration.
     Declare {
+        /// Path to the maintenance declaration.
         #[arg(long)]
         declaration: PathBuf,
     },
     /// Carry one still-active declaration from a separately verified archive
     /// into this initialized successor store under a new custody identity.
     CarryFromArchive {
+        /// Path to the independently verified archive.
         #[arg(long)]
         archive: PathBuf,
+        /// Identifier of the active declaration in the archive.
         #[arg(long)]
         source_maintenance_id: String,
+        /// Distinct identifier to use in the successor store.
         #[arg(long)]
         new_maintenance_id: String,
     },
+    /// List retained maintenance declarations.
     List,
     /// Annotate an explicitly supplied condition; does not detect or clear it.
     Inspect {
+        /// Component named by the caller's condition.
         #[arg(long)]
         component: String,
+        /// Kind named by the caller's condition.
         #[arg(long)]
         kind: String,
+        /// Subject named by the caller's condition.
         #[arg(long)]
         subject: String,
+        /// RFC3339 time of the requested annotation.
         #[arg(long)]
         at: String,
     },
@@ -756,7 +810,7 @@ fn saved_check_command(
             store.install_saved_check(&SavedCheckDefinitionInput {
                 definition_id: uuid::Uuid::new_v4().to_string(),
                 stable_reference: definition.reference.clone(),
-                definition_digest: digest.to_string(),
+                definition_digest: digest.clone(),
                 definition: document,
                 installed_at: chrono::Utc::now().to_rfc3339(),
             })?;
@@ -781,71 +835,85 @@ fn saved_check_command(
             evaluation_id,
             target,
             source_observed_at,
-        } => {
-            if !target.is_absolute() {
-                bail!("saved-check target must be an explicit absolute pathname");
-            }
-            let observed_at = chrono::DateTime::parse_from_rfc3339(&source_observed_at)
-                .context("source_observed_at must be an explicit RFC3339 timestamp")?
-                .with_timezone(&chrono::Utc);
-            let mut store = open_configured_store(&config)?;
-            let record = store
-                .saved_check_definition(&reference)?
-                .context("saved check reference is not installed")?;
-            let definition: SavedCheckDefinition = serde_json::from_slice(&record.definition_json)?;
-            // Replay compares request material, without inspecting a target which
-            // may since have changed or disappeared. Snapshot details are evidence
-            // of the first read only, never a condition for retrieving that result.
-            let binding = json!({"definition_digest":record.definition_digest,"target_reference":target,"source_identity":definition.source_identity,"currentness_seconds":definition.currentness_seconds,"source_observed_at_assertion":source_observed_at});
-            if let Some(event) = store.saved_check_event_by_evaluation_id(&evaluation_id)? {
-                let detail: serde_json::Value = serde_json::from_slice(&event.detail_json)?;
-                if detail.get("binding") != Some(&binding) {
-                    bail!("evaluation_id is already bound to different saved-check material");
-                }
-                return print_value(
-                    &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":event.outcome,"detail":detail,"retained":true,"indeterminate":event.outcome == "claimed"}),
-                    json_output,
-                );
-            }
-            let claim = CanonicalDocument::from_serializable(&json!({"binding":binding}))?;
-            if !store.claim_saved_check_evaluation(
-                &record.definition_id,
-                &evaluation_id,
-                &chrono::Utc::now().to_rfc3339(),
-                &claim,
-            )? {
-                return print_value(
-                    &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":"claimed","retained":true,"indeterminate":true}),
-                    json_output,
-                );
-            }
-            // This records when the bounded read was attempted, not when an
-            // external collector last refreshed the database's contents.
-            let checked_at = chrono::Utc::now();
-            let outcome =
-                saved_check::evaluate_read_only_at(&definition, &target, observed_at, checked_at);
-            let (outcome_text, refusal_reason) = match outcome
-                .unwrap_or(SavedCheckOutcome::Refused("target_or_sqlite_unavailable"))
-            {
-                SavedCheckOutcome::Passed => ("passed", None),
-                SavedCheckOutcome::Failed => ("failed", None),
-                SavedCheckOutcome::Refused(reason) => ("refused", Some(reason)),
-            };
-            let detail = json!({"binding":binding,"read_attempted_at":checked_at.to_rfc3339(),"refusal_reason":refusal_reason});
-            store.append_saved_check_event(&SavedCheckEventInput {
-                definition_id: record.definition_id,
-                event_number: 0,
-                occurred_at: checked_at.to_rfc3339(),
-                outcome: outcome_text.into(),
-                detail: CanonicalDocument::from_serializable(&detail)?,
-                evaluation_id: Some(evaluation_id.clone()),
-            })?;
-            print_value(
-                &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":outcome_text,"detail":detail,"retained":false,"indeterminate":false}),
-                json_output,
-            )
-        }
+        } => evaluate_saved_check(
+            &config,
+            &reference,
+            &evaluation_id,
+            &target,
+            &source_observed_at,
+            json_output,
+        ),
     }
+}
+
+fn evaluate_saved_check(
+    config: &NqConfig,
+    reference: &str,
+    evaluation_id: &str,
+    target: &Path,
+    source_observed_at: &str,
+    json_output: bool,
+) -> Result<()> {
+    if !target.is_absolute() {
+        bail!("saved-check target must be an explicit absolute pathname");
+    }
+    let observed_at = chrono::DateTime::parse_from_rfc3339(source_observed_at)
+        .context("source_observed_at must be an explicit RFC3339 timestamp")?
+        .with_timezone(&chrono::Utc);
+    let mut store = open_configured_store(config)?;
+    let record = store
+        .saved_check_definition(reference)?
+        .context("saved check reference is not installed")?;
+    let definition: SavedCheckDefinition = serde_json::from_slice(&record.definition_json)?;
+    // Replay compares request material, without inspecting a target which
+    // may since have changed or disappeared. Snapshot details are evidence
+    // of the first read only, never a condition for retrieving that result.
+    let binding = json!({"definition_digest":record.definition_digest,"target_reference":target,"source_identity":definition.source_identity,"currentness_seconds":definition.currentness_seconds,"source_observed_at_assertion":source_observed_at});
+    if let Some(event) = store.saved_check_event_by_evaluation_id(evaluation_id)? {
+        let detail: serde_json::Value = serde_json::from_slice(&event.detail_json)?;
+        if detail.get("binding") != Some(&binding) {
+            bail!("evaluation_id is already bound to different saved-check material");
+        }
+        return print_value(
+            &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":event.outcome,"detail":detail,"retained":true,"indeterminate":event.outcome == "claimed"}),
+            json_output,
+        );
+    }
+    let claim = CanonicalDocument::from_serializable(&json!({"binding":binding}))?;
+    if !store.claim_saved_check_evaluation(
+        &record.definition_id,
+        evaluation_id,
+        &chrono::Utc::now().to_rfc3339(),
+        &claim,
+    )? {
+        return print_value(
+            &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":"claimed","retained":true,"indeterminate":true}),
+            json_output,
+        );
+    }
+    // This records when the bounded read was attempted, not when an
+    // external collector last refreshed the database's contents.
+    let checked_at = chrono::Utc::now();
+    let outcome = saved_check::evaluate_read_only_at(&definition, target, observed_at, checked_at);
+    let (outcome_text, refusal_reason) =
+        match outcome.unwrap_or(SavedCheckOutcome::Refused("target_or_sqlite_unavailable")) {
+            SavedCheckOutcome::Passed => ("passed", None),
+            SavedCheckOutcome::Failed => ("failed", None),
+            SavedCheckOutcome::Refused(reason) => ("refused", Some(reason)),
+        };
+    let detail = json!({"binding":binding,"read_attempted_at":checked_at.to_rfc3339(),"refusal_reason":refusal_reason});
+    store.append_saved_check_event(&SavedCheckEventInput {
+        definition_id: record.definition_id,
+        event_number: 0,
+        occurred_at: checked_at.to_rfc3339(),
+        outcome: outcome_text.into(),
+        detail: CanonicalDocument::from_serializable(&detail)?,
+        evaluation_id: Some(evaluation_id.to_owned()),
+    })?;
+    print_value(
+        &json!({"reference":reference,"evaluation_id":evaluation_id,"outcome":outcome_text,"detail":detail,"retained":false,"indeterminate":false}),
+        json_output,
+    )
 }
 
 /// Read one retained saved-check outcome together with a caller-selected
@@ -892,7 +960,7 @@ fn saved_check_condition_value(
     let Some(event) = store.saved_check_evaluation_by_id(evaluation_id)? else {
         return Ok(saved_check_condition_refusal(
             evaluation_id,
-            mapping,
+            &mapping,
             "evaluation_missing",
         ));
     };
@@ -901,38 +969,33 @@ fn saved_check_condition_value(
         Err(_) => {
             return Ok(saved_check_condition_refusal(
                 evaluation_id,
-                mapping,
+                &mapping,
                 "retained_result_invalid",
             ));
         }
     };
-    let binding = match retained_saved_check_binding(&detail) {
-        Ok(binding) => binding,
-        Err(_) => {
-            return Ok(saved_check_condition_refusal(
-                evaluation_id,
-                mapping,
-                "retained_result_invalid",
-            ));
-        }
+    let Ok(binding) = retained_saved_check_binding(&detail) else {
+        return Ok(saved_check_condition_refusal(
+            evaluation_id,
+            &mapping,
+            "retained_result_invalid",
+        ));
     };
-    let definition_document =
-        match CanonicalDocument::from_canonical_bytes(event.definition_json.clone()) {
-            Ok(document) => document,
-            Err(_) => {
-                return Ok(saved_check_condition_refusal(
-                    evaluation_id,
-                    mapping,
-                    "retained_definition_invalid",
-                ));
-            }
-        };
+    let Ok(definition_document) =
+        CanonicalDocument::from_canonical_bytes(event.definition_json.clone())
+    else {
+        return Ok(saved_check_condition_refusal(
+            evaluation_id,
+            &mapping,
+            "retained_definition_invalid",
+        ));
+    };
     let definition_digest = match Sha256Digest::parse(event.definition_digest.clone()) {
         Ok(digest) if digest.as_str() == definition_document.digest() => digest,
         _ => {
             return Ok(saved_check_condition_refusal(
                 evaluation_id,
-                mapping,
+                &mapping,
                 "retained_definition_invalid",
             ));
         }
@@ -943,7 +1006,7 @@ fn saved_check_condition_value(
             _ => {
                 return Ok(saved_check_condition_refusal(
                     evaluation_id,
-                    mapping,
+                    &mapping,
                     "retained_definition_invalid",
                 ));
             }
@@ -956,21 +1019,43 @@ fn saved_check_condition_value(
     ) {
         return Ok(saved_check_condition_refusal(
             evaluation_id,
-            mapping,
+            &mapping,
             "retained_binding_mismatch",
         ));
     }
     let result_state = retained_result_state(&event.outcome);
-    let read_attempt = match retained_read_attempt(&detail, result_state, at) {
-        Ok(read_attempt) => read_attempt,
-        Err(_) => {
-            return Ok(saved_check_condition_refusal(
-                evaluation_id,
-                mapping,
-                "retained_read_attempt_invalid",
-            ));
-        }
+    let Ok(read_attempt) = retained_read_attempt(&detail, result_state, at) else {
+        return Ok(saved_check_condition_refusal(
+            evaluation_id,
+            &mapping,
+            "retained_read_attempt_invalid",
+        ));
     };
+    let maintenance = retained_maintenance_annotation(store, component, kind, subject, at)?;
+    let projection_state = if read_attempt.state == "not_yet_observed" {
+        "indeterminate"
+    } else {
+        projection_state(result_state)
+    };
+    Ok(json!({
+    "schema":"nq.saved-check-condition/v1", "projection_state": projection_state,
+        "evaluation_id":evaluation_id, "definition_identity":{"id":event.definition_id,"reference":event.stable_reference,"digest":definition_digest.as_str(),"installed_at":event.installed_at},
+        "original_result":{"state":result_state,"outcome":event.outcome,"detail":detail},
+        "source_assertion":{"identity":binding.source_identity,"observed_at":binding.source_assertion,"currentness_seconds":binding.currentness_seconds,"state":currentness_state(binding.observed_at, at, binding.currentness_seconds)},
+        "read_attempt":{"state":read_attempt.state,"at":read_attempt.at,"scope":"retained_local_read_evidence"},
+    "maintenance":maintenance, "caller_mapping":mapping,
+    "authority":"none", "automatic_nightshift_integration":false,
+        "limitations":["Projection does not reread the source","Maintenance annotates and does not alter the original result","Retained local read evidence does not establish upstream current conditions","A retained result does not establish attention authority","The current Store read helpers do not expose one explicit cross-table read snapshot"]
+    }))
+}
+
+fn retained_maintenance_annotation(
+    store: &Store,
+    component: &str,
+    kind: &str,
+    subject: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<Value> {
     let declarations: Result<Vec<_>> = store
         .maintenance_declarations()?
         .into_iter()
@@ -996,7 +1081,7 @@ fn saved_check_condition_value(
             ))
         })
         .collect();
-    let maintenance = match declarations {
+    Ok(match declarations {
         Err(error) => json!({"state":"unavailable","reason":error.to_string()}),
         Ok(declarations) => match saved_check::maintenance_annotation(
             declarations
@@ -1030,22 +1115,7 @@ fn saved_check_condition_value(
                 None => json!({"state":"uncovered"}),
             },
         },
-    };
-    let projection_state = if read_attempt.state == "not_yet_observed" {
-        "indeterminate"
-    } else {
-        projection_state(result_state)
-    };
-    Ok(json!({
-    "schema":"nq.saved-check-condition/v1", "projection_state": projection_state,
-        "evaluation_id":evaluation_id, "definition_identity":{"id":event.definition_id,"reference":event.stable_reference,"digest":definition_digest.as_str(),"installed_at":event.installed_at},
-        "original_result":{"state":result_state,"outcome":event.outcome,"detail":detail},
-        "source_assertion":{"identity":binding.source_identity,"observed_at":binding.source_assertion,"currentness_seconds":binding.currentness_seconds,"state":currentness_state(binding.observed_at, at, binding.currentness_seconds)},
-        "read_attempt":{"state":read_attempt.state,"at":read_attempt.at,"scope":"retained_local_read_evidence"},
-    "maintenance":maintenance, "caller_mapping":mapping,
-    "authority":"none", "automatic_nightshift_integration":false,
-        "limitations":["Projection does not reread the source","Maintenance annotates and does not alter the original result","Retained local read evidence does not establish upstream current conditions","A retained result does not establish attention authority","The current Store read helpers do not expose one explicit cross-table read snapshot"]
-    }))
+    })
 }
 
 struct RetainedReadAttempt<'a> {
@@ -1211,7 +1281,7 @@ fn projection_state(result_state: &str) -> &'static str {
     }
 }
 
-fn saved_check_condition_refusal(evaluation_id: &str, mapping: Value, reason: &str) -> Value {
+fn saved_check_condition_refusal(evaluation_id: &str, mapping: &Value, reason: &str) -> Value {
     json!({
         "schema":"nq.saved-check-condition/v1",
         "projection_state":"refused",
@@ -1253,7 +1323,7 @@ fn maintenance_command(
             }
             store.declare_maintenance(&MaintenanceDeclarationInput {
                 maintenance_id: declaration.maintenance_id.clone(),
-                declaration_digest: digest.to_string(),
+                declaration_digest: digest.clone(),
                 declaration: document,
                 declared_at: chrono::Utc::now().to_rfc3339(),
             })?;
@@ -1266,112 +1336,13 @@ fn maintenance_command(
             archive,
             source_maintenance_id,
             new_maintenance_id,
-        } => {
-            require_distinct_maintenance_ids(&source_maintenance_id, &new_maintenance_id)?;
-            let verified = crate::archive::verify_archive(&archive)?;
-            if !verified.integrity_verified || verified.historical_database_verified != Some(true) {
-                bail!("maintenance carry requires a verified openable current-schema archive");
-            }
-            let source_database = archive.join("db/nq.db");
-            let source_archive =
-                fs::canonicalize(&archive).context("canonicalize verified archive root")?;
-            let destination_database = fs::canonicalize(&config.database_path)
-                .context("canonicalize successor database before maintenance carry")?;
-            if same_database_file(&source_database, &destination_database)? {
-                bail!(
-                    "maintenance carry refuses a successor database that resolves to the sealed archive database"
-                );
-            }
-            let inspected_at = chrono::Utc::now().to_rfc3339();
-            let inspection = crate::rollover::inspect_rollover(&source_database, &inspected_at)
-                .context("inspect verified archive snapshot for unresolved rollover work")?;
-            let source = Store::open_immutable(&source_database)?;
-            let record = source
-                .maintenance_declaration(&source_maintenance_id)?
-                .with_context(|| {
-                    format!("archive lacks maintenance declaration {source_maintenance_id}")
-                })?;
-            let source_document = CanonicalDocument::from_canonical_bytes(record.declaration_json)?;
-            if source_document.digest() != record.declaration_digest {
-                bail!("archive maintenance declaration digest differs from canonical bytes");
-            }
-            let source_declaration: MaintenanceDeclaration =
-                serde_json::from_slice(source_document.as_bytes())?;
-            source_declaration.validate()?;
-            if source_declaration.maintenance_id != source_maintenance_id {
-                bail!("archive maintenance declaration ID differs from its typed material");
-            }
-            let now = chrono::Utc::now();
-            let declared_at = chrono::DateTime::parse_from_rfc3339(&record.declared_at)?
-                .with_timezone(&chrono::Utc);
-            let start = chrono::DateTime::parse_from_rfc3339(&source_declaration.start_at)?
-                .with_timezone(&chrono::Utc);
-            let end = chrono::DateTime::parse_from_rfc3339(&source_declaration.end_at)?
-                .with_timezone(&chrono::Utc);
-            if declared_at > now || start > now || now >= end {
-                bail!(
-                    "archive maintenance declaration is not currently active and cannot be carried"
-                );
-            }
-            if !inspection.permits_maintenance_carry(
-                &source_maintenance_id,
-                &record.declaration_digest,
-                &record.declared_at,
-            ) {
-                bail!(
-                    "verified archive snapshot has unresolved history or does not retain this declaration as currently active"
-                );
-            }
-            let opened_database_digest = sha256_file_streaming(&source_database)?;
-            if opened_database_digest != verified.database_digest {
-                bail!(
-                    "verified archive database changed before immutable maintenance carry reopening"
-                );
-            }
-            let mut carried = source_declaration.clone();
-            carried.maintenance_id = new_maintenance_id.clone();
-            carried.validate()?;
-            let carried_document = CanonicalDocument::from_serializable(&carried)?;
-            let carried_digest = carried_document.digest().to_owned();
-            let mut destination = open_configured_store(&config)?;
-            let genesis_id = destination.sole_genesis_id()?;
-            let lineage_id = format!("rollover-maintenance-{new_maintenance_id}");
-            let lineage = CanonicalDocument::from_serializable(&json!({
-                "schema":"nq.rollover_maintenance_carry.v1",
-                "source_archive":source_archive,
-                "source_archive_format":verified.archive_format,
-                "source_archive_seal":verified.archive_seal,
-                "source_database_digest":verified.database_digest,
-                "source_maintenance_id":source_maintenance_id,
-                "source_declaration_digest":record.declaration_digest,
-                "source_declared_at":record.declared_at,
-                "successor_maintenance_id":new_maintenance_id,
-                "successor_declaration_digest":carried_digest,
-                "preserved_fields":["start_at","end_at","component","kind","subject","declared_by","reason"]
-            }))?;
-            let inserted = destination.carry_maintenance_with_legacy_reference(
-                &MaintenanceDeclarationInput {
-                    maintenance_id: carried.maintenance_id.clone(),
-                    declaration_digest: carried_digest.clone(),
-                    declaration: carried_document,
-                    declared_at: now.to_rfc3339(),
-                },
-                &LegacyReferenceInput {
-                    legacy_reference_id: lineage_id.clone(),
-                    genesis_id,
-                    reference_uri: format!(
-                        "legacy-nq://archive/maintenance/{source_maintenance_id}/{new_maintenance_id}"
-                    ),
-                    artifact_digest: Some(record.declaration_digest.clone()),
-                    detail: lineage,
-                    created_at: now.to_rfc3339(),
-                },
-            )?;
-            print_value(
-                &json!({"result":"carried","inserted":inserted,"source_maintenance_id":source_maintenance_id,"source_declaration_digest":record.declaration_digest,"maintenance_id":carried.maintenance_id,"declaration_digest":carried_digest,"lineage_reference_id":lineage_id,"preserved_window":{"start_at":carried.start_at,"end_at":carried.end_at},"grants_authority":false}),
-                json_output,
-            )
-        }
+        } => carry_maintenance_from_archive(
+            &config,
+            &archive,
+            &source_maintenance_id,
+            &new_maintenance_id,
+            json_output,
+        ),
         MaintenanceCommand::List => {
             let store = Store::open_read_only(&config.database_path)?;
             let records = store.maintenance_declarations()?;
@@ -1422,11 +1393,119 @@ fn maintenance_command(
     }
 }
 
+fn carry_maintenance_from_archive(
+    config: &NqConfig,
+    archive: &Path,
+    source_maintenance_id: &str,
+    new_maintenance_id: &str,
+    json_output: bool,
+) -> Result<()> {
+    require_distinct_maintenance_ids(source_maintenance_id, new_maintenance_id)?;
+    let verified = crate::archive::verify_archive(archive)?;
+    if !verified.integrity_verified || verified.historical_database_verified != Some(true) {
+        bail!("maintenance carry requires a verified openable current-schema archive");
+    }
+    let source_database = archive.join("db/nq.db");
+    let source_archive = fs::canonicalize(archive).context("canonicalize verified archive root")?;
+    let destination_database = fs::canonicalize(&config.database_path)
+        .context("canonicalize successor database before maintenance carry")?;
+    if same_database_file(&source_database, &destination_database)? {
+        bail!(
+            "maintenance carry refuses a successor database that resolves to the sealed archive database"
+        );
+    }
+    let inspected_at = chrono::Utc::now().to_rfc3339();
+    let inspection = crate::rollover::inspect_rollover(&source_database, &inspected_at)
+        .context("inspect verified archive snapshot for unresolved rollover work")?;
+    let source = Store::open_immutable(&source_database)?;
+    let record = source
+        .maintenance_declaration(source_maintenance_id)?
+        .with_context(|| {
+            format!("archive lacks maintenance declaration {source_maintenance_id}")
+        })?;
+    let source_document = CanonicalDocument::from_canonical_bytes(record.declaration_json)?;
+    if source_document.digest() != record.declaration_digest {
+        bail!("archive maintenance declaration digest differs from canonical bytes");
+    }
+    let source_declaration: MaintenanceDeclaration =
+        serde_json::from_slice(source_document.as_bytes())?;
+    source_declaration.validate()?;
+    if source_declaration.maintenance_id != source_maintenance_id {
+        bail!("archive maintenance declaration ID differs from its typed material");
+    }
+    let now = chrono::Utc::now();
+    let declared_at =
+        chrono::DateTime::parse_from_rfc3339(&record.declared_at)?.with_timezone(&chrono::Utc);
+    let start = chrono::DateTime::parse_from_rfc3339(&source_declaration.start_at)?
+        .with_timezone(&chrono::Utc);
+    let end = chrono::DateTime::parse_from_rfc3339(&source_declaration.end_at)?
+        .with_timezone(&chrono::Utc);
+    if declared_at > now || start > now || now >= end {
+        bail!("archive maintenance declaration is not currently active and cannot be carried");
+    }
+    if !inspection.permits_maintenance_carry(
+        source_maintenance_id,
+        &record.declaration_digest,
+        &record.declared_at,
+    ) {
+        bail!(
+            "verified archive snapshot has unresolved history or does not retain this declaration as currently active"
+        );
+    }
+    let opened_database_digest = sha256_file_streaming(&source_database)?;
+    if opened_database_digest != verified.database_digest {
+        bail!("verified archive database changed before immutable maintenance carry reopening");
+    }
+    let mut carried = source_declaration;
+    new_maintenance_id.clone_into(&mut carried.maintenance_id);
+    carried.validate()?;
+    let carried_document = CanonicalDocument::from_serializable(&carried)?;
+    let carried_digest = carried_document.digest().to_owned();
+    let mut destination = open_configured_store(config)?;
+    let genesis_id = destination.sole_genesis_id()?;
+    let lineage_id = format!("rollover-maintenance-{new_maintenance_id}");
+    let lineage = CanonicalDocument::from_serializable(&json!({
+        "schema":"nq.rollover_maintenance_carry.v1",
+        "source_archive":source_archive,
+        "source_archive_format":verified.archive_format,
+        "source_archive_seal":verified.archive_seal,
+        "source_database_digest":verified.database_digest,
+        "source_maintenance_id":source_maintenance_id,
+        "source_declaration_digest":record.declaration_digest,
+        "source_declared_at":record.declared_at,
+        "successor_maintenance_id":new_maintenance_id,
+        "successor_declaration_digest":carried_digest,
+        "preserved_fields":["start_at","end_at","component","kind","subject","declared_by","reason"]
+    }))?;
+    let inserted = destination.carry_maintenance_with_legacy_reference(
+        &MaintenanceDeclarationInput {
+            maintenance_id: carried.maintenance_id.clone(),
+            declaration_digest: carried_digest.clone(),
+            declaration: carried_document,
+            declared_at: now.to_rfc3339(),
+        },
+        &LegacyReferenceInput {
+            legacy_reference_id: lineage_id.clone(),
+            genesis_id,
+            reference_uri: format!(
+                "legacy-nq://archive/maintenance/{source_maintenance_id}/{new_maintenance_id}"
+            ),
+            artifact_digest: Some(record.declaration_digest.clone()),
+            detail: lineage,
+            created_at: now.to_rfc3339(),
+        },
+    )?;
+    print_value(
+        &json!({"result":"carried","inserted":inserted,"source_maintenance_id":source_maintenance_id,"source_declaration_digest":record.declaration_digest,"maintenance_id":carried.maintenance_id,"declaration_digest":carried_digest,"lineage_reference_id":lineage_id,"preserved_window":{"start_at":carried.start_at,"end_at":carried.end_at},"grants_authority":false}),
+        json_output,
+    )
+}
+
 fn sha256_file_streaming(path: &Path) -> Result<String> {
     let mut input =
         File::open(path).with_context(|| format!("open {} for digest", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = input.read(&mut buffer)?;
         if read == 0 {
@@ -2243,35 +2322,7 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
     } else {
         None
     };
-    let mut diagnostics = Vec::new();
-    for watcher in &config.watchers {
-        let lock_path = config
-            .admissions_dir
-            .join(format!("{}.json", watcher.instance_id));
-        let profile = nq_profiles::resolve_profile(&watcher.profile.id, watcher.profile.version)
-            .expect("validated profile");
-        let profile_digest = profile.descriptor().digest()?;
-        let outcome = nq_core::AdmissionManager.load(&lock_path).and_then(|lock| {
-            nq_core::AdmissionManager.verify(
-                watcher,
-                &lock,
-                profile_digest.as_str(),
-                nq_protocol::HELPER_PROTOCOL_VERSION,
-            )
-        });
-        diagnostics.push(match outcome {
-            Ok(verification) => json!({
-                "instance_id": watcher.instance_id,
-                "state": "healthy",
-                "binding_digest": verification.binding_digest,
-            }),
-            Err(error) => json!({
-                "instance_id": watcher.instance_id,
-                "state": "failed",
-                "diagnostic": error.to_string(),
-            }),
-        });
-    }
+    let diagnostics = doctor_instance_admissions(&config)?;
     let instances_healthy = diagnostics.iter().all(|value| value["state"] == "healthy");
     let unsupported_artifacts = diagnostic_artifacts
         .unsupported_available
@@ -2294,28 +2345,10 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
     // refuse its next write is not reported healthy.
     let retention = store.retention_report()?;
     let capacity = store.capacity_report()?;
-    // The daemon's per-engine attempt time is not persisted; the schedule is
-    // derived from the last committed expiry (its cutoff plus the horizon).
-    let quantum = nq_core::engine::expiry_quantum(config.retention.horizon_seconds);
-    let last_committed = retention
-        .cutoff
-        .as_deref()
-        .and_then(|cutoff| chrono::DateTime::parse_from_rfc3339(cutoff).ok())
-        .and_then(|cutoff| {
-            Some(cutoff + chrono::TimeDelta::try_seconds(i64::try_from(config.retention.horizon_seconds).ok()?)?)
-        });
-    let expiry_schedule = json!({
-        "quantum_seconds": quantum.as_secs(),
-        "last_committed_at": last_committed.map(|at| at.to_rfc3339()),
-        "next_attempt_not_before": last_committed
-            .and_then(|at| Some(at + chrono::TimeDelta::from_std(quantum).ok()?))
-            .map(|at| at.to_rfc3339()),
-        "startup": "always attempts",
-        "capacity_bypass": "one immediate attempt when the capacity preflight refuses",
-        "batch_runs": nq_core::engine::EXPIRY_BATCH_RUNS,
-        "attempt_budget_seconds": nq_core::engine::EXPIRY_ATTEMPT_BUDGET.as_secs(),
-        "continuation": "an attempt that spends its budget with candidates remaining is continued by the next collection",
-    });
+    let expiry_schedule = expiry_schedule_value(
+        config.retention.horizon_seconds,
+        retention.cutoff.as_deref(),
+    );
     let database = if capacity.preflight == "admit" {
         "healthy"
     } else {
@@ -2354,6 +2387,62 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
     } else {
         bail!("doctor found one or more failed or incomplete diagnostic surfaces")
     }
+}
+
+fn expiry_schedule_value(horizon_seconds: u64, cutoff: Option<&str>) -> Value {
+    // The daemon's per-engine attempt time is not persisted; the schedule is
+    // derived from the last committed expiry (its cutoff plus the horizon).
+    let quantum = nq_core::engine::expiry_quantum(horizon_seconds);
+    let last_committed = cutoff
+        .and_then(|cutoff| chrono::DateTime::parse_from_rfc3339(cutoff).ok())
+        .and_then(|cutoff| {
+            Some(cutoff + chrono::TimeDelta::try_seconds(i64::try_from(horizon_seconds).ok()?)?)
+        });
+    json!({
+        "quantum_seconds": quantum.as_secs(),
+        "last_committed_at": last_committed.map(|at| at.to_rfc3339()),
+        "next_attempt_not_before": last_committed
+            .and_then(|at| Some(at + chrono::TimeDelta::from_std(quantum).ok()?))
+            .map(|at| at.to_rfc3339()),
+        "startup": "always attempts",
+        "capacity_bypass": "one immediate attempt when the capacity preflight refuses",
+        "batch_runs": nq_core::engine::EXPIRY_BATCH_RUNS,
+        "attempt_budget_seconds": nq_core::engine::EXPIRY_ATTEMPT_BUDGET.as_secs(),
+        "continuation": "an attempt that spends its budget with candidates remaining is continued by the next collection",
+    })
+}
+
+fn doctor_instance_admissions(config: &NqConfig) -> Result<Vec<Value>> {
+    let mut diagnostics = Vec::new();
+    for watcher in &config.watchers {
+        let lock_path = config
+            .admissions_dir
+            .join(format!("{}.json", watcher.instance_id));
+        let profile = nq_profiles::resolve_profile(&watcher.profile.id, watcher.profile.version)
+            .expect("validated profile");
+        let profile_digest = profile.descriptor().digest()?;
+        let outcome = nq_core::AdmissionManager.load(&lock_path).and_then(|lock| {
+            nq_core::AdmissionManager.verify(
+                watcher,
+                &lock,
+                profile_digest.as_str(),
+                nq_protocol::HELPER_PROTOCOL_VERSION,
+            )
+        });
+        diagnostics.push(match outcome {
+            Ok(verification) => json!({
+                "instance_id": watcher.instance_id,
+                "state": "healthy",
+                "binding_digest": verification.binding_digest,
+            }),
+            Err(error) => json!({
+                "instance_id": watcher.instance_id,
+                "state": "failed",
+                "diagnostic": error.to_string(),
+            }),
+        });
+    }
+    Ok(diagnostics)
 }
 
 fn backup(config_path: &Path, destination: &Path, json_output: bool) -> Result<()> {
@@ -2716,7 +2805,12 @@ fn upgrade_v13_to_current(
         retention.auxiliary_bytes,
     )?
     .validate()?;
-    upgrade_v14_to_current(database_path, backup_directory, binary_digest, operator_identity)?;
+    upgrade_v14_to_current(
+        database_path,
+        backup_directory,
+        binary_digest,
+        operator_identity,
+    )?;
     Ok((backup, artifact.sha256))
 }
 
@@ -4383,7 +4477,7 @@ helper_runtime_dir = "{}"
             "target_reference":"/removed/disposable-source.sqlite",
             "source_identity":"sqlite:disposable",
             "source_observed_at_assertion":"2026-09-14T12:00:00Z",
-            "currentness_seconds":4294967296u64
+            "currentness_seconds":4_294_967_296u64
         }})).is_err());
         assert!(retained_saved_check_binding(&json!({"binding":{
             "definition_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -4394,7 +4488,7 @@ helper_runtime_dir = "{}"
         }})).is_err());
         let refusal = saved_check_condition_refusal(
             "absent",
-            json!({"mapping_owner":"caller"}),
+            &json!({"mapping_owner":"caller"}),
             "evaluation_missing",
         );
         assert_eq!(refusal["projection_state"], "refused");

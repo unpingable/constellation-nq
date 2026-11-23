@@ -1,3 +1,5 @@
+//! Command-line coverage for repository observation and exact replay.
+
 use nq_profiles::repository_state::RepositoryDisposition;
 use std::{fs, process::Command};
 

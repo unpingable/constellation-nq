@@ -94,17 +94,7 @@ fn sigterm_stops_nqd_and_closes_the_store() {
         )
         .expect("daemon status in the main file");
     assert_eq!(code, "stopped", "the main file holds the stop");
-    // The persistent capacity lock remains, released.
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(root.join("nq.db.capacity.lock"))
-        .expect("capacity lock remains");
-    drop(
-        nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
-            .map_err(|(_, error)| error)
-            .expect("no process retains the capacity guard"),
-    );
+    assert_capacity_lock_released(root);
     let connection = rusqlite::Connection::open(&database).expect("open store");
     let code: String = connection
         .query_row(
@@ -116,4 +106,18 @@ fn sigterm_stops_nqd_and_closes_the_store() {
         )
         .expect("daemon status");
     assert_eq!(code, "stopped", "the stop was recorded");
+}
+
+fn assert_capacity_lock_released(root: &std::path::Path) {
+    // The persistent capacity lock remains, released.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("nq.db.capacity.lock"))
+        .expect("capacity lock remains");
+    drop(
+        nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, error)| error)
+            .expect("no process retains the capacity guard"),
+    );
 }

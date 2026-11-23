@@ -2,6 +2,11 @@
 use anyhow::Result;
 use std::path::Path;
 
+/// Derive read-only purpose support from a configured store's retained history.
+///
+/// # Errors
+///
+/// Returns an error on invalid configuration or request, store failures, or qualification errors.
 pub fn run(config_path: &Path, request_path: &Path) -> Result<()> {
     let config = nq_core::config::NqConfig::load(config_path)?;
     let bytes = crate::bounded_input::read(request_path, 65536)?;

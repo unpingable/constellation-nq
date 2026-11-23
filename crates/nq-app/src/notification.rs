@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use nq_core::config::{
-    CommandConfig, NotificationRouteConfig, NotificationTransportKind, NqConfig, ResourceLimits,
+    CommandConfig, NightshiftAttentionReplayConfig, NotificationRouteConfig,
+    NotificationTransportKind, NqConfig, ResourceLimits,
 };
 use nq_core::identity::VerifiedLaunch;
 use nq_core::runner::{AcquisitionOutcome, StdioRunner};
@@ -490,6 +491,26 @@ fn replay_nightshift(route: &NotificationRouteConfig, intent: &Intent) -> Result
         .owner_receipt
         .as_ref()
         .context("Nightshift replay bundle is missing")?;
+    let (saved_check, replay_schema) = verify_nightshift_bundle(replay, intent, bundle)?;
+    let result = run_nightshift_replay(replay, bundle, saved_check, route.timeout_ms)?;
+    let expected = intent
+        .attention_receipt_digest
+        .as_deref()
+        .expect("checked above");
+    if required_json_string(&result, "schema")? != replay_schema
+        || result.get("matches").and_then(Value::as_bool) != Some(true)
+        || required_json_string(&result, "expected_receipt_digest")? != expected
+        || required_json_string(&result, "recomputed_receipt_digest")? != expected
+    {
+        bail!("Nightshift replay did not reproduce the exact attention receipt");
+    }
+    Ok(())
+}
+fn verify_nightshift_bundle(
+    replay: &NightshiftAttentionReplayConfig,
+    intent: &Intent,
+    bundle: &Value,
+) -> Result<(bool, &'static str)> {
     let policy = bundle
         .get("policy")
         .context("Nightshift bundle policy is missing")?;
@@ -550,7 +571,15 @@ fn replay_nightshift(route: &NotificationRouteConfig, intent: &Intent) -> Result
     if !saved_check && bundle.get("history").and_then(Value::as_array).is_none() {
         bail!("Nightshift attention bundle history is missing");
     }
+    Ok((saved_check, replay_schema))
+}
 
+fn run_nightshift_replay(
+    replay: &NightshiftAttentionReplayConfig,
+    bundle: &Value,
+    saved_check: bool,
+    timeout_ms: u64,
+) -> Result<Value> {
     let directory = tempfile::Builder::new()
         .prefix("nq-nightshift-replay-")
         .tempdir()?;
@@ -611,7 +640,7 @@ fn replay_nightshift(route: &NotificationRouteConfig, intent: &Intent) -> Result
     let capture = StdioRunner.run_verified(
         &launch,
         document.as_bytes(),
-        Duration::from_millis(route.timeout_ms.min(15_000)),
+        Duration::from_millis(timeout_ms.min(15_000)),
         &limits,
     );
     if capture.outcome != AcquisitionOutcome::Response {
@@ -635,23 +664,11 @@ fn replay_nightshift(route: &NotificationRouteConfig, intent: &Intent) -> Result
         };
         bail!("bounded Nightshift attention replay failed: {class}");
     }
-    let result: Value = serde_json::from_slice(
+    Ok(serde_json::from_slice(
         capture
             .response_frame()
             .context("Nightshift replay response frame is missing")?,
-    )?;
-    let expected = intent
-        .attention_receipt_digest
-        .as_deref()
-        .expect("checked above");
-    if required_json_string(&result, "schema")? != replay_schema
-        || result.get("matches").and_then(Value::as_bool) != Some(true)
-        || required_json_string(&result, "expected_receipt_digest")? != expected
-        || required_json_string(&result, "recomputed_receipt_digest")? != expected
-    {
-        bail!("Nightshift replay did not reproduce the exact attention receipt");
-    }
-    Ok(())
+    )?)
 }
 
 /// Replay establishes a past owner decision, not freshness at delivery. Check
@@ -1193,9 +1210,19 @@ fn deliver_local_with<O: LocalInboxWriteOperation>(
             "directory_binding_digest":directory_binding.digest()
         }))?,
     })?;
+    finish_local_delivery(&mut store, &notification_id, &root, &payload, operation)
+}
+
+fn finish_local_delivery<O: LocalInboxWriteOperation>(
+    store: &mut Store,
+    notification_id: &str,
+    root: &nq_helper_sandbox::ValidatedRuntimeRoot,
+    payload: &CanonicalDocument,
+    operation: &O,
+) -> Result<Value> {
     let filename = format!("{notification_id}.json");
     let (outcome, detail) =
-        match write_local_inbox_with(&root, &filename, payload.as_bytes(), operation) {
+        match write_local_inbox_with(root, &filename, payload.as_bytes(), operation) {
             Ok(()) => (
                 "accepted",
                 json!({"filename":filename,"message_digest":payload.digest()}),
@@ -1209,7 +1236,7 @@ fn deliver_local_with<O: LocalInboxWriteOperation>(
             ),
         };
     store.append_notification_delivery_event(&NotificationDeliveryEventInput {
-        notification_id: notification_id.clone(),
+        notification_id: notification_id.to_owned(),
         event_number: 2,
         occurred_at: chrono::Utc::now().to_rfc3339(),
         outcome: outcome.into(),
@@ -1248,6 +1275,7 @@ fn retain_refusal(
     Ok(json!({"notification_id": notification_id, "delivery_state":"refused"}))
 }
 
+#[cfg(test)]
 async fn submit_with_dispatch<R, P, F, Fut>(
     config: &NqConfig,
     intent_path: &std::path::Path,
@@ -1687,7 +1715,7 @@ pub(crate) fn historical_pagerduty_intent(route: &str, stable_event_id: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nq_core::config::CONFIG_SCHEMA;
+    use nq_core::config::{CONFIG_SCHEMA, RetentionConfig};
     use rusqlite::Connection;
     use sha2::{Digest as _, Sha256};
     use std::sync::{
@@ -1714,7 +1742,7 @@ mod tests {
 
     fn config(root: &TempDir) -> NqConfig {
         let config = NqConfig {
-            retention: Default::default(),
+            retention: RetentionConfig::default(),
             schema: CONFIG_SCHEMA.into(),
             database_path: root.path().join("notification.db"),
             socket_path: root.path().join("nqd.sock"),
@@ -1732,7 +1760,7 @@ mod tests {
         fs::create_dir(&inbox).expect("create inbox");
         fs::set_permissions(&inbox, fs::Permissions::from_mode(0o711)).expect("protect inbox");
         let config = NqConfig {
-            retention: Default::default(),
+            retention: RetentionConfig::default(),
             schema: CONFIG_SCHEMA.into(),
             database_path: root.path().join("notification.db"),
             socket_path: root.path().join("nqd.sock"),
@@ -1761,7 +1789,7 @@ mod tests {
         value
     }
 
-    fn intent(summary: &str, attention_kind: &str, owner_receipt: Option<Value>) -> Value {
+    fn intent(summary: &str, attention_kind: &str, owner_receipt: Option<&Value>) -> Value {
         let event_identity = if attention_kind == "nightshift_receipt" {
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         } else {
@@ -1783,9 +1811,9 @@ mod tests {
         })
     }
 
-    fn write_intent(root: &TempDir, value: Value) -> std::path::PathBuf {
+    fn write_intent(root: &TempDir, value: &Value) -> std::path::PathBuf {
         let path = root.path().join("intent.json");
-        let document = CanonicalDocument::from_serializable(&value).expect("canonical fixture");
+        let document = CanonicalDocument::from_serializable(value).expect("canonical fixture");
         fs::write(&path, document.as_bytes()).expect("write fixture intent");
         path
     }
@@ -1799,9 +1827,10 @@ mod tests {
         assert!(error.contains("regular file"));
     }
 
-    fn endpoint(_: &str) -> Result<String> {
-        Ok("https://fixture.invalid/notification".into())
-    }
+    type FixtureDispatch = fn(String, Vec<u8>, u64) -> std::future::Ready<Result<TransportResult>>;
+
+    const FIXTURE_ENDPOINT: fn(&str) -> Result<String> =
+        |_| Ok("https://fixture.invalid/notification".into());
 
     fn replay_bundle() -> Value {
         json!({
@@ -1877,11 +1906,11 @@ mod tests {
             let mut value = intent(
                 "check result unavailable; inspect retained record",
                 "nightshift_receipt",
-                Some(bundle),
+                Some(&bundle),
             );
             value["route_reference"] = json!("local.ops");
             value["destination_identity"] = json!("local-inbox:local.ops");
-            let path = write_intent(&root, value);
+            let path = write_intent(&root, &value);
             let first = deliver_local(&config, &path, "local.ops").unwrap();
             assert_eq!(
                 first["delivery_state"],
@@ -1892,7 +1921,7 @@ mod tests {
             assert_eq!(first["delivery_state"], duplicate["delivery_state"]);
             assert_eq!(
                 fs::read_dir(root.path().join("inbox")).unwrap().count(),
-                if expired { 0 } else { 1 }
+                usize::from(!expired)
             );
         }
     }
@@ -1918,7 +1947,7 @@ mod tests {
             let parsed: Intent = serde_json::from_value(intent(
                 "inspect condition",
                 "nightshift_receipt",
-                Some(bundle),
+                Some(&bundle),
             ))
             .unwrap();
             assert!(
@@ -1945,11 +1974,11 @@ mod tests {
             let mut value = intent(
                 "inspect unavailable check",
                 "nightshift_receipt",
-                Some(bundle),
+                Some(&bundle),
             );
             value["route_reference"] = json!("local.ops");
             value["destination_identity"] = json!("local-inbox:local.ops");
-            let path = write_intent(&root, value);
+            let path = write_intent(&root, &value);
             let first = deliver_local(&config, &path, "local.ops").unwrap();
             assert_eq!(first["delivery_state"], "refused");
             assert_eq!(deliver_local(&config, &path, "local.ops").unwrap(), first);
@@ -1971,13 +2000,13 @@ mod tests {
         let mut value = intent(
             "inspect failed check",
             "nightshift_receipt",
-            Some(saved_check_bundle(
+            Some(&saved_check_bundle(
                 chrono::Utc::now() - chrono::Duration::seconds(1),
             )),
         );
         value["route_reference"] = json!("local.ops");
         value["destination_identity"] = json!("local-inbox:local.ops");
-        let path = write_intent(&root, value.clone());
+        let path = write_intent(&root, &value);
         let first = deliver_local(&config, &path, "local.ops").unwrap();
         assert_eq!(first["delivery_state"], "accepted");
         fs::rename(
@@ -1998,7 +2027,7 @@ mod tests {
         assert_eq!(duplicate["delivery_state"], first["delivery_state"]);
         assert_eq!(writes.load(Ordering::SeqCst), 0);
         value["summary"] = json!("different material with same identity");
-        write_intent(&root, value);
+        write_intent(&root, &value);
         assert!(deliver_local(&config, &path, "local.ops").is_err());
     }
 
@@ -2066,7 +2095,7 @@ mod tests {
     fn local_inbox_writes_one_exact_file_and_duplicate_reopens_custody() {
         let root = TempDir::new().expect("temporary root");
         let config = local_config(&root);
-        let path = write_intent(&root, local_intent());
+        let path = write_intent(&root, &local_intent());
         let first = deliver_local(&config, &path, "local.ops").expect("write local inbox");
         assert_eq!(first["delivery_state"], "accepted");
         assert_eq!(first["human_receipt"], "not_established");
@@ -2133,7 +2162,7 @@ mod tests {
         value["stable_event_id"] = Value::String("\"".repeat(256));
         value["summary"] = Value::String("\"".repeat(512));
         value["inspection_reference"] = Value::String("\"".repeat(1024));
-        let path = write_intent(&root, value);
+        let path = write_intent(&root, &value);
 
         let error = deliver_local(&config, &path, &route_reference)
             .expect_err("oversized local projection must refuse before custody")
@@ -2212,7 +2241,7 @@ mod tests {
     fn local_inbox_post_create_failure_is_unknown_and_duplicate_does_not_write_again() {
         let root = TempDir::new().expect("temporary root");
         let config = local_config(&root);
-        let path = write_intent(&root, local_intent());
+        let path = write_intent(&root, &local_intent());
         let first = deliver_local_with(&config, &path, "local.ops", &FailingWrite)
             .expect("retain uncertain local write");
         assert_eq!(first["delivery_state"], "unknown");
@@ -2233,7 +2262,7 @@ mod tests {
     fn local_inbox_changed_directory_for_same_event_refuses_retargeting() {
         let root = TempDir::new().expect("temporary root");
         let mut config = local_config(&root);
-        let path = write_intent(&root, local_intent());
+        let path = write_intent(&root, &local_intent());
         deliver_local(&config, &path, "local.ops").expect("first local delivery");
         let replacement = root.path().join("replacement-inbox");
         fs::create_dir(&replacement).expect("create replacement inbox");
@@ -2250,7 +2279,7 @@ mod tests {
         fs::create_dir(root.path().join("neighbor")).unwrap();
         config.notification_routes[0].local_inbox_directory =
             Some(root.path().join("neighbor/../inbox"));
-        let path = write_intent(&root, local_intent());
+        let path = write_intent(&root, &local_intent());
         assert!(deliver_local(&config, &path, "local.ops").is_err());
         assert_eq!(inspect(&config, None).unwrap(), json!([]));
     }
@@ -2259,7 +2288,7 @@ mod tests {
     async fn https_command_refuses_local_route_before_new_or_duplicate_custody() {
         let root = TempDir::new().unwrap();
         let config = local_config(&root);
-        let path = write_intent(&root, local_intent());
+        let path = write_intent(&root, &local_intent());
         for existing in [false, true] {
             if existing {
                 deliver_local(&config, &path, "local.ops").unwrap();
@@ -2286,7 +2315,7 @@ mod tests {
     async fn network_disabled_submission_is_retained_as_a_refusal_without_endpoint_resolution() {
         let root = TempDir::new().expect("temporary notification root");
         let config = config(&root);
-        let path = write_intent(&root, intent("check storage", "operator_assertion", None));
+        let path = write_intent(&root, &intent("check storage", "operator_assertion", None));
         let result = submit_with_dispatch(
             &config,
             &path,
@@ -2312,9 +2341,14 @@ mod tests {
         ] {
             let root = TempDir::new().expect("temporary notification root");
             let config = config(&root);
-            let path = write_intent(&root, intent("check storage", "operator_assertion", None));
-            let result =
-                submit_with_dispatch(&config, &path, "ops.primary", true, endpoint, |_| {
+            let path = write_intent(&root, &intent("check storage", "operator_assertion", None));
+            let result = submit_with_dispatch(
+                &config,
+                &path,
+                "ops.primary",
+                true,
+                FIXTURE_ENDPOINT,
+                |_| {
                     Ok(move |endpoint, payload, timeout| async move {
                         assert_eq!(endpoint, "https://fixture.invalid/notification");
                         assert_eq!(timeout, 2_000);
@@ -2325,9 +2359,10 @@ mod tests {
                         );
                         Ok(outcome)
                     })
-                })
-                .await
-                .expect("fake transport result retained");
+                },
+            )
+            .await
+            .expect("fake transport result retained");
             assert_eq!(result["delivery_state"], expected);
             let status =
                 inspect(&config, result["notification_id"].as_str()).expect("inspect result");
@@ -2346,24 +2381,38 @@ mod tests {
     async fn unknown_terminal_result_is_not_automatically_retried_and_exact_duplicate_converges() {
         let root = TempDir::new().expect("temporary notification root");
         let config = config(&root);
-        let path = write_intent(&root, intent("check storage", "operator_assertion", None));
+        let path = write_intent(&root, &intent("check storage", "operator_assertion", None));
         let calls = Arc::new(AtomicUsize::new(0));
         let first_calls = Arc::clone(&calls);
-        let first = submit_with_dispatch(&config, &path, "ops.primary", true, endpoint, |_| {
-            Ok(move |_, _, _| {
-                first_calls.fetch_add(1, Ordering::SeqCst);
-                async { Ok(TransportResult::Unknown) }
-            })
-        })
+        let first = submit_with_dispatch(
+            &config,
+            &path,
+            "ops.primary",
+            true,
+            FIXTURE_ENDPOINT,
+            |_| {
+                Ok(move |_, _, _| {
+                    first_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(TransportResult::Unknown) }
+                })
+            },
+        )
         .await
         .expect("unknown retained");
         let second_calls = Arc::clone(&calls);
-        let second = submit_with_dispatch(&config, &path, "ops.primary", true, endpoint, |_| {
-            Ok(move |_, _, _| {
-                second_calls.fetch_add(1, Ordering::SeqCst);
-                async { Ok(TransportResult::Accepted(200)) }
-            })
-        })
+        let second = submit_with_dispatch(
+            &config,
+            &path,
+            "ops.primary",
+            true,
+            FIXTURE_ENDPOINT,
+            |_| {
+                Ok(move |_, _, _| {
+                    second_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(TransportResult::Accepted(200)) }
+                })
+            },
+        )
         .await
         .expect("exact duplicate converges");
         assert_eq!(first, second);
@@ -2378,29 +2427,42 @@ mod tests {
     async fn material_duplicate_mismatch_and_invalid_routes_are_refused_before_dispatch() {
         let root = TempDir::new().expect("temporary notification root");
         let config = config(&root);
-        let path = write_intent(&root, intent("check storage", "operator_assertion", None));
-        submit_with_dispatch(&config, &path, "ops.primary", false, endpoint, |_| {
-            Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-        })
+        let path = write_intent(&root, &intent("check storage", "operator_assertion", None));
+        submit_with_dispatch(
+            &config,
+            &path,
+            "ops.primary",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
         .await
         .expect("initial refusal retained");
         let mismatch = write_intent(
             &root,
-            intent("different material", "operator_assertion", None),
+            &intent("different material", "operator_assertion", None),
         );
-        let error =
-            submit_with_dispatch(&config, &mismatch, "ops.primary", false, endpoint, |_| {
-                Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-            })
-            .await
-            .expect_err("content change must not retarget identity");
+        let error = submit_with_dispatch(
+            &config,
+            &mismatch,
+            "ops.primary",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
+        .await
+        .expect_err("content change must not retarget identity");
         assert!(error.to_string().contains("different canonical intent"));
-        let route_error =
-            submit_with_dispatch(&config, &path, "missing.route", false, endpoint, |_| {
-                Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-            })
-            .await
-            .expect_err("missing route rejected");
+        let route_error = submit_with_dispatch(
+            &config,
+            &path,
+            "missing.route",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
+        .await
+        .expect_err("missing route rejected");
         assert!(route_error.to_string().contains("does not match"));
         let mut missing_config = config.clone();
         missing_config.notification_routes[0].reference = "other.route".into();
@@ -2409,7 +2471,7 @@ mod tests {
             &path,
             "ops.primary",
             false,
-            endpoint,
+            FIXTURE_ENDPOINT,
             |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
         )
         .await
@@ -2422,17 +2484,15 @@ mod tests {
         for prepare in [false, true] {
             let root = TempDir::new().expect("temporary notification root");
             let config = config(&root);
-            let path = write_intent(&root, intent("check storage", "operator_assertion", None));
+            let path = write_intent(&root, &intent("check storage", "operator_assertion", None));
             let result = if prepare {
                 submit_with_dispatch(
                     &config,
                     &path,
                     "ops.primary",
                     true,
-                    endpoint,
-                    |_| -> Result<
-                        fn(String, Vec<u8>, u64) -> std::future::Ready<Result<TransportResult>>,
-                    > { bail!("fixture client construction failed") },
+                    FIXTURE_ENDPOINT,
+                    |_| -> Result<FixtureDispatch> { bail!("fixture client construction failed") },
                 )
                 .await
             } else {
@@ -2474,22 +2534,27 @@ mod tests {
     async fn changed_policy_binding_is_not_an_exact_duplicate() {
         let root = TempDir::new().expect("temporary notification root");
         let config = config(&root);
-        let path = write_intent(&root, intent("check storage", "operator_assertion", None));
-        submit_with_dispatch(&config, &path, "ops.primary", false, endpoint, |_| {
-            Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-        })
+        let path = write_intent(&root, &intent("check storage", "operator_assertion", None));
+        submit_with_dispatch(
+            &config,
+            &path,
+            "ops.primary",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
         .await
         .expect("initial retention");
         let mut changed = intent("check storage", "operator_assertion", None);
         changed["attention_policy_digest"] =
             json!("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
-        let changed_path = write_intent(&root, changed);
+        let changed_path = write_intent(&root, &changed);
         let error = submit_with_dispatch(
             &config,
             &changed_path,
             "ops.primary",
             false,
-            endpoint,
+            FIXTURE_ENDPOINT,
             |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
         )
         .await
@@ -2606,19 +2671,24 @@ mod tests {
         let root = TempDir::new().expect("temporary notification root");
         let path = write_intent(
             &root,
-            intent(
+            &intent(
                 "check storage",
                 "nightshift_receipt",
-                Some(json!({
+                Some(&json!({
                     "schema":"nightshift.project-predicate-attention-replay-bundle/v1",
                     "receipt_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 })),
             ),
         );
         let config = config(&root);
-        let error = submit_with_dispatch(&config, &path, "ops.primary", false, endpoint, |_| {
-            Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-        })
+        let error = submit_with_dispatch(
+            &config,
+            &path,
+            "ops.primary",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
         .await
         .expect_err("substituted owner receipt is rejected");
         assert!(error.to_string().contains("replay is not configured"));
@@ -2635,7 +2705,11 @@ mod tests {
         );
         let path = write_intent(
             &root,
-            intent("check storage", "nightshift_receipt", Some(replay_bundle())),
+            &intent(
+                "check storage",
+                "nightshift_receipt",
+                Some(&replay_bundle()),
+            ),
         );
         let result = submit_with_dispatch(
             &config,
@@ -2656,7 +2730,7 @@ mod tests {
         let parsed: Intent = serde_json::from_value(intent(
             "check storage",
             "nightshift_receipt",
-            Some(replay_bundle()),
+            Some(&replay_bundle()),
         ))
         .unwrap();
 
@@ -2709,18 +2783,21 @@ mod tests {
                 "policy" => {
                     bundle["policy"]["policy_digest"] = json!(
                         "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                    )
+                    );
                 }
                 "receipt" => {
                     bundle["receipt"]["receipt_digest"] = json!(
                         "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                    )
+                    );
                 }
                 _ => bundle["receipt"]["disposition"] = json!("NO_ATTENTION"),
             }
-            let parsed: Intent =
-                serde_json::from_value(intent("check storage", "nightshift_receipt", Some(bundle)))
-                    .unwrap();
+            let parsed: Intent = serde_json::from_value(intent(
+                "check storage",
+                "nightshift_receipt",
+                Some(&bundle),
+            ))
+            .unwrap();
             assert!(
                 replay_nightshift(&route, &parsed)
                     .unwrap_err()
@@ -2737,7 +2814,11 @@ mod tests {
             let root = TempDir::new().unwrap();
             let mut route = route(NotificationTransportKind::Slack);
             configure_replay(&root, &mut route, "#!/bin/sh\nexit 99\n");
-            let mut value = intent("check storage", "nightshift_receipt", Some(replay_bundle()));
+            let mut value = intent(
+                "check storage",
+                "nightshift_receipt",
+                Some(&replay_bundle()),
+            );
             value[field] =
                 json!("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
             let parsed: Intent = serde_json::from_value(value).unwrap();
@@ -2986,7 +3067,7 @@ mod tests {
         let config = pagerduty_config(&root);
         let mut value = pagerduty_intent("trigger", "event-1", "inspect");
         value["condition"]["target_class"] = json!("123e4567-e89b-12d3-a456-426614174000");
-        let path = write_intent(&root, value);
+        let path = write_intent(&root, &value);
         let error = submit_with_dispatch(
             &config,
             &path,
@@ -3136,7 +3217,7 @@ mod tests {
         let config = pagerduty_config(&root);
         let path = write_intent(
             &root,
-            pagerduty_intent("trigger", "event-1", "no fresh acquisition"),
+            &pagerduty_intent("trigger", "event-1", "no fresh acquisition"),
         );
         let (url, server) = serve_once(
             "202 Accepted",
@@ -3207,7 +3288,7 @@ mod tests {
         ] {
             let root = TempDir::new().unwrap();
             let config = pagerduty_config(&root);
-            let path = write_intent(&root, pagerduty_intent("trigger", "event-1", "inspect"));
+            let path = write_intent(&root, &pagerduty_intent("trigger", "event-1", "inspect"));
             let result = submit_with_dispatch(
                 &config,
                 &path,
@@ -3238,16 +3319,21 @@ mod tests {
         let config = pagerduty_config(&root);
         let mut v2_on_slack = pagerduty_intent("trigger", "event-1", "inspect");
         v2_on_slack["route_reference"] = json!("ops.primary");
-        let path = write_intent(&root, v2_on_slack);
-        let error = submit_with_dispatch(&config, &path, "ops.primary", false, endpoint, |_| {
-            Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-        })
+        let path = write_intent(&root, &v2_on_slack);
+        let error = submit_with_dispatch(
+            &config,
+            &path,
+            "ops.primary",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("pagerduty routes accept only"));
         let mut v1_on_pagerduty = intent("check storage", "operator_assertion", None);
         v1_on_pagerduty["route_reference"] = json!("pd.ops");
-        let path = write_intent(&root, v1_on_pagerduty);
+        let path = write_intent(&root, &v1_on_pagerduty);
         assert!(
             submit_with_dispatch(&config, &path, "pd.ops", false, routing_key, |_| {
                 Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
@@ -3262,7 +3348,7 @@ mod tests {
     async fn duplicate_pagerduty_intent_converges_without_a_second_send() {
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);
-        let path = write_intent(&root, pagerduty_intent("trigger", "event-1", "inspect"));
+        let path = write_intent(&root, &pagerduty_intent("trigger", "event-1", "inspect"));
         let calls = Arc::new(AtomicUsize::new(0));
         let mut results = Vec::new();
         for _ in 0..2 {
@@ -3281,7 +3367,7 @@ mod tests {
         assert_eq!(results[0], results[1]);
         assert_eq!(results[0]["dedup_key"], DEDUP);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        write_intent(&root, pagerduty_intent("trigger", "event-1", "changed"));
+        write_intent(&root, &pagerduty_intent("trigger", "event-1", "changed"));
         assert!(
             submit_with_dispatch(&config, &path, "pd.ops", true, routing_key, |_| {
                 Ok(|_, _, _| async { panic!("changed material must not dispatch") })
@@ -3305,7 +3391,7 @@ mod tests {
             ("trigger", "event-3", "no fresh acquisition for 20 minutes"),
             ("resolve", "event-4", "acquisition resumed"),
         ] {
-            let path = write_intent(&root, pagerduty_intent(action, event, summary));
+            let path = write_intent(&root, &pagerduty_intent(action, event, summary));
             let sent = Arc::clone(&sent);
             let result = submit_with_dispatch(&config, &path, "pd.ops", true, routing_key, |_| {
                 Ok(move |key: String, body: Vec<u8>, _| {
@@ -3342,7 +3428,7 @@ mod tests {
     async fn claimed_without_terminal_stays_unknown_and_resubmit_sends_the_same_condition() {
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);
-        let path = write_intent(&root, pagerduty_intent("trigger", "event-1", "inspect"));
+        let path = write_intent(&root, &pagerduty_intent("trigger", "event-1", "inspect"));
         // A dispatch that never returns a terminal result models a crash
         // after the claim was committed.
         assert!(
@@ -3407,13 +3493,17 @@ mod tests {
                 .to_string()
                 .contains("accepted")
         );
-        let slack_path = write_intent(&root, intent("check storage", "operator_assertion", None));
-        let slack =
-            submit_with_dispatch(&config, &slack_path, "ops.primary", false, endpoint, |_| {
-                Ok(|_, _, _| async { Ok(TransportResult::Unknown) })
-            })
-            .await
-            .unwrap();
+        let slack_path = write_intent(&root, &intent("check storage", "operator_assertion", None));
+        let slack = submit_with_dispatch(
+            &config,
+            &slack_path,
+            "ops.primary",
+            false,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Unknown) }),
+        )
+        .await
+        .unwrap();
         assert!(
             prepare_resubmission(
                 &config,
@@ -3457,7 +3547,7 @@ mod tests {
         enable_network: bool,
         result: TransportResult,
     ) -> Value {
-        let path = write_intent(root, intent);
+        let path = write_intent(root, &intent);
         submit_with_dispatch(config, &path, "pd.ops", enable_network, routing_key, |_| {
             Ok(move |_, _, _| async move { Ok(result) })
         })
@@ -3534,10 +3624,15 @@ mod tests {
 
         // An accepted delivery on another route or for another condition does
         // not hide the failed trigger.
-        let slack_path = write_intent(&root, intent("check storage", "operator_assertion", None));
-        submit_with_dispatch(&config, &slack_path, "ops.primary", true, endpoint, |_| {
-            Ok(|_, _, _| async { Ok(TransportResult::Accepted(200)) })
-        })
+        let slack_path = write_intent(&root, &intent("check storage", "operator_assertion", None));
+        submit_with_dispatch(
+            &config,
+            &slack_path,
+            "ops.primary",
+            true,
+            FIXTURE_ENDPOINT,
+            |_| Ok(|_, _, _| async { Ok(TransportResult::Accepted(200)) }),
+        )
         .await
         .unwrap();
         let mut other = pagerduty_intent("trigger", "event-2", "inspect");
@@ -3572,7 +3667,7 @@ mod tests {
     async fn status_export_degrades_on_key_refusal_and_not_on_an_in_flight_claim() {
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);
-        let path = write_intent(&root, pagerduty_intent("trigger", "event-1", "inspect"));
+        let path = write_intent(&root, &pagerduty_intent("trigger", "event-1", "inspect"));
         submit_with_dispatch(
             &config,
             &path,
@@ -3592,7 +3687,7 @@ mod tests {
 
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);
-        let path = write_intent(&root, pagerduty_intent("trigger", "event-1", "inspect"));
+        let path = write_intent(&root, &pagerduty_intent("trigger", "event-1", "inspect"));
         assert!(
             submit_with_dispatch(&config, &path, "pd.ops", true, routing_key, |_| {
                 Ok(|_, _, _| async { bail!("still in flight") })
@@ -3721,7 +3816,7 @@ mod tests {
         let mut v2 = pagerduty_intent("trigger", "event-1", "inspect");
         v2["response_class"] = json!("Page");
         for (value, route) in [(v1, "ops.primary"), (v2, "pd.ops")] {
-            let path = write_intent(&root, value);
+            let path = write_intent(&root, &value);
             let error = submit_with_dispatch(
                 &config,
                 &path,
@@ -3755,7 +3850,7 @@ mod tests {
                     value.as_object_mut().unwrap().remove("response_class");
                 }
             }
-            let path = write_intent(&root, value);
+            let path = write_intent(&root, &value);
             let result = submit_with_dispatch(
                 &config,
                 &path,
@@ -3797,7 +3892,7 @@ mod tests {
         // The route enrolls no verifier, so any replay attempt fails.
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);
-        let path = write_intent(&root, value.clone());
+        let path = write_intent(&root, &value);
         let error = submit_with_dispatch(
             &config,
             &path,
@@ -3816,7 +3911,7 @@ mod tests {
         assert_eq!(inspect(&config, None).unwrap(), json!([]));
 
         value["response_class"] = json!("attention");
-        let path = write_intent(&root, value);
+        let path = write_intent(&root, &value);
         let result = submit_with_dispatch(
             &config,
             &path,

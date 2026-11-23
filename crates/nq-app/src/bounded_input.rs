@@ -20,6 +20,10 @@ fn capture(path: &Path) -> Result<File> {
 /// Open a readable descriptor only after capturing and checking a regular inode.
 /// Callers retaining this descriptor may hash and execute that same inode; this
 /// does not seal its contents or its dynamic runtime dependencies.
+///
+/// # Errors
+///
+/// Returns an error if the inode is unavailable or non-regular, or Linux procfs access fails.
 pub fn open_regular(path: &Path) -> Result<File> {
     #[cfg(target_os = "linux")]
     {
@@ -56,6 +60,11 @@ fn read_captured(reference: &File, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Read up to the byte limit from a captured regular file.
+///
+/// # Errors
+///
+/// Returns an error for unsupported files or platforms, oversized inputs, or failed reads.
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {

@@ -217,7 +217,7 @@ retry_backoff_seconds = 1
 max_retry_backoff_seconds = 10
 
 [watchers.resources]
-max_response_bytes = 1048576
+max_response_bytes = 1_048_576
 max_stderr_bytes = 65536
 max_observations = 1
 max_address_space_bytes = 536870912
@@ -1038,7 +1038,7 @@ fn backup_on_another_filesystem_is_an_archive_until_explicit_restore() {
         let config = write_config(source.path(), "cross-device", &database);
         // Exercise both automatic reserve provenance and explicit fixed policy.
         let policy = if explicit {
-            "\n[retention]\nbyte_ceiling = 16777216\nreserve_bytes = 1048576\nauxiliary_bytes = 1048576\n"
+            "\n[retention]\nbyte_ceiling = 16_777_216\nreserve_bytes = 1_048_576\nauxiliary_bytes = 1_048_576\n"
         } else {
             ""
         };
@@ -1081,10 +1081,10 @@ fn backup_on_another_filesystem_is_an_archive_until_explicit_restore() {
         success(run(nq, &restored_config, &["status", "export"]));
         let admitted = nq_store::Store::open_with_capacity(
             &restored,
-            604800,
-            explicit.then_some(16777216),
-            explicit.then_some(1048576),
-            explicit.then_some(1048576),
+            604_800,
+            explicit.then_some(16_777_216),
+            explicit.then_some(1_048_576),
+            explicit.then_some(1_048_576),
         )
         .expect("restored store admits writable reopen with original policy intent");
         admitted.validate().unwrap();
@@ -1306,10 +1306,13 @@ fn exact_v3_upgrade_accepts_typed_empty_history_and_refuses_semantic_or_schema_d
     assert_eq!(receipt_v13.from_version, 13);
     assert_eq!(receipt_v13.to_version, 14);
     assert_eq!(receipt_v13.result, "migrated");
-    let v13_backup = PathBuf::from(&receipt_v13.backup_location);
-    assert_eq!(sha256_file(&v13_backup), receipt_v13.backup_digest);
+    let bounded_retention_backup = PathBuf::from(&receipt_v13.backup_location);
     assert_eq!(
-        nq_store::Store::database_schema_version(&v13_backup).unwrap(),
+        sha256_file(&bounded_retention_backup),
+        receipt_v13.backup_digest
+    );
+    assert_eq!(
+        nq_store::Store::database_schema_version(&bounded_retention_backup).unwrap(),
         13
     );
     assert_eq!(
@@ -1325,10 +1328,13 @@ fn exact_v3_upgrade_accepts_typed_empty_history_and_refuses_semantic_or_schema_d
     assert_eq!(receipt_v14.from_version, 14);
     assert_eq!(receipt_v14.to_version, 15);
     assert_eq!(receipt_v14.result, "migrated");
-    let v14_backup = PathBuf::from(&receipt_v14.backup_location);
-    assert_eq!(sha256_file(&v14_backup), receipt_v14.backup_digest);
+    let declared_holes_backup = PathBuf::from(&receipt_v14.backup_location);
     assert_eq!(
-        nq_store::Store::database_schema_version(&v14_backup).unwrap(),
+        sha256_file(&declared_holes_backup),
+        receipt_v14.backup_digest
+    );
+    assert_eq!(
+        nq_store::Store::database_schema_version(&declared_holes_backup).unwrap(),
         14
     );
     assert_eq!(

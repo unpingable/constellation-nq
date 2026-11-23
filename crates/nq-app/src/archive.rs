@@ -307,10 +307,8 @@ fn validate_historical_semantics(store: &Store) -> Result<HistoricalSemanticCoun
     let mut after = None;
     let mut through = None;
     if boundary.generation > 0 {
-        after = Some(
-            u64::try_from(boundary.evaluation_floor)
-                .context("evaluation floor is negative")?,
-        );
+        after =
+            Some(u64::try_from(boundary.evaluation_floor).context("evaluation floor is negative")?);
         through = Some(
             u64::try_from(store.latest_evaluation_sequence()?)
                 .context("latest evaluation sequence is negative")?,
@@ -892,7 +890,9 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
         schema_version: nq_store::SCHEMA_VERSION,
         schema_artifact_digest: nq_store::schema_artifact_digest(),
         source_openable,
-        complete_history: retention.as_ref().map(|retention| retention.generation == 0),
+        complete_history: retention
+            .as_ref()
+            .map(|retention| retention.generation == 0),
         retention,
         manifest_sha256,
     };
@@ -2271,17 +2271,17 @@ mod tests {
             })),
         };
         drop(Store::upgrade_v13_to_v14(&database, &v13_receipt).expect("upgrade schema-v13 store"));
-        let v14_backup_path = root.join("nq-v14.pre-upgrade.db");
-        let v14_backup =
-            Store::backup_v14_verified(&database, &v14_backup_path).expect("verify v14 backup");
-        let v14_receipt = nq_store::UpgradeReceiptInput {
+        let retained_backup_path = root.join("nq-v14.pre-upgrade.db");
+        let retained_backup = Store::backup_v14_verified(&database, &retained_backup_path)
+            .expect("verify v14 backup");
+        let declared_holes_migration = nq_store::UpgradeReceiptInput {
             receipt_id: "upgrade-archive-v14-v15".into(),
             from_schema_version: 14,
             to_schema_version: 15,
             migrations: canonical(&serde_json::json!(["schema_v14_to_v15_declared_holes"])),
             binary_digest: nq_protocol::sha256_bytes(b"archive-upgrade-binary").into_string(),
-            backup_digest: v14_backup.sha256,
-            backup_location: v14_backup.path.to_string_lossy().into_owned(),
+            backup_digest: retained_backup.sha256,
+            backup_location: retained_backup.path.to_string_lossy().into_owned(),
             started_at: "2026-07-20T12:00:12Z".into(),
             finished_at: "2026-07-20T12:00:13Z".into(),
             result: "migrated".into(),
@@ -2293,7 +2293,10 @@ mod tests {
                 "backup_reopened":true
             })),
         };
-        drop(Store::upgrade_v14_to_v15(&database, &v14_receipt).expect("upgrade schema-v14 store"));
+        drop(
+            Store::upgrade_v14_to_v15(&database, &declared_holes_migration)
+                .expect("upgrade schema-v14 store"),
+        );
         let config = write_config(root, &database);
         let archive = root.join("archive");
         create_archive(&config, &archive).expect("create migrated-v3 archive");

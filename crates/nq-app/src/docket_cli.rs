@@ -12,6 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Acquire and qualify a record through the pinned Docket read-only interface.
+///
+/// # Errors
+///
+/// Returns an error if inputs, the executable pin, or state are invalid, or if
+/// bounded acquisition or qualification cannot produce a receipt.
 pub fn run(
     binary: &Path,
     expected: &str,

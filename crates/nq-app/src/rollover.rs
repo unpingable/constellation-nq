@@ -728,8 +728,8 @@ mod tests {
 
     const AT: &str = "2026-09-14T12:00:00Z";
 
-    fn document(value: Value) -> CanonicalDocument {
-        CanonicalDocument::from_serializable(&value).expect("canonical fixture")
+    fn document(value: &Value) -> CanonicalDocument {
+        CanonicalDocument::from_serializable(value).expect("canonical fixture")
     }
 
     fn store() -> (TempDir, Store) {
@@ -739,7 +739,7 @@ mod tests {
     }
 
     fn install_definition(store: &mut Store) {
-        let definition = document(json!({
+        let definition = document(&json!({
             "schema":"nq.saved-check-definition/v1",
             "reference":"fixture.saved-check",
             "source_identity":"fixture-source",
@@ -768,7 +768,7 @@ mod tests {
                 "definition-fixture",
                 evaluation_id,
                 "2026-09-14T11:30:00Z",
-                &document(json!({"binding":{"fixture":true}})),
+                &document(&json!({"binding":{"fixture":true}})),
             )
             .expect("claim evaluation");
     }
@@ -796,7 +796,7 @@ mod tests {
                 event_number: 0,
                 occurred_at: "2026-09-14T11:30:01Z".into(),
                 outcome: "failed".into(),
-                detail: document(json!({"binding":{"fixture":true},"read_attempted_at":"2026-09-14T11:30:01Z","refusal_reason":null})),
+                detail: document(&json!({"binding":{"fixture":true},"read_attempted_at":"2026-09-14T11:30:01Z","refusal_reason":null})),
                 evaluation_id: Some("evaluation-terminal".into()),
             })
             .expect("terminal event");
@@ -807,8 +807,8 @@ mod tests {
     }
 
     fn notification(store: &mut Store, id: &str) {
-        let policy_digest = document(json!({"policy":true})).digest().to_owned();
-        let intent = document(json!({
+        let policy_digest = document(&json!({"policy":true})).digest().to_owned();
+        let intent = document(&json!({
             "schema":"nq.notification_delivery_intent.v1",
             "attention_kind":"operator_assertion",
             "stable_event_id":format!("event-{id}"),
@@ -822,7 +822,7 @@ mod tests {
             "inspection_reference":"fixture://notification",
             "owner_receipt":null
         }));
-        let payload = document(json!({"fixture":"payload"}));
+        let payload = document(&json!({"fixture":"payload"}));
         store
             .retain_notification_delivery(
                 &NotificationInput {
@@ -856,10 +856,10 @@ mod tests {
     #[test]
     fn terminal_pagerduty_record_outside_the_current_registry_is_transferable() {
         let (_root, mut store) = store();
-        let intent = document(crate::notification::historical_pagerduty_intent(
+        let intent = document(&crate::notification::historical_pagerduty_intent(
             "pd.ops", "event-1",
         ));
-        let payload = document(json!({"dedup_key":"fixture","event_action":"trigger"}));
+        let payload = document(&json!({"dedup_key":"fixture","event_action":"trigger"}));
         store
             .retain_notification_delivery(
                 &NotificationInput {
@@ -895,7 +895,7 @@ mod tests {
                     event_number: number,
                     occurred_at: format!("2026-09-14T11:01:0{number}Z"),
                     outcome: outcome.into(),
-                    detail: document(json!({"reason":"server_error"})),
+                    detail: document(&json!({"reason":"server_error"})),
                 })
                 .expect("append event");
         }
@@ -916,7 +916,7 @@ mod tests {
                 event_number: 1,
                 occurred_at: "2026-09-14T11:01:00Z".into(),
                 outcome: "claimed".into(),
-                detail: document(json!({"fixture":"claim"})),
+                detail: document(&json!({"fixture":"claim"})),
             })
             .expect("append claim");
         let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
@@ -931,7 +931,7 @@ mod tests {
             event_number: 1,
             occurred_at: "2026-09-14T11:01:00Z".into(),
             outcome: "accepted".into(),
-            detail_json: document(json!({"fixture":"invalid-first-event"}))
+            detail_json: document(&json!({"fixture":"invalid-first-event"}))
                 .as_bytes()
                 .to_vec(),
         }];
@@ -982,7 +982,7 @@ mod tests {
             ("current", "2026-09-14T11:00:00Z", "2026-09-14T13:00:00Z"),
             ("future", "2026-09-14T13:00:00Z", "2026-09-14T14:00:00Z"),
         ] {
-            let declaration = document(json!({
+            let declaration = document(&json!({
                 "schema":"nq.maintenance-declaration/v1",
                 "maintenance_id":id,
                 "declared_by":"fixture",

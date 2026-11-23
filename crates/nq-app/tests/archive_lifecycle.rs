@@ -129,41 +129,7 @@ fn interrupted_archive_leaves_the_live_store_usable_and_a_repeat_seals() {
     let archives = root.join("archives");
     fs::create_dir(&archives).expect("archive parent");
     let destination = archives.join("nq-archive");
-    let mut child = Command::new(&nq)
-        .arg("--config")
-        .arg(&config)
-        .args(["admin", "archive", "--destination"])
-        .arg(&destination)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("archive process");
-    let started = Instant::now();
-    let staging = loop {
-        let partial = fs::read_dir(&archives)
-            .expect("archive parent")
-            .map(|entry| entry.expect("entry").path())
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".nq-archive-"))
-            });
-        if let Some(partial) = partial {
-            break partial;
-        }
-        assert!(
-            child.try_wait().expect("archive status").is_none(),
-            "archive finished before it could be interrupted"
-        );
-        assert!(started.elapsed() < Duration::from_secs(60), "no staging");
-        thread::sleep(Duration::from_millis(1));
-    };
-    thread::sleep(Duration::from_millis(50));
-    assert!(
-        child.try_wait().expect("archive status").is_none(),
-        "archive finished before it could be interrupted"
-    );
-    child.kill().expect("SIGKILL the archive");
-    assert!(!child.wait().expect("archive exit").success());
+    let staging = interrupt_archive_during_staging(&nq, &config, &archives, &destination);
 
     // Nothing was sealed at the destination; the live lock is the same inode
     // and the kernel released the dead process's guard.
@@ -225,4 +191,48 @@ fn interrupted_archive_leaves_the_live_store_usable_and_a_repeat_seals() {
     run_and_stop_nqd(&config, &socket);
     assert_eq!(stop_records(&database), 2);
     assert_lock_released(&lock, lock_inode);
+}
+
+fn interrupt_archive_during_staging(
+    nq: &Path,
+    config: &Path,
+    archives: &Path,
+    destination: &Path,
+) -> PathBuf {
+    let mut child = Command::new(nq)
+        .arg("--config")
+        .arg(config)
+        .args(["admin", "archive", "--destination"])
+        .arg(destination)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("archive process");
+    let started = Instant::now();
+    let staging = loop {
+        let partial = fs::read_dir(archives)
+            .expect("archive parent")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".nq-archive-"))
+            });
+        if let Some(partial) = partial {
+            break partial;
+        }
+        assert!(
+            child.try_wait().expect("archive status").is_none(),
+            "archive finished before it could be interrupted"
+        );
+        assert!(started.elapsed() < Duration::from_secs(60), "no staging");
+        thread::sleep(Duration::from_millis(1));
+    };
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        child.try_wait().expect("archive status").is_none(),
+        "archive finished before it could be interrupted"
+    );
+    child.kill().expect("SIGKILL the archive");
+    assert!(!child.wait().expect("archive exit").success());
+    staging
 }

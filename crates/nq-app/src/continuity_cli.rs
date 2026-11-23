@@ -1,6 +1,11 @@
 //! Bounded factual projection of exact externally acquired Continuity bytes.
 use anyhow::Result;
 use std::path::Path;
+/// Qualify the exact Continuity export against its binding and retained history.
+///
+/// # Errors
+///
+/// Returns an error when input cannot be read or decoded, or qualification fails.
 pub fn run(record: &Path, binding: &Path, history: &Path) -> Result<()> {
     let raw = crate::bounded_input::read(record, 2 * 1024 * 1024)?;
     let policy = crate::bounded_input::read(binding, 16384)?;

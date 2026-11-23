@@ -1,6 +1,11 @@
 //! Read-only closed qualification of independently acquired Labelwatch facts.
 use anyhow::Result;
 use std::path::Path;
+/// Qualify the bounded Labelwatch maintenance evidence described by the request.
+///
+/// # Errors
+///
+/// Returns an error if inputs cannot be read or decoded, or qualification fails.
 pub fn run(source: &Path, request: &Path) -> Result<()> {
     let raw = crate::bounded_input::read(source, 2 * 1024 * 1024)?;
     let request_raw = crate::bounded_input::read(request, 2 * 1024 * 1024)?;

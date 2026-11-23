@@ -210,7 +210,7 @@ fn collect(fixture: &Fixture, load: f64) {
     );
 }
 
-/// (revision, kind, evaluation source_expired, event_id), in revision order.
+/// Tuples of revision, kind, evaluation `source_expired` status, and `event_id`, ordered by revision.
 fn finding_events(database: &Path) -> Vec<(i64, String, i64, String)> {
     let connection =
         rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -389,8 +389,14 @@ fn resolved_finding_closure_is_reclaimed_and_every_reader_declares_the_gap() {
         "{doctor}"
     );
     let residue = &retention["residue"];
-    assert_eq!(residue["compact_evaluations"], retention["compact_evaluations"], "{doctor}");
-    assert!(residue["compact_raw_submissions"].as_i64().unwrap() >= 1, "{doctor}");
+    assert_eq!(
+        residue["compact_evaluations"], retention["compact_evaluations"],
+        "{doctor}"
+    );
+    assert!(
+        residue["compact_raw_submissions"].as_i64().unwrap() >= 1,
+        "{doctor}"
+    );
     assert!(residue["anchor_runs"].as_i64().unwrap() >= 1, "{doctor}");
     assert!(residue["finding_events"].as_i64().unwrap() >= 4, "{doctor}");
     assert!(

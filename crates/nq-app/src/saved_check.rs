@@ -1,6 +1,6 @@
 //! Canonical local contracts for saved checks and maintenance declarations.
 //!
-//! One bounded SQLite read yields a local check result. Store custody and
+//! One bounded `SQLite` read yields a local check result. Store custody and
 //! caller-supplied source observations do not confer diagnostic admissibility,
 //! attention, admission, or notification authority.
 
@@ -30,13 +30,16 @@ pub enum SavedCheckMode {
 /// Canonical saved-check definition, before durable installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SavedCheckSchema {
+    /// Version 1 of a canonical saved-check definition.
     #[serde(rename = "nq.saved-check-definition/v1")]
     V1,
 }
 
+/// A local read-only query and predicate with a caller-bound source identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedCheckDefinition {
+    /// Schema identifier of the definition.
     pub schema: SavedCheckSchema,
     /// Stable operator-selected reference.
     pub reference: String,
@@ -61,13 +64,16 @@ pub struct SavedCheckDefinition {
 /// Append-only declaration of an expected scoped disturbance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaintenanceSchema {
+    /// Version 1 of a maintenance declaration.
     #[serde(rename = "nq.maintenance-declaration/v1")]
     V1,
 }
 
+/// An operator's expected disturbance over a fixed period and scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintenanceDeclaration {
+    /// Schema identifier of the declaration.
     pub schema: MaintenanceSchema,
     /// Stable declaration identifier.
     pub maintenance_id: String,
@@ -90,24 +96,35 @@ pub struct MaintenanceDeclaration {
 /// Bounded, non-authoritative saved-check evaluation result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedCheckOutcome {
+    /// The bounded query result satisfied the predicate.
     Passed,
+    /// The bounded query result breached the predicate.
     Failed,
+    /// Evaluation was unavailable, with a bounded reason code.
     Refused(&'static str),
 }
 
-/// Fixed limits on returned evidence and SQLite work.
+/// Maximum number of rows in the bounded query result.
 pub const MAX_RESULT_ROWS: usize = 1_024;
+/// Maximum aggregate byte size of query results.
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
+/// Time bound for local query execution and the busy wait.
 pub const MAX_EXECUTION_TIME: Duration = Duration::from_secs(2);
 
 /// A declaration can annotate, but never alter, an underlying condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceAnnotation {
+    /// A matching declaration covers the requested time.
     Covered,
+    /// The selected matching declaration had already expired.
     Overrun,
 }
 
 /// Select a matching declaration using the legacy active/expired precedence.
+///
+/// # Errors
+///
+/// Returns an error if a retained declaration or its time is invalid.
 pub fn maintenance_annotation<'a>(
     declarations: impl IntoIterator<Item = (&'a MaintenanceDeclaration, DateTime<Utc>)>,
     component: &str,
@@ -186,7 +203,11 @@ fn wildcard_matches(pattern: &str, subject: &str) -> bool {
     previous[subject.len()]
 }
 
-/// Evaluate one saved check against an explicit local SQLite target.
+/// Evaluate one saved check against an explicit local `SQLite` target.
+///
+/// # Errors
+///
+/// Returns an error if the definition is invalid or the read-only database cannot be opened or configured.
 pub fn evaluate_read_only(
     definition: &SavedCheckDefinition,
     target: &std::path::Path,
@@ -196,6 +217,10 @@ pub fn evaluate_read_only(
 }
 
 /// Evaluate only a current explicit source observation within fixed limits.
+///
+/// # Errors
+///
+/// Returns an error if the definition is invalid or the read-only database cannot be opened or configured.
 pub fn evaluate_read_only_at(
     definition: &SavedCheckDefinition,
     target: &std::path::Path,
@@ -219,14 +244,13 @@ pub fn evaluate_read_only_at(
     // aggregate result limit below is separate from SQLite's per-value cap.
     connection.set_limit(
         rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
-        MAX_RESULT_BYTES as i32,
+        i32::try_from(MAX_RESULT_BYTES)?,
     )?;
     connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_COLUMN, 128)?;
     connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH, 100)?;
     connection.pragma_update(None, "query_only", "ON")?;
     let sql = definition.sql_text.trim();
     let keyword = sql
-        .trim_start()
         .split_whitespace()
         .next()
         .unwrap_or("")
@@ -247,9 +271,8 @@ pub fn evaluate_read_only_at(
             stop
         }),
     );
-    let mut statement = match connection.prepare(sql) {
-        Ok(value) => value,
-        Err(_) => return Ok(SavedCheckOutcome::Refused("statement_preparation_failed")),
+    let Ok(mut statement) = connection.prepare(sql) else {
+        return Ok(SavedCheckOutcome::Refused("statement_preparation_failed"));
     };
     if !statement.readonly() {
         return Ok(SavedCheckOutcome::Refused("statement_not_read_only"));
@@ -257,7 +280,7 @@ pub fn evaluate_read_only_at(
     let columns = statement
         .column_names()
         .iter()
-        .map(|v| v.to_string())
+        .map(ToString::to_string)
         .collect::<Vec<_>>();
     let threshold_index = match (&definition.mode, definition.column.as_deref()) {
         (SavedCheckMode::Threshold, Some(column)) => {
@@ -268,10 +291,25 @@ pub fn evaluate_read_only_at(
         }
         _ => None,
     };
-    let mut rows = match statement.query([]) {
-        Ok(value) => value,
-        Err(_) => return Ok(SavedCheckOutcome::Refused("query_failed")),
+    let Ok(mut rows) = statement.query([]) else {
+        return Ok(SavedCheckOutcome::Refused("query_failed"));
     };
+    Ok(evaluate_query_rows(
+        definition,
+        &mut rows,
+        columns.len(),
+        threshold_index,
+        &timed_out,
+    ))
+}
+
+fn evaluate_query_rows(
+    definition: &SavedCheckDefinition,
+    rows: &mut rusqlite::Rows<'_>,
+    column_count: usize,
+    threshold_index: Option<usize>,
+    timed_out: &AtomicBool,
+) -> SavedCheckOutcome {
     let mut count = 0usize;
     let mut bytes = 0usize;
     let mut exceeds = false;
@@ -280,41 +318,40 @@ pub fn evaluate_read_only_at(
             Ok(Some(row)) => row,
             Ok(None) => break,
             Err(_) => {
-                return Ok(SavedCheckOutcome::Refused(
-                    if timed_out.load(Ordering::Relaxed) {
-                        "execution_time_limit"
-                    } else {
-                        "row_evaluation_failed"
-                    },
-                ));
+                return SavedCheckOutcome::Refused(if timed_out.load(Ordering::Relaxed) {
+                    "execution_time_limit"
+                } else {
+                    "row_evaluation_failed"
+                });
             }
         };
         count += 1;
         if count > MAX_RESULT_ROWS {
-            return Ok(SavedCheckOutcome::Refused("result_row_limit"));
+            return SavedCheckOutcome::Refused("result_row_limit");
         }
-        for index in 0..columns.len() {
+        for index in 0..column_count {
             let value = row.get_ref(index);
             let Ok(value) = value else {
-                return Ok(SavedCheckOutcome::Refused("unsupported_result_value"));
+                return SavedCheckOutcome::Refused("unsupported_result_value");
             };
             bytes = bytes.saturating_add(match value {
                 rusqlite::types::ValueRef::Null => 0,
                 rusqlite::types::ValueRef::Integer(_) | rusqlite::types::ValueRef::Real(_) => 8,
-                rusqlite::types::ValueRef::Text(value) => value.len(),
-                rusqlite::types::ValueRef::Blob(value) => value.len(),
+                rusqlite::types::ValueRef::Text(value) | rusqlite::types::ValueRef::Blob(value) => {
+                    value.len()
+                }
             });
             if bytes > MAX_RESULT_BYTES {
-                return Ok(SavedCheckOutcome::Refused("result_byte_limit"));
+                return SavedCheckOutcome::Refused("result_byte_limit");
             }
         }
         if let (Some(index), Some(threshold)) = (threshold_index, definition.threshold) {
             let value: std::result::Result<f64, _> = row.get(index);
             let Ok(value) = value else {
-                return Ok(SavedCheckOutcome::Refused("threshold_value_not_numeric"));
+                return SavedCheckOutcome::Refused("threshold_value_not_numeric");
             };
             if !value.is_finite() {
-                return Ok(SavedCheckOutcome::Refused("threshold_value_not_finite"));
+                return SavedCheckOutcome::Refused("threshold_value_not_finite");
             }
             if value > threshold {
                 exceeds = true;
@@ -322,9 +359,9 @@ pub fn evaluate_read_only_at(
         }
     }
     if timed_out.load(Ordering::Relaxed) {
-        return Ok(SavedCheckOutcome::Refused("execution_time_limit"));
+        return SavedCheckOutcome::Refused("execution_time_limit");
     }
-    Ok(match definition.mode {
+    match definition.mode {
         SavedCheckMode::NonEmpty => {
             if count > 0 {
                 SavedCheckOutcome::Failed
@@ -346,7 +383,7 @@ pub fn evaluate_read_only_at(
                 SavedCheckOutcome::Passed
             }
         }
-    })
+    }
 }
 
 fn bounded(field: &str, value: &str, max: usize) -> Result<()> {
@@ -358,6 +395,10 @@ fn bounded(field: &str, value: &str, max: usize) -> Result<()> {
 
 impl SavedCheckDefinition {
     /// Validate read-only legacy-compatible definition material.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when identity, SQL, or mode fields violate the definition bounds.
     pub fn validate(&self) -> Result<()> {
         bounded("reference", &self.reference, 256)?;
         bounded("source_identity", &self.source_identity, 256)?;
@@ -390,8 +431,11 @@ impl SavedCheckDefinition {
 }
 
 impl MaintenanceDeclaration {
-    /// Validate bounded immutable scope material; timestamp ordering is checked
-    /// by the clock-owning storage command.
+    /// Validate bounded scope material and the declared UTC interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when scope fields are invalid or the UTC interval is malformed or out of order.
     pub fn validate(&self) -> Result<()> {
         for (field, value, max) in [
             ("maintenance_id", &self.maintenance_id, 256),
