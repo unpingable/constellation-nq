@@ -117,7 +117,9 @@ pub fn export_admitted_observation(
     // A compact source-expired report keeps its identity but no bytes or
     // observations: refuse naming the expiry, not as a bound mismatch.
     if store.report_source_expired(&evidence.report_id)? {
-        return Err(nq_store::StoreError::HistoricalEvidenceExpired(evidence.report_id.clone()).into());
+        return Err(
+            nq_store::StoreError::HistoricalEvidenceExpired(evidence.report_id.clone()).into(),
+        );
     }
     let row = store
         .admitted_evidence_reference(&evidence.report_id, &evidence.report_digest, Some(ordinal))?

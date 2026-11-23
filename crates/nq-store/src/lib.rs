@@ -27,14 +27,15 @@ pub mod capacity;
 mod history_scope;
 mod retention;
 pub use retention::{
-    CapacityReport, ExpiryCandidates, ResidueCounts, RetentionBoundary, RetentionReport, RetentionResult,
+    CapacityReport, ExpiryCandidates, ResidueCounts, RetentionBoundary, RetentionReport,
+    RetentionResult,
 };
 
 pub use history_scope::{
     EvaluationHead, FullValidationReason, HistoryFrontier, LineageHead, OpenValidation,
-    RetentionWitness, SQL_WORK_TICK, SemanticCertification, SemanticState, TableFrontier, VALIDATION_RULES,
-    VALIDATION_WATERMARK_SCHEMA, ValidationWatermark, sql_work_count, start_sql_work_count,
-    stop_sql_work_count, watermark_path,
+    RetentionWitness, SQL_WORK_TICK, SemanticCertification, SemanticState, TableFrontier,
+    VALIDATION_RULES, VALIDATION_WATERMARK_SCHEMA, ValidationWatermark, sql_work_count,
+    start_sql_work_count, stop_sql_work_count, watermark_path,
 };
 /// Every append-only history table a validation watermark covers.
 pub const HISTORY_TABLE_NAMES: &[&str] = history_scope::HISTORY_TABLES;
@@ -2120,7 +2121,9 @@ impl Store {
             || observed.available_bytes < 4096
             || observed.file_limit_bytes.is_some_and(|limit| limit < 8192)
         {
-            return Err(StoreError::Refused(Refusal::Capacity("before policy inspection: filesystem or per-file limit unavailable".into())));
+            return Err(StoreError::Refused(Refusal::Capacity(
+                "before policy inspection: filesystem or per-file limit unavailable".into(),
+            )));
         }
         let _guard = capacity::operation_guard(path)?;
         capacity::bootstrap_preflight(path)?;
@@ -2229,7 +2232,8 @@ impl Store {
         store.validate_shape()?;
         let metadata_bytes: i64 = store.connection.query_row(
             "SELECT length(capacity_json) FROM retention_state WHERE singleton=1",
-            [], |row| row.get(0),
+            [],
+            |row| row.get(0),
         )?;
         if !(0..=16_384).contains(&metadata_bytes) {
             return Err(StoreError::Invariant(
@@ -2537,7 +2541,10 @@ impl Store {
     /// `frontier` (append positions) re-anchored after an expiry: each bound
     /// whose row was deleted moves to the highest surviving rowid below it,
     /// so a reused rowid can never fall inside a range treated as validated.
-    pub fn reanchor_frontier(&self, frontier: &HistoryFrontier) -> Result<HistoryFrontier, StoreError> {
+    pub fn reanchor_frontier(
+        &self,
+        frontier: &HistoryFrontier,
+    ) -> Result<HistoryFrontier, StoreError> {
         history_scope::reanchor_bounds(&self.connection, frontier)
     }
 
@@ -2547,14 +2554,17 @@ impl Store {
         witness: &RetentionWitness,
     ) -> Option<ValidationWatermark> {
         let path = self.path.as_deref()?;
-        let history_scope::SidecarState::Present(carried) = history_scope::read_sidecar(path) else {
+        let history_scope::SidecarState::Present(carried) = history_scope::read_sidecar(path)
+        else {
             return None;
         };
         let identity = self.store_identity().ok()??;
         let validated = self.validation.store_validated.as_ref()?;
-        let within = carried.frontier.tables.iter().all(|(table, frontier)| {
-            frontier.max_rowid <= validated.max_rowid(table)
-        });
+        let within = carried
+            .frontier
+            .tables
+            .iter()
+            .all(|(table, frontier)| frontier.max_rowid <= validated.max_rowid(table));
         (history_scope::applies(&carried, &identity)
             && &carried.retention == witness
             && carried.engine_rules == previous.engine_rules
@@ -2795,7 +2805,10 @@ impl Store {
     /// always validated in full; they grow with administration, not history.
     /// Store-level history laws for the rows beyond `frontier`, exactly as
     /// an open that applied a watermark at `frontier` validates them.
-    pub(crate) fn validate_history_since(&self, frontier: &HistoryFrontier) -> Result<(), StoreError> {
+    pub(crate) fn validate_history_since(
+        &self,
+        frontier: &HistoryFrontier,
+    ) -> Result<(), StoreError> {
         self.validate_history(Scope::after(frontier))
     }
 
@@ -4492,7 +4505,9 @@ impl Store {
             .optional()
             .map_err(StoreError::from)?;
         if result.is_none() && self.source_expired_submission(submission_id)? {
-            return Err(StoreError::HistoricalEvidenceExpired(submission_id.to_owned()));
+            return Err(StoreError::HistoricalEvidenceExpired(
+                submission_id.to_owned(),
+            ));
         }
         if result.is_none() && self.retention_generation()? > 0 {
             return Err(StoreError::HistoryIdentityUnavailable(
@@ -4511,7 +4526,8 @@ impl Store {
         let row = self
             .connection
             .query_row(
-                &format!("SELECT run.run_id, run.instance_id, report.report_id,
+                &format!(
+                    "SELECT run.run_id, run.instance_id, report.report_id,
                         report.report_sequence, report.report_status, report.semantic_digest,
                         report.canonical_json
                  FROM watcher_runs AS run
@@ -4519,7 +4535,8 @@ impl Store {
                  JOIN admitted_reports AS report
                    ON report.submission_id = submission.submission_id
                  WHERE run.run_id = ?1 AND submission.admission_outcome = 'admitted' AND {}",
-                    retention::full_source_condition(&self.connection, "report")?),
+                    retention::full_source_condition(&self.connection, "report")?
+                ),
                 [run_id],
                 |row| {
                     Ok(AdmittedCollectionRow {
@@ -4591,14 +4608,12 @@ impl Store {
         after_report_id: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
         validate_public_limit(limit)?;
-        let mut statement = self.connection.prepare(
-            &format!(
-                "SELECT report_id FROM admitted_reports AS report
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT report_id FROM admitted_reports AS report
              WHERE (?1 IS NULL OR report_id > ?1) AND {}
              ORDER BY report_id LIMIT ?2",
-                retention::full_source_condition(&self.connection, "report")?
-            ),
-        )?;
+            retention::full_source_condition(&self.connection, "report")?
+        ))?;
         statement
             .query_map(params![after_report_id, limit], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
@@ -4934,7 +4949,9 @@ impl Store {
         let guard = self.serialization_guard()?;
         if let Some(path) = &self.path {
             let envelope = self.capacity.as_ref().ok_or_else(|| {
-                StoreError::Invariant("writable operation requires persisted capacity envelope".into())
+                StoreError::Invariant(
+                    "writable operation requires persisted capacity envelope".into(),
+                )
             })?;
             capacity::checkpoint_before_write(&self.connection, path, envelope)?;
         }
@@ -5853,7 +5870,9 @@ impl Store {
             drop(target);
             #[cfg(test)]
             if BACKUP_VERIFY_FAULT_FOR_TEST.with(|armed| armed.replace(false)) {
-                return Err(StoreError::Integrity("injected backup verification fault".into()));
+                return Err(StoreError::Integrity(
+                    "injected backup verification fault".into(),
+                ));
             }
 
             // Opening through Store validates identity, schema, integrity, and public views.
@@ -15190,7 +15209,8 @@ mod tests {
                 .deleted_rows,
             0
         );
-        store.verify_admitted_snapshot("report-delayed")
+        store
+            .verify_admitted_snapshot("report-delayed")
             .expect("fresh-arrival report retains verified canonical evidence");
     }
 
@@ -15201,11 +15221,17 @@ mod tests {
     }
 
     /// [`commit_ordinary_evaluated_for_crash`] received at `received_at`.
-    fn commit_ordinary_evaluated_received(store: &mut Store, profile: &str, suffix: &str, received_at: &str) {
+    fn commit_ordinary_evaluated_received(
+        store: &mut Store,
+        profile: &str,
+        suffix: &str,
+        received_at: &str,
+    ) {
         let detector = digest("crash-detector");
         let evaluator = typed_digest("crash-evaluator");
         let mut identity = fixture_identity();
-        identity.detector_identity_digest = detector_suite_identity_digest([detector.as_str()]).unwrap();
+        identity.detector_identity_digest =
+            detector_suite_identity_digest([detector.as_str()]).unwrap();
         identity.evaluator_artifact_digest = evaluator.clone();
         let admission = format!("admission-crash-{suffix}");
         append_fixture_admission_with_identity(store, profile, "fixture-a", &admission, identity);
@@ -15213,13 +15239,23 @@ mod tests {
         bound.admission_id = Some(admission);
         let run_id = bound.run_id.clone();
         let report_id = format!("report-{suffix}");
-        let collection = fixture_collection(store, bound, Some(SubmissionInput {
-            submission_id: format!("submission-{suffix}"),
-            raw_bytes: suffix.as_bytes().to_vec(), received_at: received_at.into(),
-            protocol_outcome: "valid_report".into(),
-            disposition: SubmissionDisposition::Admitted(report_at("fixture-a", suffix, profile,
-                document(json!({"state":"healthy"})), received_at)),
-        }));
+        let collection = fixture_collection(
+            store,
+            bound,
+            Some(SubmissionInput {
+                submission_id: format!("submission-{suffix}"),
+                raw_bytes: suffix.as_bytes().to_vec(),
+                received_at: received_at.into(),
+                protocol_outcome: "valid_report".into(),
+                disposition: SubmissionDisposition::Admitted(report_at(
+                    "fixture-a",
+                    suffix,
+                    profile,
+                    document(json!({"state":"healthy"})),
+                    received_at,
+                )),
+            }),
+        );
         store.commit_admitted_collection(&collection, |_view, receipt| {
             let detail = json!({"result":"absent"});
             Ok::<_, StoreError>(AdmittedCollectionCompletion {
@@ -15251,75 +15287,145 @@ mod tests {
     #[test]
     #[ignore = "invoked only by expiry_crash_restarts_preserve_old_or_new_state"]
     fn retention_crash_child() {
-        let path = std::env::var_os("NQ_RETENTION_CRASH_DATABASE").expect("explicit child database");
+        let path =
+            std::env::var_os("NQ_RETENTION_CRASH_DATABASE").expect("explicit child database");
         let mut store = Store::open(PathBuf::from(path)).expect("child opens admitted fixture");
-        store.expire_ordinary_before("2100-01-01T00:00:00Z").expect("expiry reaches requested phase");
+        store
+            .expire_ordinary_before("2100-01-01T00:00:00Z")
+            .expect("expiry reaches requested phase");
         panic!("requested abrupt-exit phase was not reached");
     }
 
     #[test]
     fn expiry_crash_restarts_preserve_old_or_new_state() {
         for (phase, code, committed) in [
-            ("before_mutations", 71, false), ("inside_transaction", 72, false), ("after_commit", 73, true),
+            ("before_mutations", 71, false),
+            ("inside_transaction", 72, false),
+            ("after_commit", 73, true),
         ] {
             let root = tempfile::tempdir().expect("owned crash fixture");
             let path = root.path().join("state.db");
-            let mut store = Store::initialize_with_capacity(&path, 604800,
-                Some(16 * 1024 * 1024), Some(1024 * 1024), Some(1024 * 1024)).expect("small admitted file store");
+            let mut store = Store::initialize_with_capacity(
+                &path,
+                604800,
+                Some(16 * 1024 * 1024),
+                Some(1024 * 1024),
+                Some(1024 * 1024),
+            )
+            .expect("small admitted file store");
             let profile = append_fixture_descriptor(&mut store);
             for suffix in ["crash-a", "crash-b", "crash-c"] {
                 commit_ordinary_evaluated_for_crash(&mut store, &profile, suffix);
             }
             let (protected_run, artifact, result) = commit_diagnostic_artifact_fixture(
-                &mut store, "crash-protected", &profile, "evaluation-crash-protected");
+                &mut store,
+                "crash-protected",
+                &profile,
+                "evaluation-crash-protected",
+            );
             result.expect("protected diagnostic closure");
-            store.validate().expect("pre-crash evaluated fixture validates");
+            store
+                .validate()
+                .expect("pre-crash evaluated fixture validates");
             let old_boundary = store.retention_boundary().unwrap();
-            let original_intake = store.provider_intakes_bounded(32, None).unwrap()
-                .into_iter().find(|row| row.run_id == "run-crash-a").expect("original intake");
+            let original_intake = store
+                .provider_intakes_bounded(32, None)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.run_id == "run-crash-a")
+                .expect("original intake");
             let original_key = original_intake.idempotency_key.clone();
             let old_reports = admitted_report_count(&store);
             let old_evaluations = store.latest_evaluation_sequence().unwrap();
             drop(store);
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::retention_crash_child", "--ignored", "--nocapture"])
+                .args([
+                    "--exact",
+                    "tests::retention_crash_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
                 .env("NQ_RETENTION_CRASH_DATABASE", &path)
                 .env("NQ_RETENTION_CRASH_PHASE", phase)
-                .output().expect("run bounded abrupt-exit child");
-            assert_eq!(output.status.code(), Some(code), "{phase}: {}", String::from_utf8_lossy(&output.stderr));
-            let restarted = Store::open(&path).expect("recover original file without restarting producer");
-            restarted.validate().expect("recovered closure and marker validate");
+                .output()
+                .expect("run bounded abrupt-exit child");
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{phase}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let restarted =
+                Store::open(&path).expect("recover original file without restarting producer");
+            restarted
+                .validate()
+                .expect("recovered closure and marker validate");
             let boundary = restarted.retention_boundary().unwrap();
             if committed {
                 assert!(boundary.generation > old_boundary.generation);
                 assert!(admitted_report_count(&restarted) < old_reports);
                 assert!(boundary.evaluation_floor > 0);
-                assert!(matches!(restarted.provider_intake_raw_bytes(&original_intake.intake_id),
-                    Err(StoreError::HistoricalEvidenceExpired(_))));
+                assert!(matches!(
+                    restarted.provider_intake_raw_bytes(&original_intake.intake_id),
+                    Err(StoreError::HistoricalEvidenceExpired(_))
+                ));
             } else {
                 assert_eq!(boundary, old_boundary);
                 assert_eq!(admitted_report_count(&restarted), old_reports);
-                assert!(restarted.provider_intake_raw_bytes(&original_intake.intake_id).is_ok());
+                assert!(
+                    restarted
+                        .provider_intake_raw_bytes(&original_intake.intake_id)
+                        .is_ok()
+                );
             }
             // Identity commitment remains in both states; deleted evidence
             // cannot make the same idempotency identity fresh again.
-            let identities: i64 = restarted.connection.query_row(
-                "SELECT COUNT(*) FROM provider_intake_attempts WHERE idempotency_key=?1",
-                [&original_key], |r| r.get(0)).unwrap();
+            let identities: i64 = restarted
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM provider_intake_attempts WHERE idempotency_key=?1",
+                    [&original_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(identities, 1);
-            assert_eq!(restarted.latest_evaluation_sequence().unwrap(), old_evaluations);
-            assert!(restarted.verify_admitted_snapshot("report-crash-protected").is_ok());
-            assert_eq!(restarted.diagnostic_artifact_id_for_run(&protected_run).unwrap(), Some(artifact));
-            let enabled: i64 = restarted.connection.query_row(
-                "SELECT delete_enabled FROM retention_state WHERE singleton=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(
+                restarted.latest_evaluation_sequence().unwrap(),
+                old_evaluations
+            );
+            assert!(
+                restarted
+                    .verify_admitted_snapshot("report-crash-protected")
+                    .is_ok()
+            );
+            assert_eq!(
+                restarted
+                    .diagnostic_artifact_id_for_run(&protected_run)
+                    .unwrap(),
+                Some(artifact)
+            );
+            let enabled: i64 = restarted
+                .connection
+                .query_row(
+                    "SELECT delete_enabled FROM retention_state WHERE singleton=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(enabled, 0);
         }
     }
 
     /// A crash fixture whose writer handle recorded a validation watermark.
     fn certified_crash_fixture(path: &Path) -> RetentionBoundary {
-        let mut store = Store::initialize_with_capacity(path, 604800,
-            Some(16 * 1024 * 1024), Some(1024 * 1024), Some(1024 * 1024)).expect("small admitted file store");
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604800,
+            Some(16 * 1024 * 1024),
+            Some(1024 * 1024),
+            Some(1024 * 1024),
+        )
+        .expect("small admitted file store");
         store
             .append_genesis(&GenesisInput {
                 genesis_id: "genesis-carry".to_owned(),
@@ -15336,14 +15442,18 @@ mod tests {
         drop(store);
         let store = Store::open(path).expect("writer open");
         store
-            .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+            .record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
             .expect("record")
             .expect("writable sole-genesis handle records");
         boundary
     }
 
     fn sidecar(path: &Path) -> ValidationWatermark {
-        serde_json::from_slice(&std::fs::read(history_scope::watermark_path(path)).unwrap()).unwrap()
+        serde_json::from_slice(&std::fs::read(history_scope::watermark_path(path)).unwrap())
+            .unwrap()
     }
 
     #[test]
@@ -15413,8 +15523,14 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("long-lived.db");
             {
-                let mut store = Store::initialize_with_capacity(&path, 604800,
-                    Some(16 * 1024 * 1024), Some(1024 * 1024), Some(1024 * 1024)).unwrap();
+                let mut store = Store::initialize_with_capacity(
+                    &path,
+                    604800,
+                    Some(16 * 1024 * 1024),
+                    Some(1024 * 1024),
+                    Some(1024 * 1024),
+                )
+                .unwrap();
                 store
                     .append_genesis(&GenesisInput {
                         genesis_id: "genesis-long-lived".to_owned(),
@@ -15426,17 +15542,27 @@ mod tests {
                 let profile = append_fixture_descriptor(&mut store);
                 // Two aged collections (the expiry candidates), then the one
                 // that bounds the collector's open frontier (it survives).
-                for (suffix, received) in [("aged-a", TIME), ("aged-b", TIME), ("open", "2026-07-17T12:00:00.000Z")] {
+                for (suffix, received) in [
+                    ("aged-a", TIME),
+                    ("aged-b", TIME),
+                    ("open", "2026-07-17T12:00:00.000Z"),
+                ] {
                     commit_ordinary_evaluated_received(&mut store, &profile, suffix, received);
                 }
             }
             Store::open(&path)
                 .unwrap()
-                .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+                .record_validation_watermark(
+                    SemanticCertification::NotEstablished,
+                    "fixture-engine-rules",
+                )
                 .unwrap()
                 .unwrap();
             let mut collector = Store::open(&path).unwrap();
-            assert!(matches!(collector.open_validation(), OpenValidation::SinceWatermark(_)));
+            assert!(matches!(
+                collector.open_validation(),
+                OpenValidation::SinceWatermark(_)
+            ));
             {
                 let mut other = Store::open(&path).unwrap();
                 let profile = fixture_descriptor_digest();
@@ -15451,7 +15577,10 @@ mod tests {
             }
             let fresh = Store::open(&path).unwrap();
             fresh
-                .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+                .record_validation_watermark(
+                    SemanticCertification::NotEstablished,
+                    "fixture-engine-rules",
+                )
                 .unwrap()
                 .unwrap();
             drop(fresh);
@@ -15483,7 +15612,9 @@ mod tests {
             crate::start_sql_work_count();
             let next = Store::open(&path).unwrap();
             let work = crate::stop_sql_work_count().unwrap_or(0);
-            println!("B2 appended={appended} baseline_open_ticks={baseline} next_open_ticks={work}");
+            println!(
+                "B2 appended={appended} baseline_open_ticks={baseline} next_open_ticks={work}"
+            );
             // Under a regressed carry (the collector's open frontier) this
             // open revalidates every appended collection: about 3,000 more
             // ticks at 2 and 10,000 more at 8 in this fixture.
@@ -15498,7 +15629,11 @@ mod tests {
             );
             drop(next);
             let full = Store::open_validating_fully(&path).unwrap();
-            assert_eq!(full.prior_certification(), "compared", "the carried accumulators are exact");
+            assert_eq!(
+                full.prior_certification(),
+                "compared",
+                "the carried accumulators are exact"
+            );
         }
         // The remaining growth is the per-admission digest check every open
         // performs (one admission per appended collection in this fixture),
@@ -15520,10 +15655,15 @@ mod tests {
         let path = root.path().join("reanchor.db");
         certified_crash_fixture(&path);
         let mut long_lived = Store::open(&path).unwrap();
-        let before = long_lived.store_validated_frontier().cloned().expect("validated frontier");
+        let before = long_lived
+            .store_validated_frontier()
+            .cloned()
+            .expect("validated frontier");
         {
             let mut other = Store::open(&path).unwrap();
-            let result = other.expire_ordinary_before("2026-07-17T00:00:00Z").unwrap();
+            let result = other
+                .expire_ordinary_before("2026-07-17T00:00:00Z")
+                .unwrap();
             assert!(result.deleted_rows > 0);
         }
         let expected: Vec<(String, Option<i64>)> = before
@@ -15533,7 +15673,11 @@ mod tests {
                 let bound = frontier.max_rowid.map(|bound| {
                     long_lived
                         .connection
-                        .query_row(&format!("SELECT MAX(rowid) FROM {table} WHERE rowid <= ?1"), [bound], |r| r.get::<_, Option<i64>>(0))
+                        .query_row(
+                            &format!("SELECT MAX(rowid) FROM {table} WHERE rowid <= ?1"),
+                            [bound],
+                            |r| r.get::<_, Option<i64>>(0),
+                        )
                         .unwrap()
                 });
                 (table.clone(), bound.flatten())
@@ -15547,7 +15691,12 @@ mod tests {
             assert_eq!(after.max_rowid(table), *bound, "{table}");
         }
         let profile = fixture_descriptor_digest();
-        commit_ordinary_evaluated_received(&mut long_lived, &profile, "after-foreign-expiry", "2026-07-18T12:00:00.000Z");
+        commit_ordinary_evaluated_received(
+            &mut long_lived,
+            &profile,
+            "after-foreign-expiry",
+            "2026-07-18T12:00:00.000Z",
+        );
         drop(long_lived);
         drop(Store::open_validating_fully(&path).unwrap());
     }
@@ -15568,17 +15717,27 @@ mod tests {
         }
         let newer = Store::open(&path).unwrap();
         newer
-            .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+            .record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
             .unwrap()
             .unwrap();
         drop(newer);
         let shared = sidecar(&path);
         let own = older
-            .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+            .record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
             .unwrap()
             .expect("the older handle still holds its own certification");
         assert!(own.frontier.evaluation_sequence < shared.frontier.evaluation_sequence);
-        assert_eq!(sidecar(&path), shared, "the shared sidecar was not moved backwards");
+        assert_eq!(
+            sidecar(&path),
+            shared,
+            "the shared sidecar was not moved backwards"
+        );
     }
 
     /// An expiry by a handle that verified the watermark at open carries it
@@ -15590,31 +15749,52 @@ mod tests {
         let path = root.path().join("carry.db");
         let old = certified_crash_fixture(&path);
         let mut store = Store::open(&path).unwrap();
-        assert!(matches!(store.open_validation(), OpenValidation::SinceWatermark(_)));
-        let result = store.expire_ordinary_before("2100-01-01T00:00:00Z").unwrap();
+        assert!(matches!(
+            store.open_validation(),
+            OpenValidation::SinceWatermark(_)
+        ));
+        let result = store
+            .expire_ordinary_before("2100-01-01T00:00:00Z")
+            .unwrap();
         assert!(result.boundary.generation > old.generation);
         assert!(result.deleted_rows > 0);
         let carried = sidecar(&path);
         assert_eq!(carried.retention, store.retention_witness().unwrap());
-        assert!(matches!(store.open_validation(), OpenValidation::SinceWatermark(_)));
+        assert!(matches!(
+            store.open_validation(),
+            OpenValidation::SinceWatermark(_)
+        ));
         drop(store);
         let reopened = Store::open(&path).unwrap();
         assert!(
-            matches!(reopened.open_validation(), OpenValidation::SinceWatermark(_)),
+            matches!(
+                reopened.open_validation(),
+                OpenValidation::SinceWatermark(_)
+            ),
             "a generation transition costs no full open"
         );
         drop(reopened);
         let full = Store::open_validating_fully(&path).unwrap();
         assert_eq!(full.prior_certification(), "compared");
         let recomputed = full
-            .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+            .record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
             .unwrap()
             .unwrap();
         for (table, frontier) in &carried.frontier.tables {
             let fresh = &recomputed.frontier.tables[table];
-            assert_eq!(fresh.max_rowid.max(frontier.max_rowid), fresh.max_rowid, "{table}");
+            assert_eq!(
+                fresh.max_rowid.max(frontier.max_rowid),
+                fresh.max_rowid,
+                "{table}"
+            );
             if fresh.max_rowid == frontier.max_rowid {
-                assert_eq!(fresh, frontier, "{table}: carried accumulator equals the full recomputation");
+                assert_eq!(
+                    fresh, frontier,
+                    "{table}: carried accumulator equals the full recomputation"
+                );
             }
         }
     }
@@ -15625,19 +15805,36 @@ mod tests {
     /// COMMIT leaves the old boundary and the old watermark still applies.
     #[test]
     fn expiry_crash_after_commit_costs_exactly_one_full_open() {
-        for (phase, code, committed) in [("inside_transaction", 72, false), ("after_commit", 73, true)] {
+        for (phase, code, committed) in [
+            ("inside_transaction", 72, false),
+            ("after_commit", 73, true),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("crash.db");
             let old = certified_crash_fixture(&path);
             let before = sidecar(&path);
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::retention_crash_child", "--ignored", "--nocapture"])
+                .args([
+                    "--exact",
+                    "tests::retention_crash_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
                 .env("NQ_RETENTION_CRASH_DATABASE", &path)
                 .env("NQ_RETENTION_CRASH_PHASE", phase)
                 .output()
                 .expect("run abrupt-exit child");
-            assert_eq!(output.status.code(), Some(code), "{phase}: {}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(sidecar(&path), before, "{phase}: the sidecar was not rewritten");
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{phase}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                sidecar(&path),
+                before,
+                "{phase}: the sidecar was not rewritten"
+            );
             let first = Store::open(&path).unwrap();
             if committed {
                 assert!(first.retention_boundary().unwrap().generation > old.generation);
@@ -15647,12 +15844,18 @@ mod tests {
                     "{phase}: the stale-retention watermark refuses the shortcut"
                 );
                 first
-                    .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+                    .record_validation_watermark(
+                        SemanticCertification::NotEstablished,
+                        "fixture-engine-rules",
+                    )
                     .unwrap()
                     .unwrap();
             } else {
                 assert_eq!(first.retention_boundary().unwrap(), old);
-                assert!(matches!(first.open_validation(), OpenValidation::SinceWatermark(_)));
+                assert!(matches!(
+                    first.open_validation(),
+                    OpenValidation::SinceWatermark(_)
+                ));
             }
             drop(first);
             let second = Store::open(&path).unwrap();
@@ -15675,13 +15878,28 @@ mod tests {
         let table = forged.frontier.tables.get_mut("watcher_runs").unwrap();
         table.accumulator = "0".repeat(64);
         forged.commitment_digest = forged.computed_commitment();
-        std::fs::write(history_scope::watermark_path(&path), serde_json::to_vec(&forged).unwrap()).unwrap();
-        assert!(matches!(Store::open(&path).unwrap().open_validation(), OpenValidation::SinceWatermark(_)));
+        std::fs::write(
+            history_scope::watermark_path(&path),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::open(&path).unwrap().open_validation(),
+            OpenValidation::SinceWatermark(_)
+        ));
         let full = Store::open_validating_fully(&path).unwrap();
         let error = full
-            .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+            .record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
             .expect_err("accumulator mismatch refuses");
-        assert!(error.to_string().contains("changed at or below the frontier"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("changed at or below the frontier"),
+            "{error}"
+        );
         drop(full);
         // A covered (non-bounding) row rewritten under a consistent watermark,
         // with the append-only trigger restored byte-for-byte afterwards.
@@ -15692,7 +15910,9 @@ mod tests {
         let trigger: String = connection
             .query_row("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='immutable_status_events_update'", [], |r| r.get(0))
             .unwrap();
-        connection.execute_batch("DROP TRIGGER immutable_status_events_update").unwrap();
+        connection
+            .execute_batch("DROP TRIGGER immutable_status_events_update")
+            .unwrap();
         let changed = connection
             .execute("UPDATE status_events SET code=code||'-tampered' WHERE rowid=(SELECT MIN(rowid) FROM status_events)", [])
             .unwrap();
@@ -15700,15 +15920,23 @@ mod tests {
         connection.execute_batch(&trigger).unwrap();
         drop(connection);
         let bounded = Store::open(&path).expect("the bounded open reads only bounding rows");
-        assert!(matches!(bounded.open_validation(), OpenValidation::SinceWatermark(_)));
+        assert!(matches!(
+            bounded.open_validation(),
+            OpenValidation::SinceWatermark(_)
+        ));
         drop(bounded);
         let detected = Store::open_validating_fully(&path).and_then(|full| {
-            full.record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
-                .map(|_| ())
+            full.record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
+            .map(|_| ())
         });
         let error = detected.expect_err("full validation detects the rewritten covered row");
         assert!(
-            error.to_string().contains("history table status_events changed at or below the frontier"),
+            error
+                .to_string()
+                .contains("history table status_events changed at or below the frontier"),
             "{error}"
         );
     }
@@ -15724,30 +15952,57 @@ mod tests {
         let mut stale = sidecar(&path);
         stale.retention.generation += 1;
         stale.commitment_digest = stale.computed_commitment();
-        std::fs::write(history_scope::watermark_path(&path), serde_json::to_vec(&stale).unwrap()).unwrap();
+        std::fs::write(
+            history_scope::watermark_path(&path),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
         let store = Store::open(&path).unwrap();
         assert_eq!(
             store.open_validation(),
             &OpenValidation::Full(FullValidationReason::InapplicableWatermark)
         );
         drop(store);
-        assert_eq!(Store::open_validating_fully(&path).unwrap().prior_certification(), "superseded_by_generation");
+        assert_eq!(
+            Store::open_validating_fully(&path)
+                .unwrap()
+                .prior_certification(),
+            "superseded_by_generation"
+        );
     }
 
     #[test]
     fn age_only_raw_dependency_deletion_is_rejected_by_existing_reader() {
         let (mut store, profile) = configured_store();
         let (run, _, result) = commit_diagnostic_artifact_fixture(
-            &mut store, "age-negative", &profile, "evaluation-age-negative");
+            &mut store,
+            "age-negative",
+            &profile,
+            "evaluation-age-negative",
+        );
         result.expect("protected fixture");
-        assert!(store.verify_admitted_snapshot("report-age-negative").is_ok());
+        assert!(
+            store
+                .verify_admitted_snapshot("report-age-negative")
+                .is_ok()
+        );
         // Exact deterministic negative control: bypass only the local fixture's
         // raw-deletion guard and remove a protected source dependency by age.
         // Product expiry never executes this mutation or drops a schema guard.
-        store.connection.execute_batch("PRAGMA foreign_keys=OFF; DROP TRIGGER immutable_raw_submissions_delete;").unwrap();
-        store.connection.execute("DELETE FROM raw_submissions WHERE run_id=?1", [&run]).unwrap();
-        assert!(matches!(store.verify_admitted_snapshot("report-age-negative"),
-            Err(SnapshotVerificationError::BindingBroken(_))));
+        store
+            .connection
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF; DROP TRIGGER immutable_raw_submissions_delete;",
+            )
+            .unwrap();
+        store
+            .connection
+            .execute("DELETE FROM raw_submissions WHERE run_id=?1", [&run])
+            .unwrap();
+        assert!(matches!(
+            store.verify_admitted_snapshot("report-age-negative"),
+            Err(SnapshotVerificationError::BindingBroken(_))
+        ));
         assert!(store.validate().is_err());
     }
 
@@ -21438,18 +21693,27 @@ mod tests {
         assert_eq!(Store::database_schema_version(&source).unwrap(), 14);
         assert!(matches!(
             Store::open(&source),
-            Err(StoreError::SchemaVersionMismatch { found: 14, supported: SCHEMA_VERSION })
+            Err(StoreError::SchemaVersionMismatch {
+                found: 14,
+                supported: SCHEMA_VERSION
+            })
         ));
         let envelope: Vec<u8> = Connection::open(&source)
             .unwrap()
-            .query_row("SELECT capacity_json FROM retention_state WHERE singleton=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT capacity_json FROM retention_state WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         // The v13 backup is not the v14 source's backup.
-        assert!(Store::upgrade_v14_to_v15(
-            &source,
-            &exact_upgrade_receipt(&v13, 14, 15, "schema_v14_to_v15_declared_holes"),
-        )
-        .is_err());
+        assert!(
+            Store::upgrade_v14_to_v15(
+                &source,
+                &exact_upgrade_receipt(&v13, 14, 15, "schema_v14_to_v15_declared_holes"),
+            )
+            .is_err()
+        );
         let v14 = Store::backup_v14_verified(&source, directory.path().join("backup-v14.db"))
             .expect("verified v14 backup");
         let current = Store::upgrade_v14_to_v15(
@@ -21459,12 +21723,19 @@ mod tests {
         .expect("v14 upgrades to v15");
         current.validate().expect("current v15 validates");
         drop(current);
-        assert_eq!(Store::database_schema_version(&source).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            Store::database_schema_version(&source).unwrap(),
+            SCHEMA_VERSION
+        );
         assert_eq!(Store::database_schema_version(&v14.path).unwrap(), 14);
         assert_eq!(sha256_file(&v14.path).unwrap(), v14.sha256);
         let after: Vec<u8> = Connection::open(&source)
             .unwrap()
-            .query_row("SELECT capacity_json FROM retention_state WHERE singleton=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT capacity_json FROM retention_state WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(after, envelope, "persisted envelope unchanged");
         let mut reopened = Store::open(&source).expect("current store opens");
@@ -21480,16 +21751,25 @@ mod tests {
             .expect("identify the migrated fixture");
         // The migration changed the schema: the first open validates in
         // full and records; later opens are incremental.
-        assert!(matches!(reopened.open_validation(), OpenValidation::Full(_)));
+        assert!(matches!(
+            reopened.open_validation(),
+            OpenValidation::Full(_)
+        ));
         reopened
-            .record_validation_watermark(SemanticCertification::NotEstablished, "fixture-engine-rules")
+            .record_validation_watermark(
+                SemanticCertification::NotEstablished,
+                "fixture-engine-rules",
+            )
             .expect("record after migration")
             .expect("migrated store with a sole genesis records");
         drop(reopened);
         // Rows appended after the recording open are validated by the next
         // open beyond the watermark.
         let reopened = Store::open(&source).unwrap();
-        assert!(matches!(reopened.open_validation(), OpenValidation::SinceWatermark(_)));
+        assert!(matches!(
+            reopened.open_validation(),
+            OpenValidation::SinceWatermark(_)
+        ));
         drop(reopened);
         assert!(matches!(
             Store::open(&source).unwrap().open_validation(),

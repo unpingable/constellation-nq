@@ -2922,7 +2922,10 @@ impl CollectionEngine {
                 RetentionAttempt::Completed(expired) if expired.candidates_remaining
             ) || matches!(
                 &attempt,
-                RetentionAttempt::Refused { class: "history_changed", .. }
+                RetentionAttempt::Refused {
+                    class: "history_changed",
+                    ..
+                }
             );
         }
         if let RetentionAttempt::Completed(expired) = &attempt
@@ -8522,11 +8525,8 @@ fn engine_core_frontier(store: &Store) -> Option<nq_store::HistoryFrontier> {
 fn engine_semantic_state(
     store: &Store,
 ) -> Option<(nq_store::HistoryFrontier, nq_store::SemanticState)> {
-    engine_watermark(store).and_then(|watermark| {
-        watermark
-            .semantic
-            .map(|state| (watermark.frontier, state))
-    })
+    engine_watermark(store)
+        .and_then(|watermark| watermark.semantic.map(|state| (watermark.frontier, state)))
 }
 
 /// What every engine open validates: store validation (done by the open),
@@ -8618,11 +8618,13 @@ pub enum StartupValidation {
 /// As [`validate_core_history_since_open`].
 pub fn validate_at_startup(store: &Store) -> Result<StartupValidation, EngineError> {
     validate_core_history_since_open(store)?;
-    Ok(if store.applied_watermark().is_some() && engine_core_frontier(store).is_some() {
-        StartupValidation::SinceWatermark
-    } else {
-        StartupValidation::Full
-    })
+    Ok(
+        if store.applied_watermark().is_some() && engine_core_frontier(store).is_some() {
+            StartupValidation::SinceWatermark
+        } else {
+            StartupValidation::Full
+        },
+    )
 }
 
 /// Provider-intake and diagnostic-artifact history not covered by the
@@ -9003,7 +9005,9 @@ fn expire_ordinary_batch(
             // certification; the store promotes it into the certification
             // before carrying it across the expiry.
             let state = match engine_semantic_state(snapshot) {
-                Some((frontier, state)) => validate_semantic_planes_since(snapshot, &frontier, &state)?,
+                Some((frontier, state)) => {
+                    validate_semantic_planes_since(snapshot, &frontier, &state)?
+                }
                 None => validate_semantic_planes_in_full(snapshot)?,
             };
             Ok(nq_store::SemanticCertification::Established(state))
@@ -9025,7 +9029,9 @@ fn validate_expiry_candidates(
     }
     for intake_id in &candidates.intake_ids {
         let row = store.provider_intake(intake_id)?.ok_or_else(|| {
-            EngineError::Invariant(format!("expiry candidate intake {intake_id} does not reopen"))
+            EngineError::Invariant(format!(
+                "expiry candidate intake {intake_id} does not reopen"
+            ))
         })?;
         validate_provider_intake_record(store, &row)?;
     }
@@ -10202,7 +10208,14 @@ fn validate_evaluation_refusal_history_with_page_size(
 fn validate_single_evaluation(
     store: &Store,
     sequence: i64,
-) -> Result<(nq_store::EvaluationRefusalHistoryRow, EvaluationEnvelopeV2, Vec<u8>), EngineError> {
+) -> Result<
+    (
+        nq_store::EvaluationRefusalHistoryRow,
+        EvaluationEnvelopeV2,
+        Vec<u8>,
+    ),
+    EngineError,
+> {
     let mut rows = store.evaluation_refusal_history_bounded(1, Some(sequence - 1), sequence)?;
     let (Some(row), None) = (rows.pop(), rows.pop()) else {
         return Err(EngineError::Invariant(format!(
@@ -10237,7 +10250,11 @@ fn validate_single_evaluation(
 
 fn visit_island_evaluations<F>(store: &Store, mut visit: F) -> Result<usize, EngineError>
 where
-    F: FnMut(nq_store::EvaluationRefusalHistoryRow, EvaluationEnvelopeV2, &[u8]) -> Result<(), EngineError>,
+    F: FnMut(
+        nq_store::EvaluationRefusalHistoryRow,
+        EvaluationEnvelopeV2,
+        &[u8],
+    ) -> Result<(), EngineError>,
 {
     let mut reopened = 0usize;
     for sequence in store.island_evaluation_sequences()? {
@@ -10302,7 +10319,11 @@ fn replay_evaluation_history_in_full(store: &Store) -> Result<(usize, HistoryHea
     // a lineage whose newest evaluation is an island keeps it as its head.
     let mut islands = Vec::new();
     visit_island_evaluations(store, |row, _, lineage| {
-        islands.push((lineage.to_vec(), row.evaluation_revision, row.evaluation_sequence));
+        islands.push((
+            lineage.to_vec(),
+            row.evaluation_revision,
+            row.evaluation_sequence,
+        ));
         Ok(())
     })?;
     let mut reopened = 0usize;
@@ -10432,7 +10453,11 @@ fn establish_replay_cursor(
     )?;
     let mut islands = Vec::new();
     visit_island_evaluations(store, |row, _, lineage| {
-        islands.push((lineage.to_vec(), row.evaluation_revision, row.evaluation_sequence));
+        islands.push((
+            lineage.to_vec(),
+            row.evaluation_revision,
+            row.evaluation_sequence,
+        ));
         Ok(())
     })?;
     fold_island_heads(&mut heads, &islands, bounds.evaluation_sequence);
@@ -10523,7 +10548,10 @@ fn prune_replay_cursor(
         .filter(|(_, head)| head.sequence > boundary.evaluation_floor)
         .map(|(lineage, _)| lineage.clone())
         .collect();
-    cursor.heads.findings.retain(|lineage, _| above.contains(lineage));
+    cursor
+        .heads
+        .findings
+        .retain(|lineage, _| above.contains(lineage));
     cursor.retention_generation = boundary.generation;
     // The reference bounds were captured before rows at or below them were
     // deleted: re-anchor them so a reused rowid is never treated as covered.
@@ -12893,7 +12921,9 @@ sys.stdout.write("\n")
         instance_id: &str,
         suffix: &str,
     ) -> String {
-        if let Some(Some((reused, _))) = REUSED_ADMISSION_FOR_TEST.with(|cell| cell.borrow().clone()) {
+        if let Some(Some((reused, _))) =
+            REUSED_ADMISSION_FOR_TEST.with(|cell| cell.borrow().clone())
+        {
             return reused;
         }
         let admission_id = seed_compiled_admission_once(store, profile, instance_id, suffix);
@@ -13778,16 +13808,20 @@ sys.stdout.write("\n")
             nq_store::StoreError::Refused(nq_store::Refusal::Capacity("reserve".into())),
         )))
         .expect("capacity refusal is an attempt outcome");
-        assert!(matches!(capacity, RetentionAttempt::Refused { class: "capacity", .. }));
+        assert!(matches!(
+            capacity,
+            RetentionAttempt::Refused {
+                class: "capacity",
+                ..
+            }
+        ));
         assert!(
             classify_retention_attempt(Err(EngineError::Store(nq_store::StoreError::Integrity(
                 "expiry closure has surviving foreign-key references".into()
             ))))
             .is_err()
         );
-        assert!(
-            classify_retention_attempt(Err(EngineError::Invariant("x".into()))).is_err()
-        );
+        assert!(classify_retention_attempt(Err(EngineError::Invariant("x".into()))).is_err());
     }
 
     #[test]
@@ -13798,7 +13832,12 @@ sys.stdout.write("\n")
         else {
             return;
         };
-        assert!(engine.collect(&watcher).expect("first collect").is_success());
+        assert!(
+            engine
+                .collect(&watcher)
+                .expect("first collect")
+                .is_success()
+        );
         assert!(matches!(
             engine.last_retention_attempt(),
             Some(RetentionAttempt::Completed(result)) if result.deleted_rows == 0
@@ -13812,11 +13851,17 @@ sys.stdout.write("\n")
         let outcome = engine
             .collect(&watcher)
             .expect("an expiry refusal must not fail the collection");
-        assert!(outcome.is_success(), "collection admitted despite expiry refusal");
+        assert!(
+            outcome.is_success(),
+            "collection admitted despite expiry refusal"
+        );
         assert!(
             matches!(
                 engine.last_retention_attempt(),
-                Some(RetentionAttempt::Refused { class: "history_changed", .. })
+                Some(RetentionAttempt::Refused {
+                    class: "history_changed",
+                    ..
+                })
             ),
             "{:?}",
             engine.last_retention_attempt()
@@ -13829,11 +13874,18 @@ sys.stdout.write("\n")
         std::thread::sleep(std::time::Duration::from_secs(2));
         let mut reopened = CollectionEngine::open_with_evaluator_identity(
             &config,
-            Ok(EvaluatorRuntimeIdentity::for_test(nq_protocol::sha256_bytes(b"continuity"))),
+            Ok(EvaluatorRuntimeIdentity::for_test(
+                nq_protocol::sha256_bytes(b"continuity"),
+            )),
         )
         .expect("reopen after refused expiry");
         reopened.config.retention.horizon_seconds = 1;
-        assert!(reopened.collect(&watcher).expect("collect after restart").is_success());
+        assert!(
+            reopened
+                .collect(&watcher)
+                .expect("collect after restart")
+                .is_success()
+        );
         assert!(matches!(
             reopened.last_retention_attempt(),
             Some(RetentionAttempt::Completed(result))
@@ -13846,7 +13898,10 @@ sys.stdout.write("\n")
     /// immediate attempt in between.
     #[test]
     fn expiry_quantum_defers_attempts_and_capacity_refusal_bypasses_once() {
-        assert_eq!(expiry_quantum(604_800), std::time::Duration::from_secs(3600));
+        assert_eq!(
+            expiry_quantum(604_800),
+            std::time::Duration::from_secs(3600)
+        );
         assert_eq!(expiry_quantum(1), std::time::Duration::from_secs(60));
         assert_eq!(expiry_quantum(86_400), std::time::Duration::from_secs(514));
         let root = tempfile::tempdir().expect("fixture directory");
@@ -13855,9 +13910,22 @@ sys.stdout.write("\n")
         else {
             return;
         };
-        assert!(engine.collect(&watcher).expect("first collect").is_success());
-        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Completed(_))));
-        assert!(engine.collect(&watcher).expect("second collect").is_success());
+        assert!(
+            engine
+                .collect(&watcher)
+                .expect("first collect")
+                .is_success()
+        );
+        assert!(matches!(
+            engine.last_retention_attempt(),
+            Some(RetentionAttempt::Completed(_))
+        ));
+        assert!(
+            engine
+                .collect(&watcher)
+                .expect("second collect")
+                .is_success()
+        );
         assert!(
             matches!(
                 engine.last_retention_attempt(),
@@ -13869,13 +13937,19 @@ sys.stdout.write("\n")
         CAPACITY_PREFLIGHT_REFUSES_FOR_TEST.with(|forced| forced.set(Some(true)));
         assert!(engine.collect(&watcher).is_ok());
         assert!(
-            matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Completed(_))),
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
             "a capacity refusal bypasses the quantum once: {:?}",
             engine.last_retention_attempt()
         );
         assert!(engine.collect(&watcher).is_ok());
         assert!(
-            matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Deferred { .. })),
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Deferred { .. })
+            ),
             "only once per quantum: {:?}",
             engine.last_retention_attempt()
         );
@@ -13886,20 +13960,34 @@ sys.stdout.write("\n")
                 .expect("monotonic clock"),
         );
         assert!(engine.collect(&watcher).expect("due collect").is_success());
-        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Completed(_))));
+        assert!(matches!(
+            engine.last_retention_attempt(),
+            Some(RetentionAttempt::Completed(_))
+        ));
         // An attempt that spent its budget with candidates remaining is
         // continued by the next collection, inside the quantum; once nothing
         // remains, the quantum applies again.
         engine.expiry_continuation = true;
-        assert!(engine.collect(&watcher).expect("continuation collect").is_success());
         assert!(
-            matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Completed(_))),
+            engine
+                .collect(&watcher)
+                .expect("continuation collect")
+                .is_success()
+        );
+        assert!(
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
             "a pending continuation is attempted within the quantum: {:?}",
             engine.last_retention_attempt()
         );
         assert!(!engine.expiry_continuation, "nothing remained");
         assert!(engine.collect(&watcher).is_ok());
-        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Deferred { .. })));
+        assert!(matches!(
+            engine.last_retention_attempt(),
+            Some(RetentionAttempt::Deferred { .. })
+        ));
     }
 
     /// File-level bytes in use after one expiry of `retired` aged
@@ -13908,13 +13996,23 @@ sys.stdout.write("\n")
     /// all but the two newest after every collection, as a one-second horizon
     /// does): (page_count - freelist) x
     /// page_size, and the compact/anchor row counts.
-    fn residue_after_expiry(path: &Path, retired: usize, load: f64, incremental: bool) -> (i64, i64) {
+    fn residue_after_expiry(
+        path: &Path,
+        retired: usize,
+        load: f64,
+        incremental: bool,
+    ) -> (i64, i64) {
         let config = holes_engine_config(path);
         let watcher = config.watchers[0].clone();
         REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
-        let mut store =
-            Store::initialize_with_capacity(path, 604_800, Some(64 * 1024 * 1024), Some(0), Some(0))
-                .expect("store");
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604_800,
+            Some(64 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("store");
         store
             .append_genesis(&nq_store::GenesisInput {
                 genesis_id: "genesis-residue".to_owned(),
@@ -13958,15 +14056,24 @@ sys.stdout.write("\n")
         }
         REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
         let result = expire_ordinary_history(&mut store, &cutoff).expect("expiry");
-        assert!(result.deleted_rows > 0 && !result.candidates_remaining, "{result:?}");
+        assert!(
+            result.deleted_rows > 0 && !result.candidates_remaining,
+            "{result:?}"
+        );
         drop(store);
         let connection = rusqlite::Connection::open(path).expect("probe");
         let pragma = |name: &str| -> i64 {
-            connection.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).expect("pragma")
+            connection
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .expect("pragma")
         };
         let used = (pragma("page_count") - pragma("freelist_count")) * pragma("page_size");
         let compact: i64 = connection
-            .query_row("SELECT COUNT(*) FROM evaluation_runs WHERE source_expired=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM evaluation_runs WHERE source_expired=1",
+                [],
+                |r| r.get(0),
+            )
             .expect("compact");
         (used, compact)
     }
@@ -14034,9 +14141,14 @@ sys.stdout.write("\n")
         let config = holes_engine_config(path);
         let watcher = config.watchers[0].clone();
         REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
-        let mut store =
-            Store::initialize_with_capacity(path, 604_800, Some(64 * 1024 * 1024), Some(0), Some(0))
-                .expect("store");
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604_800,
+            Some(64 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("store");
         store
             .append_genesis(&nq_store::GenesisInput {
                 genesis_id: "genesis-lock-hold".to_owned(),
@@ -14082,7 +14194,11 @@ sys.stdout.write("\n")
     fn expiry_against_a_concurrent_writer(
         config: &NqConfig,
         expire: &(dyn Fn(&mut Store) -> Result<nq_store::RetentionResult, EngineError> + Sync),
-    ) -> (u128, nq_store::RetentionResult, Vec<(u128, Result<(), String>)>) {
+    ) -> (
+        u128,
+        nq_store::RetentionResult,
+        Vec<(u128, Result<(), String>)>,
+    ) {
         let mut engine = CollectionEngine::open(config).expect("engine");
         let mut other = Store::open(&config.database_path).expect("other handle");
         let done = std::sync::atomic::AtomicBool::new(false);
@@ -14092,8 +14208,18 @@ sys.stdout.write("\n")
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
                     let started = std::time::Instant::now();
-                    let result = record_component_status(&mut other, "daemon", "lock-hold-writer", "healthy", "probe", &json!({}));
-                    writes.push((started.elapsed().as_millis(), result.map_err(|error| error.to_string())));
+                    let result = record_component_status(
+                        &mut other,
+                        "daemon",
+                        "lock-hold-writer",
+                        "healthy",
+                        "probe",
+                        &json!({}),
+                    );
+                    writes.push((
+                        started.elapsed().as_millis(),
+                        result.map_err(|error| error.to_string()),
+                    ));
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
                 writes
@@ -14117,24 +14243,40 @@ sys.stdout.write("\n")
         let (config, cutoff) = lock_hold_fixture(&path, 48);
         // A zero budget runs exactly one batch and reports what remains.
         let mut store = Store::open(&path).expect("store");
-        let first = expire_ordinary_history_within(&mut store, &cutoff, 8, std::time::Duration::ZERO)
-            .expect("first batch");
-        assert!(first.deleted_rows > 0 && first.candidates_remaining, "{first:?}");
+        let first =
+            expire_ordinary_history_within(&mut store, &cutoff, 8, std::time::Duration::ZERO)
+                .expect("first batch");
+        assert!(
+            first.deleted_rows > 0 && first.candidates_remaining,
+            "{first:?}"
+        );
         assert_eq!(first.boundary.generation, 1);
         drop(store);
         let (expiry_ms, result, writes) = expiry_against_a_concurrent_writer(&config, &|store| {
             expire_ordinary_history_within(store, &cutoff, 8, std::time::Duration::from_secs(600))
         });
-        println!("M1 batches expiry_ms={expiry_ms} generation={} writes={writes:?}", result.boundary.generation);
+        println!(
+            "M1 batches expiry_ms={expiry_ms} generation={} writes={writes:?}",
+            result.boundary.generation
+        );
         assert!(!result.candidates_remaining, "{result:?}");
-        assert!(result.boundary.generation >= 6, "48 candidates in batches of 8: {result:?}");
-        assert!(writes.iter().all(|(_, outcome)| outcome.is_ok()), "{writes:?}");
+        assert!(
+            result.boundary.generation >= 6,
+            "48 candidates in batches of 8: {result:?}"
+        );
+        assert!(
+            writes.iter().all(|(_, outcome)| outcome.is_ok()),
+            "{writes:?}"
+        );
         let store = Store::open(&path).expect("reopen");
         let aged: i64 = rusqlite::Connection::open(&path)
             .expect("probe")
             .query_row("SELECT COUNT(*) FROM admitted_reports WHERE report_id LIKE 'report-k-%' AND source_expired=0", [], |r| r.get(0))
             .expect("aged reports");
-        assert!(aged <= 2, "every aged collection retired or compacted except protected ones: {aged}");
+        assert!(
+            aged <= 2,
+            "every aged collection retired or compacted except protected ones: {aged}"
+        );
         store.validate().expect("store laws hold");
         validate_semantic_history(&store).expect("typed history validates");
         drop(store);
@@ -14150,8 +14292,9 @@ sys.stdout.write("\n")
     #[test]
     #[ignore = "NQ #27 M1 measurement; tens of minutes of fixture growth"]
     fn expiry_lock_hold_at_the_production_batch() {
-        let candidates: usize =
-            std::env::var("NQ_M1_K").ok().map_or(660, |value| value.parse().expect("NQ_M1_K"));
+        let candidates: usize = std::env::var("NQ_M1_K")
+            .ok()
+            .map_or(660, |value| value.parse().expect("NQ_M1_K"));
         let directory = tempfile::tempdir().expect("fixture directory");
         let built = directory.path().join("built.db");
         let grow = std::time::Instant::now();
@@ -14162,7 +14305,8 @@ sys.stdout.write("\n")
             for suffix in ["", "-wal", "-shm", ".validation-watermark.json"] {
                 let from = std::path::PathBuf::from(format!("{}{suffix}", built.display()));
                 if from.exists() {
-                    std::fs::copy(&from, format!("{}{suffix}", path.display())).expect("copy fixture");
+                    std::fs::copy(&from, format!("{}{suffix}", path.display()))
+                        .expect("copy fixture");
                 }
             }
             let mut copy = config.clone();
@@ -14170,11 +14314,19 @@ sys.stdout.write("\n")
             nq_store::start_sql_work_count();
             let (expiry_ms, result, writes) = expiry_against_a_concurrent_writer(&copy, &|store| {
                 store.count_sql_work_on_this_handle();
-                expire_ordinary_history_within(store, &cutoff, batch, std::time::Duration::from_secs(3600))
+                expire_ordinary_history_within(
+                    store,
+                    &cutoff,
+                    batch,
+                    std::time::Duration::from_secs(3600),
+                )
             });
             let ticks = nq_store::stop_sql_work_count().unwrap_or(0);
             let longest = writes.iter().map(|(ms, _)| *ms).max().unwrap_or(0);
-            let refused = writes.iter().filter(|(_, outcome)| outcome.is_err()).count();
+            let refused = writes
+                .iter()
+                .filter(|(_, outcome)| outcome.is_err())
+                .count();
             println!(
                 "M1 {label} K={candidates} expiry_ms={expiry_ms} ticks={ticks} generation={} deleted={} remaining={} \
                  writes={} longest_write_wait_ms={longest} refused={refused}",
@@ -14183,7 +14335,11 @@ sys.stdout.write("\n")
                 result.candidates_remaining,
                 writes.len()
             );
-            for (index, (ms, outcome)) in writes.iter().enumerate().filter(|(_, (ms, outcome))| *ms > 500 || outcome.is_err()) {
+            for (index, (ms, outcome)) in writes
+                .iter()
+                .enumerate()
+                .filter(|(_, (ms, outcome))| *ms > 500 || outcome.is_err())
+            {
                 println!("M1 {label} write {index}: {ms} ms {outcome:?}");
             }
         }
@@ -14195,12 +14351,23 @@ sys.stdout.write("\n")
         let watcher = &config.watchers[0];
         let root = tempfile::tempdir().expect("bounded fixture directory");
         let path = root.path().join("exhausted.db");
-        let mut store =
-            Store::initialize_with_capacity(&path, 604_800, Some(8 * 1024 * 1024), Some(0), Some(0))
-                .expect("8 MiB store envelope");
+        let mut store = Store::initialize_with_capacity(
+            &path,
+            604_800,
+            Some(8 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("8 MiB store envelope");
         let observed = Utc::now() - Duration::seconds(30);
         commit_real_host_detector_report(
-            &mut store, watcher, "report-exhausted", "exhausted", observed, 1.0, None,
+            &mut store,
+            watcher,
+            "report-exhausted",
+            "exhausted",
+            observed,
+            1.0,
+            None,
         );
         let pressure = |index: usize| nq_store::StatusEventInput {
             status_event_id: format!("exhaustion-pressure-{index}"),
@@ -14222,7 +14389,10 @@ sys.stdout.write("\n")
             }
             assert!(index < 256, "finite pressure must reach refusal");
         };
-        assert!(first.is_refusal(), "capacity exhaustion is a typed refusal: {first}");
+        assert!(
+            first.is_refusal(),
+            "capacity exhaustion is a typed refusal: {first}"
+        );
         // Nothing is old enough to expire: expiry completes without effect,
         // and the collection would proceed to the refused admission.
         let attempt = classify_retention_attempt(expire_ordinary_history(
@@ -14232,7 +14402,10 @@ sys.stdout.write("\n")
         .expect("expiry at capacity is not a failure");
         assert!(matches!(attempt, RetentionAttempt::Completed(ref r) if r.deleted_rows == 0));
         let bytes = std::fs::metadata(&path).expect("main file").len();
-        let statuses = store.status_history_bounded(1000, None).expect("status").len();
+        let statuses = store
+            .status_history_bounded(1000, None)
+            .expect("status")
+            .len();
         for attempt in 0..20 {
             let error = store
                 .record_status(&pressure(10_000 + attempt))
@@ -14240,7 +14413,13 @@ sys.stdout.write("\n")
             assert!(error.is_refusal(), "{error}");
         }
         assert_eq!(std::fs::metadata(&path).expect("main file").len(), bytes);
-        assert_eq!(store.status_history_bounded(1000, None).expect("status").len(), statuses);
+        assert_eq!(
+            store
+                .status_history_bounded(1000, None)
+                .expect("status")
+                .len(),
+            statuses
+        );
         store.validate().expect("refusals preserve the store");
     }
 
@@ -14359,8 +14538,8 @@ sys.stdout.write("\n")
         std::thread::sleep(std::time::Duration::from_secs(2));
         let cutoff = timestamp(Utc::now() - Duration::seconds(1));
         let second = expire_ordinary_history(&mut store, &cutoff).expect("second expiry");
-        let third = expire_ordinary_history(&mut store, &timestamp(Utc::now()))
-            .expect("third expiry");
+        let third =
+            expire_ordinary_history(&mut store, &timestamp(Utc::now())).expect("third expiry");
         println!(
             "S1 cycle2 cutoff={cutoff} latest_evaluation_sequence={} boundary={:?} deleted_rows={}",
             store.latest_evaluation_sequence().unwrap(),
@@ -14382,7 +14561,10 @@ sys.stdout.write("\n")
         assert!(second.boundary.generation > first.boundary.generation);
         assert!(third.boundary.generation >= second.boundary.generation);
         let (after_count, _, after_events) = audit_finding_probe(&path);
-        assert_eq!(after_count, finding_count, "finding events are never retired");
+        assert_eq!(
+            after_count, finding_count,
+            "finding events are never retired"
+        );
         assert_eq!(after_events, events, "finding lineage unchanged");
         let connection = rusqlite::Connection::open(&path).expect("probe");
         let (compact_evaluations, full_finding_evaluations): (i64, i64) = connection
@@ -14424,9 +14606,14 @@ sys.stdout.write("\n")
 
     fn holes_fixture(path: &Path, loads: &[f64], prefix: &str) -> (Store, NqConfig) {
         let config = NqConfig::from_toml(&host_example_text()).expect("host config");
-        let mut store =
-            Store::initialize_with_capacity(path, 604_800, Some(64 * 1024 * 1024), Some(0), Some(0))
-                .expect("bounded store");
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604_800,
+            Some(64 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("bounded store");
         let observed = Utc::now() - Duration::seconds(30);
         for (index, load) in loads.iter().enumerate() {
             let suffix = format!("{prefix}-{index}");
@@ -14492,7 +14679,10 @@ sys.stdout.write("\n")
         assert!(first.boundary.evaluation_floor >= 5);
         let events = finding_dispositions(&path);
         assert_eq!(
-            events.iter().map(|(revision, _, expired, _)| (*revision, *expired)).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|(revision, _, expired, _)| (*revision, *expired))
+                .collect::<Vec<_>>(),
             vec![(1, 0), (2, 1), (3, 1), (4, 0)],
             "opening and latest full, intermediates compact: {events:?}"
         );
@@ -14501,7 +14691,10 @@ sys.stdout.write("\n")
         assert!(second.boundary.generation > first.boundary.generation);
         let events = finding_dispositions(&path);
         assert_eq!(
-            events.iter().map(|(revision, _, expired, _)| (*revision, *expired)).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|(revision, _, expired, _)| (*revision, *expired))
+                .collect::<Vec<_>>(),
             vec![(1, 0), (2, 1), (3, 1), (4, 1), (5, 0)],
             "the superseded latest event becomes compact: {events:?}"
         );
@@ -14546,7 +14739,9 @@ sys.stdout.write("\n")
                     attention_kind: "operator_assertion".into(),
                     attention_receipt_digest: None,
                     attention_policy_id: "fixture-policy".into(),
-                    attention_policy_digest: nq_protocol::sha256_bytes(b"policy").as_str().to_owned(),
+                    attention_policy_digest: nq_protocol::sha256_bytes(b"policy")
+                        .as_str()
+                        .to_owned(),
                     transition_id: "fixture-transition".into(),
                     route_reference: "fixture-route".into(),
                     destination_identity: "fixture-destination".into(),
@@ -14570,7 +14765,10 @@ sys.stdout.write("\n")
         holes_expire(&mut store);
         let events = finding_dispositions(&path);
         assert_eq!(
-            events.iter().map(|(_, _, expired, _)| *expired).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|(_, _, expired, _)| *expired)
+                .collect::<Vec<_>>(),
             vec![0, 0],
             "pending and unknown custody keep full closures: {events:?}"
         );
@@ -14592,7 +14790,10 @@ sys.stdout.write("\n")
         holes_expire(&mut store);
         let events = finding_dispositions(&path);
         assert_eq!(
-            events.iter().map(|(_, _, expired, _)| *expired).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|(_, _, expired, _)| *expired)
+                .collect::<Vec<_>>(),
             vec![1, 0],
             "terminal custody releases; unknown custody keeps holding: {events:?}"
         );
@@ -14620,7 +14821,8 @@ sys.stdout.write("\n")
     fn generation_transition_carries_certification_without_a_full_pass() {
         let directory = tempfile::tempdir().expect("fixture directory");
         let path = directory.path().join("carry.db");
-        let (mut store, config) = holes_fixture(&path, &[8.0, 1.0, 8.0, 8.0, 8.0, 1.0, 1.0], "carry");
+        let (mut store, config) =
+            holes_fixture(&path, &[8.0, 1.0, 8.0, 8.0, 8.0, 1.0, 1.0], "carry");
         store
             .append_genesis(&nq_store::GenesisInput {
                 genesis_id: "genesis-carry".to_owned(),
@@ -14636,7 +14838,10 @@ sys.stdout.write("\n")
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let cutoff = timestamp(Utc::now());
         let result = expire_ordinary_history(engine.store_mut_for_test(), &cutoff).expect("expiry");
-        assert!(result.deleted_rows > 0 && result.boundary.generation == 1, "{result:?}");
+        assert!(
+            result.deleted_rows > 0 && result.boundary.generation == 1,
+            "{result:?}"
+        );
         assert!(
             engine_semantic_state(&engine.store).is_some(),
             "the expiring engine carried its certification forward"
@@ -14645,7 +14850,10 @@ sys.stdout.write("\n")
         drop(engine);
         let store = Store::open(&path).expect("reopen");
         assert!(
-            matches!(store.open_validation(), nq_store::OpenValidation::SinceWatermark(_)),
+            matches!(
+                store.open_validation(),
+                nq_store::OpenValidation::SinceWatermark(_)
+            ),
             "no full open after a generation transition"
         );
         let incremental = status_snapshot_v3(&store).expect("incremental status");
@@ -14661,7 +14869,8 @@ sys.stdout.write("\n")
         drop(engine);
         let full = Store::open_validating_fully(&path).expect("full open");
         assert_eq!(full.prior_certification(), "compared");
-        validate_fully_and_record(&full).expect("full validation agrees with the carried certification");
+        validate_fully_and_record(&full)
+            .expect("full validation agrees with the carried certification");
     }
 
     /// Released islands are reclaimed even when no new row has aged.
@@ -14671,7 +14880,11 @@ sys.stdout.write("\n")
         let path = directory.path().join("released.db");
         let (mut store, config) = holes_fixture(&path, &[1.0, 8.0, 8.0], "released");
         holes_expire(&mut store);
-        assert!(finding_dispositions(&path).iter().any(|(_, _, expired, _)| *expired == 0));
+        assert!(
+            finding_dispositions(&path)
+                .iter()
+                .any(|(_, _, expired, _)| *expired == 0)
+        );
         // Resolve after the cutoff: no new row is old enough, yet the
         // released islands are reclaimable.
         std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -14682,7 +14895,8 @@ sys.stdout.write("\n")
         let report = store.retention_report().expect("retention report");
         assert_eq!(report.islands_by_root.get("released_pending"), Some(&2));
         let before = store.retention_boundary().expect("boundary");
-        let result = expire_ordinary_history(&mut store, &cutoff).expect("reclaim released islands");
+        let result =
+            expire_ordinary_history(&mut store, &cutoff).expect("reclaim released islands");
         assert!(result.deleted_rows > 0);
         assert!(result.boundary.generation > before.generation);
         assert_eq!(result.boundary.evaluation_floor, before.evaluation_floor);
@@ -14690,7 +14904,10 @@ sys.stdout.write("\n")
         validate_semantic_history(&store).expect("surviving typed history validates");
         let events = finding_dispositions(&path);
         assert_eq!(
-            events.iter().map(|(revision, _, expired, _)| (*revision, *expired)).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|(revision, _, expired, _)| (*revision, *expired))
+                .collect::<Vec<_>>(),
             vec![(1, 1), (2, 1), (3, 0)],
             "released events below the floor compact; the fresh resolving event stays: {events:?}"
         );
@@ -14703,11 +14920,19 @@ sys.stdout.write("\n")
     /// `newest_observed` old, all aged and expired, so the resolving event's
     /// closure is released and compacted. Returns the store, the config and
     /// the resolving event's cited report.
-    fn released_resolution_fixture(path: &Path, newest_observed: DateTime<Utc>) -> (Store, NqConfig, String) {
+    fn released_resolution_fixture(
+        path: &Path,
+        newest_observed: DateTime<Utc>,
+    ) -> (Store, NqConfig, String) {
         let config = holes_engine_config(path);
-        let mut store =
-            Store::initialize_with_capacity(path, 604_800, Some(64 * 1024 * 1024), Some(0), Some(0))
-                .expect("bounded store");
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604_800,
+            Some(64 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("bounded store");
         store
             .append_genesis(&nq_store::GenesisInput {
                 genesis_id: "genesis-released".to_owned(),
@@ -14718,8 +14943,13 @@ sys.stdout.write("\n")
             .expect("sole genesis");
         let watcher = &config.watchers[0];
         let base = Utc::now() - Duration::seconds(30);
-        for (index, (observed, load)) in
-            [(base, 8.0), (base + Duration::milliseconds(10), 1.0), (newest_observed, 1.0)].into_iter().enumerate()
+        for (index, (observed, load)) in [
+            (base, 8.0),
+            (base + Duration::milliseconds(10), 1.0),
+            (newest_observed, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
         {
             commit_real_host_detector_report(
                 &mut store,
@@ -14732,7 +14962,10 @@ sys.stdout.write("\n")
             );
         }
         assert_eq!(
-            finding_dispositions(path).iter().map(|(_, kind, _, _)| kind.as_str()).collect::<Vec<_>>(),
+            finding_dispositions(path)
+                .iter()
+                .map(|(_, kind, _, _)| kind.as_str())
+                .collect::<Vec<_>>(),
             vec!["opened", "resolved"],
             "the newest collection was current and absent when committed"
         );
@@ -14757,7 +14990,10 @@ sys.stdout.write("\n")
     fn assert_released_cannot_evaluate_recorded(store: &mut Store, path: &Path, cited: &str) {
         let events = finding_dispositions(path);
         assert_eq!(
-            events.iter().map(|(_, kind, _, _)| kind.as_str()).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|(_, kind, _, _)| kind.as_str())
+                .collect::<Vec<_>>(),
             vec!["opened", "resolved", "updated"],
             "{events:?}"
         );
@@ -14769,17 +15005,30 @@ sys.stdout.write("\n")
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .expect("updated event");
-        assert_eq!((condition.as_str(), visibility.as_str()), ("explicitly_absent", "stale"));
-        assert_eq!(evidence, cited, "the event re-cites the retained decision's evidence");
+        assert_eq!(
+            (condition.as_str(), visibility.as_str()),
+            ("explicitly_absent", "stale")
+        );
+        assert_eq!(
+            evidence, cited,
+            "the event re-cites the retained decision's evidence"
+        );
         let view: i64 = rusqlite::Connection::open(path)
             .expect("probe")
-            .query_row("SELECT source_expired FROM public_finding_snapshot_v3", [], |r| r.get(0))
+            .query_row(
+                "SELECT source_expired FROM public_finding_snapshot_v3",
+                [],
+                |r| r.get(0),
+            )
             .expect("public view");
         assert_eq!(view, 1, "the public SQL view declares the expired source");
         let findings = list_findings(store).expect("findings");
         assert_eq!(findings.len(), 1);
         assert!(
-            findings[0].evidence.iter().all(|evidence| evidence.source_expired),
+            findings[0]
+                .evidence
+                .iter()
+                .all(|evidence| evidence.source_expired),
             "the finding read model declares the expired source"
         );
         store.validate().expect("store laws hold");
@@ -14793,9 +15042,16 @@ sys.stdout.write("\n")
         assert!(next.boundary.generation >= before.generation);
         let compact: i64 = rusqlite::Connection::open(path)
             .expect("probe")
-            .query_row("SELECT source_expired FROM admitted_reports WHERE report_id=?1", [cited], |r| r.get(0))
+            .query_row(
+                "SELECT source_expired FROM admitted_reports WHERE report_id=?1",
+                [cited],
+                |r| r.get(0),
+            )
             .expect("cited report");
-        assert_eq!(compact, 1, "the released evidence is not restored or pinned");
+        assert_eq!(
+            compact, 1,
+            "the released evidence is not restored or pinned"
+        );
         drop(Store::open_validating_fully(path).expect("full validation after the next expiry"));
     }
 
@@ -14806,8 +15062,13 @@ sys.stdout.write("\n")
     fn released_resolution_cannot_evaluate_on_the_sweep_path() {
         let directory = tempfile::tempdir().expect("fixture directory");
         let path = directory.path().join("released-sweep.db");
-        let reliance = i64::try_from(nq_profiles::host::MODULE.descriptor().freshness.reliance_seconds)
-            .expect("reliance");
+        let reliance = i64::try_from(
+            nq_profiles::host::MODULE
+                .descriptor()
+                .freshness
+                .reliance_seconds,
+        )
+        .expect("reliance");
         // Current when committed; past its reliance a few seconds later.
         let newest = Utc::now() - Duration::seconds(reliance - 5);
         let (store, config, cited) = released_resolution_fixture(&path, newest);
@@ -14836,8 +15097,13 @@ sys.stdout.write("\n")
         let path = directory.path().join("released-collect.db");
         let (mut store, config, cited) =
             released_resolution_fixture(&path, Utc::now() - Duration::seconds(20));
-        let reliance = i64::try_from(nq_profiles::host::MODULE.descriptor().freshness.reliance_seconds)
-            .expect("reliance");
+        let reliance = i64::try_from(
+            nq_profiles::host::MODULE
+                .descriptor()
+                .freshness
+                .reliance_seconds,
+        )
+        .expect("reliance");
         commit_real_host_detector_report_received(
             &mut store,
             &config.watchers[0],
@@ -14925,7 +15191,9 @@ sys.stdout.write("\n")
                     attention_kind: "operator_assertion".into(),
                     attention_receipt_digest: None,
                     attention_policy_id: "fixture-policy".into(),
-                    attention_policy_digest: nq_protocol::sha256_bytes(b"policy").as_str().to_owned(),
+                    attention_policy_digest: nq_protocol::sha256_bytes(b"policy")
+                        .as_str()
+                        .to_owned(),
                     transition_id: "fixture-transition".into(),
                     route_reference: "fixture-route".into(),
                     destination_identity: "fixture-destination-late".into(),
@@ -14972,23 +15240,34 @@ sys.stdout.write("\n")
                 .expect("sole genesis");
             drop(store);
             let unwatermarked = Store::open(&path).expect("open without a watermark");
-            assert_eq!(validate_at_startup(&unwatermarked).expect("startup"), StartupValidation::Full);
+            assert_eq!(
+                validate_at_startup(&unwatermarked).expect("startup"),
+                StartupValidation::Full
+            );
             drop(unwatermarked);
-            drop(CollectionEngine::open(&holes_engine_config(&path)).expect("engine records a watermark"));
+            drop(
+                CollectionEngine::open(&holes_engine_config(&path))
+                    .expect("engine records a watermark"),
+            );
             nq_store::start_sql_work_count();
             let store = Store::open(&path).expect("open under the watermark");
             let mode = validate_at_startup(&store).expect("startup");
             work.push(nq_store::stop_sql_work_count().unwrap_or(0));
             assert_eq!(mode, StartupValidation::SinceWatermark);
         }
-        assert_eq!(work[0], work[1], "startup work under a watermark does not grow with history: {work:?}");
+        assert_eq!(
+            work[0], work[1],
+            "startup work under a watermark does not grow with history: {work:?}"
+        );
     }
 
     /// One report a finding cites (for the source-expired reader check).
     fn after_events_report(path: &Path) -> String {
         rusqlite::Connection::open(path)
             .expect("probe")
-            .query_row("SELECT report_id FROM finding_evidence LIMIT 1", [], |r| r.get(0))
+            .query_row("SELECT report_id FROM finding_evidence LIMIT 1", [], |r| {
+                r.get(0)
+            })
             .expect("cited report")
     }
 
@@ -15000,11 +15279,20 @@ sys.stdout.write("\n")
     /// the growth, each retired alone by its own cutoff. Returns (first
     /// cutoff, first, second and third candidate cutoffs, growth
     /// milliseconds).
-    fn s4_fixture(path: &Path, watcher: &WatcherConfig, target: usize) -> (String, String, String, String, f64) {
+    fn s4_fixture(
+        path: &Path,
+        watcher: &WatcherConfig,
+        target: usize,
+    ) -> (String, String, String, String, f64) {
         REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
-        let mut store =
-            Store::initialize_with_capacity(path, 604_800, Some(1024 * 1024 * 1024), Some(0), Some(0))
-                .expect("bounded store");
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604_800,
+            Some(1024 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("bounded store");
         store
             .append_genesis(&nq_store::GenesisInput {
                 genesis_id: "genesis-s4".to_owned(),
@@ -15029,12 +15317,23 @@ sys.stdout.write("\n")
             committed
         };
         let base = Utc::now() - Duration::seconds(30);
-        for (index, load) in [8.0, 1.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0].iter().enumerate() {
-            commit(&mut store, base + Duration::milliseconds(i64::try_from(index).unwrap() * 10), *load);
+        for (index, load) in [8.0, 1.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0]
+            .iter()
+            .enumerate()
+        {
+            commit(
+                &mut store,
+                base + Duration::milliseconds(i64::try_from(index).unwrap() * 10),
+                *load,
+            );
         }
         let first_event: String = rusqlite::Connection::open(path)
             .expect("probe")
-            .query_row("SELECT event_id FROM finding_events ORDER BY event_revision LIMIT 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT event_id FROM finding_events ORDER BY event_revision LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .expect("first finding event");
         let notification = nq_store::NotificationInput {
             notification_id: "s4-unknown".into(),
@@ -15055,7 +15354,9 @@ sys.stdout.write("\n")
                     attention_kind: "operator_assertion".into(),
                     attention_receipt_digest: None,
                     attention_policy_id: "fixture-policy".into(),
-                    attention_policy_digest: nq_protocol::sha256_bytes(b"policy").as_str().to_owned(),
+                    attention_policy_digest: nq_protocol::sha256_bytes(b"policy")
+                        .as_str()
+                        .to_owned(),
                     transition_id: "fixture-transition".into(),
                     route_reference: "fixture-route".into(),
                     destination_identity: "fixture-destination".into(),
@@ -15136,7 +15437,12 @@ sys.stdout.write("\n")
         let watcher = config.watchers[0].clone();
         let targets: Vec<usize> = std::env::var("NQ_S4_TARGETS")
             .ok()
-            .map(|value| value.split(',').map(|n| n.trim().parse().expect("target")).collect())
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(|n| n.trim().parse().expect("target"))
+                    .collect()
+            })
             .unwrap_or_else(|| vec![50, 100, 200, 400, 800]);
         let measure = |work: &mut dyn FnMut()| -> (f64, u64) {
             nq_store::start_sql_work_count();
@@ -15151,7 +15457,9 @@ sys.stdout.write("\n")
                 .iter()
                 .map(|table| {
                     connection
-                        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0))
+                        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                            r.get::<_, i64>(0)
+                        })
                         .expect("count")
                 })
                 .sum()
@@ -15168,13 +15476,23 @@ sys.stdout.write("\n")
                 let mut opened = None;
                 let store_cost = measure(&mut || {
                     opened = Some(
-                        Store::open_with_capacity(&config.database_path, 604_800, Some(1024 * 1024 * 1024), Some(0), Some(0))
-                            .expect("store open"),
+                        Store::open_with_capacity(
+                            &config.database_path,
+                            604_800,
+                            Some(1024 * 1024 * 1024),
+                            Some(0),
+                            Some(0),
+                        )
+                        .expect("store open"),
                     );
                 });
-                let mode = opened
-                    .as_ref()
-                    .map_or("none", |store| if store.applied_watermark().is_some() { "since_watermark" } else { "full" });
+                let mode = opened.as_ref().map_or("none", |store| {
+                    if store.applied_watermark().is_some() {
+                        "since_watermark"
+                    } else {
+                        "full"
+                    }
+                });
                 drop(opened);
                 let mut engine = None;
                 let engine_cost = measure(&mut || {
@@ -15191,14 +15509,19 @@ sys.stdout.write("\n")
             let d = measure(&mut || {
                 let store = engine.store_mut_for_test();
                 store.count_sql_work_on_this_handle();
-                zero = Some(expire_ordinary_history(store, &first_cutoff).expect("zero-candidate expiry"));
+                zero = Some(
+                    expire_ordinary_history(store, &first_cutoff).expect("zero-candidate expiry"),
+                );
             });
             let zero = zero.expect("zero result");
             let mut one = None;
             let e = measure(&mut || {
                 let store = engine.store_mut_for_test();
                 store.count_sql_work_on_this_handle();
-                one = Some(expire_ordinary_history(store, &candidate_cutoff).expect("one-candidate expiry"));
+                one = Some(
+                    expire_ordinary_history(store, &candidate_cutoff)
+                        .expect("one-candidate expiry"),
+                );
             });
             let one = one.expect("one result");
             drop(engine);
@@ -15270,10 +15593,33 @@ sys.stdout.write("\n")
                  i_ms={:.1} i_ticks={} i_deleted={} j_ms={:.1} j_ticks={} \
                  collector_sidecar_eval_seq fresh={} carried={} \
                  open=a:{first_mode}/c:{second_mode}/f:{transition_mode}/g:{crash_mode}/h:{recovered_mode}/j:{collector_mode}",
-                a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1, zero.deleted_rows, e.0, e.1, one.deleted_rows,
-                one.boundary.generation, f.0, f.1, g.0, g.1, h.0, h.1, crashed.deleted_rows,
-                i.0, i.1, collected.deleted_rows, j.0, j.1,
-                fresh_sidecar.frontier.evaluation_sequence, carried_sidecar.frontier.evaluation_sequence
+                a.0,
+                a.1,
+                b.0,
+                b.1,
+                c.0,
+                c.1,
+                d.0,
+                d.1,
+                zero.deleted_rows,
+                e.0,
+                e.1,
+                one.deleted_rows,
+                one.boundary.generation,
+                f.0,
+                f.1,
+                g.0,
+                g.1,
+                h.0,
+                h.1,
+                crashed.deleted_rows,
+                i.0,
+                i.1,
+                collected.deleted_rows,
+                j.0,
+                j.1,
+                fresh_sidecar.frontier.evaluation_sequence,
+                carried_sidecar.frontier.evaluation_sequence
             );
             table.push((target, c, e, one.deleted_rows, zero.deleted_rows, j));
             last_path = Some((path, candidate_cutoff));
@@ -15293,8 +15639,14 @@ sys.stdout.write("\n")
             None,
         );
         let before_rows = rows(&path);
-        let released = store.retention_report().expect("report").islands_by_root.get("released_pending").copied();
-        let reclaimed = expire_ordinary_history(&mut store, &cutoff).expect("released-island cycle");
+        let released = store
+            .retention_report()
+            .expect("report")
+            .islands_by_root
+            .get("released_pending")
+            .copied();
+        let reclaimed =
+            expire_ordinary_history(&mut store, &cutoff).expect("released-island cycle");
         let after_rows = rows(&path);
         println!(
             "S4C released-island cycle: released_pending={released:?} rows {before_rows}->{after_rows} deleted={} generation={}",
@@ -15304,26 +15656,38 @@ sys.stdout.write("\n")
             // Acceptance is in SQLite VM ticks (deterministic); wall times are
             // reported but a shared host makes them noise at this scale.
             let tick_ratio = |at_first: u64, at_last: u64| at_last as f64 / at_first.max(1) as f64;
-            let class = |ratio: f64| if ratio <= 1.10 { "O(1)" } else { "grows with N" };
-            let c_ratio = tick_ratio(first.1 .1, last.1 .1);
-            let e_ratio = tick_ratio(first.2 .1, last.2 .1);
+            let class = |ratio: f64| {
+                if ratio <= 1.10 {
+                    "O(1)"
+                } else {
+                    "grows with N"
+                }
+            };
+            let c_ratio = tick_ratio(first.1.1, last.1.1);
+            let e_ratio = tick_ratio(first.2.1, last.2.1);
             let e_marginal =
-                (last.2 .1 as f64 - first.2 .1 as f64) / (last.0 as f64 - first.0 as f64);
+                (last.2.1 as f64 - first.2.1 as f64) / (last.0 as f64 - first.0 as f64);
             let exact = table.iter().all(|row| row.3 > 0 && row.4 == 0);
             let collector = table
                 .iter()
-                .all(|row| row.5 .1 as f64 <= row.1 .1 as f64 * 1.10);
+                .all(|row| row.5.1 as f64 <= row.1.1 as f64 * 1.10);
             println!(
                 "S4C acceptance (ticks): (c) N={}/N={} = {c_ratio:.3} (<=1.10: {}; {}); \
                  (e) one-candidate expiry N={}/N={} = {e_ratio:.3}, marginal {e_marginal:.1} ticks per retained collection \
                  (O(candidates) iff <=1.10: {}); (d) zero and (e) one candidate each round: {exact}; \
                  (j) ticks <= 1.10 x (c) ticks at every N: {collector}; released cycle reduces rows: {}",
-                last.0, first.0, c_ratio <= 1.10, class(c_ratio),
-                last.0, first.0, e_ratio <= 1.10, after_rows < before_rows
+                last.0,
+                first.0,
+                c_ratio <= 1.10,
+                class(c_ratio),
+                last.0,
+                first.0,
+                e_ratio <= 1.10,
+                after_rows < before_rows
             );
             println!(
                 "S4C wall (informational): (c) {:.1} -> {:.1} ms; (e) {:.1} -> {:.1} ms",
-                first.1 .0, last.1 .0, first.2 .0, last.2 .0
+                first.1.0, last.1.0, first.2.0, last.2.0
             );
         }
     }
@@ -15484,7 +15848,8 @@ sys.stdout.write("\n")
             .flatten()
             .map_or_else(|| suffix.to_owned(), |(_, first)| first);
         let evaluator_artifact_digest =
-            nq_protocol::sha256_bytes(format!("evaluator-{evaluator_suffix}").as_bytes()).into_string();
+            nq_protocol::sha256_bytes(format!("evaluator-{evaluator_suffix}").as_bytes())
+                .into_string();
         let collection = test_collection(
             store,
             run,
@@ -21925,7 +22290,10 @@ sys.stdout.write("\n")
             // Join every collector before stopping the opener, then report
             // the first failure: a panicking collector fails the test instead
             // of leaving the opener running.
-            let results: Vec<_> = collectors.into_iter().map(|collector| collector.join()).collect();
+            let results: Vec<_> = collectors
+                .into_iter()
+                .map(|collector| collector.join())
+                .collect();
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let opens = opener.join().expect("opener");
             for result in results {

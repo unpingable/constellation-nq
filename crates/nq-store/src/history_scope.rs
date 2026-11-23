@@ -292,7 +292,6 @@ fn column_count(connection: &Connection, table: &str) -> Result<usize, StoreErro
     Ok(usize::try_from(columns).unwrap_or(0) + 1)
 }
 
-
 impl HistoryFrontier {
     /// Read the current append position of every history table (each an
     /// O(log n) rowid lookup), without counts or chains.
@@ -1146,14 +1145,12 @@ impl ExpiryDelta {
     }
 
     fn entry(&mut self, table: &str) -> &mut TableDelta {
-        self.tables
-            .entry(table.to_owned())
-            .or_insert(TableDelta {
-                removed: EMPTY_ACCUMULATOR,
-                added: EMPTY_ACCUMULATOR,
-                rows_removed: 0,
-                rows_added: 0,
-            })
+        self.tables.entry(table.to_owned()).or_insert(TableDelta {
+            removed: EMPTY_ACCUMULATOR,
+            added: EMPTY_ACCUMULATOR,
+            rows_removed: 0,
+            rows_added: 0,
+        })
     }
 
     /// The certified frontier after the expiry: `frontier` with each changed
@@ -1204,7 +1201,9 @@ impl ExpiryDelta {
                 }
                 None => None,
             };
-            if recorded.rows < 0 || (surviving.is_none() && (recorded.rows != 0 || accumulator != EMPTY_ACCUMULATOR)) {
+            if recorded.rows < 0
+                || (surviving.is_none() && (recorded.rows != 0 || accumulator != EMPTY_ACCUMULATOR))
+            {
                 return Err(StoreError::Integrity(format!(
                     "validation watermark carry-forward for history table {table} is inconsistent"
                 )));

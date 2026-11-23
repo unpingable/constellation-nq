@@ -2,9 +2,9 @@
 //! transaction completion and use the same policy for every writable entrypoint.
 
 use crate::StoreError;
-use nix::sys::resource::{getrlimit, Resource, RLIM_INFINITY};
+use nix::sys::resource::{RLIM_INFINITY, Resource, getrlimit};
 use nix::sys::statvfs::statvfs;
-use rusqlite::{config::DbConfig, Connection};
+use rusqlite::{Connection, config::DbConfig};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -409,7 +409,9 @@ pub fn checkpoint_before_write(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     if busy != 0 {
-        return Err(contention("reader or writer prevents bounded WAL checkpoint"));
+        return Err(contention(
+            "reader or writer prevents bounded WAL checkpoint",
+        ));
     }
     envelope.preflight(path)
 }
@@ -492,13 +494,15 @@ mod tests {
     #[test]
     fn insufficient_capacity_refuses_without_reducing_horizon() {
         let requested = policy(8 * 1024 * 1024 * 1024);
-        assert!(OperatingEnvelope::derive(
-            requested.clone(),
-            observation(8 * 1024 * 1024 * 1024),
-            4096,
-            0
-        )
-        .is_err());
+        assert!(
+            OperatingEnvelope::derive(
+                requested.clone(),
+                observation(8 * 1024 * 1024 * 1024),
+                4096,
+                0
+            )
+            .is_err()
+        );
         assert_eq!(requested.horizon_seconds, 604800);
     }
     #[test]
@@ -653,7 +657,10 @@ mod tests {
             }
             StoreError::Refused(crate::Refusal::Capacity(_) | crate::Refusal::Contention(_)) => {
                 assert!(error.is_refusal());
-                assert!(error.to_string().starts_with("capacity refused: "), "{error}");
+                assert!(
+                    error.to_string().starts_with("capacity refused: "),
+                    "{error}"
+                );
                 true
             }
             _ => false,
@@ -728,7 +735,9 @@ mod tests {
         );
         assert!(error.is_refusal());
         assert!(
-            error.to_string().starts_with("capacity refused: reader or writer prevents bounded WAL checkpoint")
+            error
+                .to_string()
+                .starts_with("capacity refused: reader or writer prevents bounded WAL checkpoint")
         );
         assert_eq!(stored_status_ids(&store), prior);
         reader.execute_batch("ROLLBACK").unwrap();
@@ -747,7 +756,9 @@ mod tests {
         assert!(contention("reader or writer prevents bounded WAL checkpoint").is_refusal());
         let fault = envelope_fault("page size differs from persisted envelope");
         assert!(!fault.is_refusal());
-        assert!(matches!(fault, StoreError::Invariant(ref text) if text.starts_with("capacity refused: ")));
+        assert!(
+            matches!(fault, StoreError::Invariant(ref text) if text.starts_with("capacity refused: "))
+        );
         let full = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
             None,
@@ -837,7 +848,11 @@ mod tests {
         let copy = copy_root.path().join("nq.db");
         crate::BACKUP_VERIFY_FAULT_FOR_TEST.with(|armed| armed.set(true));
         let error = store.backup_verified(&copy).expect_err("injected fault");
-        assert!(error.to_string().contains("injected backup verification fault"));
+        assert!(
+            error
+                .to_string()
+                .contains("injected backup verification fault")
+        );
         let left: Vec<_> = std::fs::read_dir(copy_root.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -845,7 +860,9 @@ mod tests {
         assert!(left.is_empty(), "failed backup left {left:?}");
         // The source's own lock is untouched and a later backup succeeds.
         assert!(lock_path(&path).exists());
-        store.backup_verified(&copy).expect("backup after a failed attempt");
+        store
+            .backup_verified(&copy)
+            .expect("backup after a failed attempt");
     }
 
     #[test]
@@ -1008,15 +1025,17 @@ mod tests {
         let reopened = crate::Store::open(&path).unwrap();
         assert_eq!(stored_status_ids(&reopened).len(), 1);
         assert!(watermark.is_dir());
-        assert!(!std::fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .any(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".tmp-")
-            }));
+        assert!(
+            !std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tmp-")
+                })
+        );
     }
 
     #[test]
@@ -1115,7 +1134,9 @@ mod tests {
         let error = crate::Store::open(&path)
             .err()
             .expect("bootstrap must refuse");
-        assert!(matches!(error, StoreError::Refused(crate::Refusal::Capacity(ref text)) if text.contains("bootstrap SHM")));
+        assert!(
+            matches!(error, StoreError::Refused(crate::Refusal::Capacity(ref text)) if text.contains("bootstrap SHM"))
+        );
         for error in [
             crate::Store::database_schema_version(&path).err(),
             crate::Store::open_read_only(&path).err(),
@@ -1285,7 +1306,9 @@ fn operation_guard_with_timeout(
     use std::os::unix::fs::OpenOptionsExt;
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(envelope_fault("database requires an unaliased regular pathname"));
+            return Err(envelope_fault(
+                "database requires an unaliased regular pathname",
+            ));
         }
     }
     let lock = capacity_lock_path(path)?;

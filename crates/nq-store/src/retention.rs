@@ -140,13 +140,25 @@ fn validate_boundary_since(
 ) -> Result<(), StoreError> {
     let holes = holes_schema(connection)?;
     for (table, column, floor, compact) in [
-        ("evaluation_runs", "evaluation_sequence", b.evaluation_floor, holes.then_some("source_expired<>0")),
-        ("admitted_reports", "report_sequence", b.report_floor, holes.then_some("source_expired<>0")),
+        (
+            "evaluation_runs",
+            "evaluation_sequence",
+            b.evaluation_floor,
+            holes.then_some("source_expired<>0"),
+        ),
+        (
+            "admitted_reports",
+            "report_sequence",
+            b.report_floor,
+            holes.then_some("source_expired<>0"),
+        ),
         (
             "provider_intake_attempts",
             "intake_sequence",
             b.intake_floor,
-            Some("history_expired<>0 OR retired_identity_digest IS NOT NULL OR retired_run_id IS NOT NULL OR retired_submission_id IS NOT NULL OR retired_report_id IS NOT NULL OR retired_report_semantic_digest IS NOT NULL"),
+            Some(
+                "history_expired<>0 OR retired_identity_digest IS NOT NULL OR retired_run_id IS NOT NULL OR retired_submission_id IS NOT NULL OR retired_report_id IS NOT NULL OR retired_report_semantic_digest IS NOT NULL",
+            ),
         ),
         ("status_events", "status_sequence", b.status_floor, None),
     ] {
@@ -167,9 +179,16 @@ fn validate_boundary_since(
         if count == 0 {
             continue;
         }
-        let previous: Option<i64> = match scope.frontier().and_then(|frontier| frontier.max_rowid(table)) {
+        let previous: Option<i64> = match scope
+            .frontier()
+            .and_then(|frontier| frontier.max_rowid(table))
+        {
             Some(bound) => connection
-                .query_row(&format!("SELECT {column} FROM {table} WHERE rowid=?1"), [bound], |r| r.get(0))
+                .query_row(
+                    &format!("SELECT {column} FROM {table} WHERE rowid=?1"),
+                    [bound],
+                    |r| r.get(0),
+                )
                 .optional()?,
             None => None,
         };
@@ -339,8 +358,15 @@ fn validate_retained_below_floors_filtered(
     b: &RetentionBoundary,
     candidates: bool,
 ) -> Result<(), StoreError> {
-    let only = |filter: &str| if candidates { format!(" AND {filter}") } else { String::new() };
-    let evaluation_filter = only("e.evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations)");
+    let only = |filter: &str| {
+        if candidates {
+            format!(" AND {filter}")
+        } else {
+            String::new()
+        }
+    };
+    let evaluation_filter =
+        only("e.evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations)");
     let floors = [
         b.evaluation_floor,
         b.report_floor,
@@ -361,22 +387,39 @@ fn validate_retained_below_floors_filtered(
         (
             "evaluation_runs",
             b.evaluation_floor,
-            format!("SELECT e.evaluation_id FROM evaluation_runs e WHERE e.evaluation_sequence<=?1 AND e.source_expired=0{evaluation_filter} AND NOT ({evaluation_root} OR (e.trigger_run_id IS NOT NULL AND {})) ORDER BY e.evaluation_sequence LIMIT 1", justified("e.trigger_run_id")),
+            format!(
+                "SELECT e.evaluation_id FROM evaluation_runs e WHERE e.evaluation_sequence<=?1 AND e.source_expired=0{evaluation_filter} AND NOT ({evaluation_root} OR (e.trigger_run_id IS NOT NULL AND {})) ORDER BY e.evaluation_sequence LIMIT 1",
+                justified("e.trigger_run_id")
+            ),
         ),
         (
             "admitted_reports",
             b.report_floor,
-            format!("SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE a.report_sequence<=?2 AND a.source_expired=0{} AND NOT {} ORDER BY a.report_sequence LIMIT 1", only("r.run_id IN (SELECT run_id FROM expiry_runs)"), justified("r.run_id")),
+            format!(
+                "SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE a.report_sequence<=?2 AND a.source_expired=0{} AND NOT {} ORDER BY a.report_sequence LIMIT 1",
+                only("r.run_id IN (SELECT run_id FROM expiry_runs)"),
+                justified("r.run_id")
+            ),
         ),
         (
             "provider_intake_attempts",
             b.intake_floor,
-            format!("SELECT p.intake_id FROM provider_intake_attempts p LEFT JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE p.intake_sequence<=?3 AND p.history_expired=0{} AND (l.run_id IS NULL OR NOT {}) ORDER BY p.intake_sequence LIMIT 1", only("p.intake_id IN (SELECT intake_id FROM expiry_links UNION SELECT x.intake_id FROM local_watcher_provider_intakes x WHERE x.run_id IN (SELECT run_id FROM expiry_runs))"), justified("l.run_id")),
+            format!(
+                "SELECT p.intake_id FROM provider_intake_attempts p LEFT JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE p.intake_sequence<=?3 AND p.history_expired=0{} AND (l.run_id IS NULL OR NOT {}) ORDER BY p.intake_sequence LIMIT 1",
+                only(
+                    "p.intake_id IN (SELECT intake_id FROM expiry_links UNION SELECT x.intake_id FROM local_watcher_provider_intakes x WHERE x.run_id IN (SELECT run_id FROM expiry_runs))"
+                ),
+                justified("l.run_id")
+            ),
         ),
         (
             "status_events",
             b.status_floor,
-            format!("SELECT s.status_event_id FROM status_events s WHERE s.status_sequence<=?4 AND s.run_id IS NOT NULL{} AND NOT {} ORDER BY s.status_sequence LIMIT 1", only("s.run_id IN (SELECT run_id FROM expiry_runs)"), justified("s.run_id")),
+            format!(
+                "SELECT s.status_event_id FROM status_events s WHERE s.status_sequence<=?4 AND s.run_id IS NOT NULL{} AND NOT {} ORDER BY s.status_sequence LIMIT 1",
+                only("s.run_id IN (SELECT run_id FROM expiry_runs)"),
+                justified("s.run_id")
+            ),
         ),
     ] {
         if let Some(key) = first(&sql)? {
@@ -385,22 +428,41 @@ fn validate_retained_below_floors_filtered(
             )));
         }
     }
-    if let Some(id) = first(&(format!("SELECT e.evaluation_id FROM evaluation_runs e WHERE e.source_expired=1{evaluation_filter} AND (") + "e.evaluation_sequence>?1 OR e.detail_json<>CAST('{}' AS BLOB) OR NOT (EXISTS(SELECT 1 FROM finding_events f WHERE f.evaluation_id=e.evaluation_id) OR EXISTS(SELECT 1 FROM saved_check_events c WHERE c.evaluation_id=e.evaluation_id)) OR EXISTS(SELECT 1 FROM evaluation_watermarks w WHERE w.evaluation_id=e.evaluation_id) OR EXISTS(SELECT 1 FROM refusals x WHERE x.evaluation_id=e.evaluation_id) OR (e.trigger_run_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM raw_submissions s WHERE s.run_id=e.trigger_run_id AND s.source_expired=1))) LIMIT 1"))? {
+    if let Some(id) = first(
+        &(format!(
+            "SELECT e.evaluation_id FROM evaluation_runs e WHERE e.source_expired=1{evaluation_filter} AND ("
+        ) + "e.evaluation_sequence>?1 OR e.detail_json<>CAST('{}' AS BLOB) OR NOT (EXISTS(SELECT 1 FROM finding_events f WHERE f.evaluation_id=e.evaluation_id) OR EXISTS(SELECT 1 FROM saved_check_events c WHERE c.evaluation_id=e.evaluation_id)) OR EXISTS(SELECT 1 FROM evaluation_watermarks w WHERE w.evaluation_id=e.evaluation_id) OR EXISTS(SELECT 1 FROM refusals x WHERE x.evaluation_id=e.evaluation_id) OR (e.trigger_run_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM raw_submissions s WHERE s.run_id=e.trigger_run_id AND s.source_expired=1))) LIMIT 1"),
+    )? {
         return Err(StoreError::Integrity(format!(
             "source-expired evaluation {id} is not a declared decision record"
         )));
     }
-    if let Some(id) = first(&(format!("SELECT a.report_id FROM admitted_reports a WHERE a.source_expired=1{} AND (", only("a.submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_runs))")) + "a.report_sequence>?2 OR a.canonical_json<>CAST('{}' AS BLOB) OR a.validated_report_json<>CAST('{}' AS BLOB) OR a.next_checkpoint_json IS NOT NULL OR NOT (a.report_id IN (SELECT report_id FROM finding_evidence) OR EXISTS(SELECT 1 FROM raw_submissions r JOIN evaluation_runs e ON e.trigger_run_id=r.run_id WHERE r.submission_id=a.submission_id AND e.source_expired=1)) OR EXISTS(SELECT 1 FROM observations o WHERE o.report_id=a.report_id) OR EXISTS(SELECT 1 FROM report_coverage c WHERE c.report_id=a.report_id) OR EXISTS(SELECT 1 FROM report_errors x WHERE x.report_id=a.report_id) OR NOT EXISTS(SELECT 1 FROM raw_submissions r WHERE r.submission_id=a.submission_id AND r.source_expired=1)) LIMIT 1"))? {
+    if let Some(id) = first(
+        &(format!(
+            "SELECT a.report_id FROM admitted_reports a WHERE a.source_expired=1{} AND (",
+            only(
+                "a.submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_runs))"
+            )
+        ) + "a.report_sequence>?2 OR a.canonical_json<>CAST('{}' AS BLOB) OR a.validated_report_json<>CAST('{}' AS BLOB) OR a.next_checkpoint_json IS NOT NULL OR NOT (a.report_id IN (SELECT report_id FROM finding_evidence) OR EXISTS(SELECT 1 FROM raw_submissions r JOIN evaluation_runs e ON e.trigger_run_id=r.run_id WHERE r.submission_id=a.submission_id AND e.source_expired=1)) OR EXISTS(SELECT 1 FROM observations o WHERE o.report_id=a.report_id) OR EXISTS(SELECT 1 FROM report_coverage c WHERE c.report_id=a.report_id) OR EXISTS(SELECT 1 FROM report_errors x WHERE x.report_id=a.report_id) OR NOT EXISTS(SELECT 1 FROM raw_submissions r WHERE r.submission_id=a.submission_id AND r.source_expired=1)) LIMIT 1"),
+    )? {
         return Err(StoreError::Integrity(format!(
             "source-expired report {id} is not a declared evidence record"
         )));
     }
-    if let Some(id) = first(&(format!("SELECT r.submission_id FROM raw_submissions r WHERE r.source_expired=1{} AND (", only("r.run_id IN (SELECT run_id FROM expiry_runs)")) + "length(r.raw_bytes)<>0 OR r.admission_outcome<>'admitted' OR NOT EXISTS(SELECT 1 FROM admitted_reports a WHERE a.submission_id=r.submission_id AND a.source_expired=1) OR EXISTS(SELECT 1 FROM status_events s WHERE s.run_id=r.run_id) OR EXISTS(SELECT 1 FROM local_watcher_provider_intakes l WHERE l.run_id=r.run_id)) LIMIT 1"))? {
+    if let Some(id) = first(
+        &(format!(
+            "SELECT r.submission_id FROM raw_submissions r WHERE r.source_expired=1{} AND (",
+            only("r.run_id IN (SELECT run_id FROM expiry_runs)")
+        ) + "length(r.raw_bytes)<>0 OR r.admission_outcome<>'admitted' OR NOT EXISTS(SELECT 1 FROM admitted_reports a WHERE a.submission_id=r.submission_id AND a.source_expired=1) OR EXISTS(SELECT 1 FROM status_events s WHERE s.run_id=r.run_id) OR EXISTS(SELECT 1 FROM local_watcher_provider_intakes l WHERE l.run_id=r.run_id)) LIMIT 1"),
+    )? {
         return Err(StoreError::Integrity(format!(
             "source-expired submission {id} is not a declared anchor"
         )));
     }
-    if let Some(id) = first(&format!("SELECT e.evaluation_id FROM evaluation_runs e JOIN raw_submissions s ON s.run_id=e.trigger_run_id WHERE e.source_expired=0 AND s.source_expired=1{} LIMIT 1", only("s.run_id IN (SELECT run_id FROM expiry_runs)")))? {
+    if let Some(id) = first(&format!(
+        "SELECT e.evaluation_id FROM evaluation_runs e JOIN raw_submissions s ON s.run_id=e.trigger_run_id WHERE e.source_expired=0 AND s.source_expired=1{} LIMIT 1",
+        only("s.run_id IN (SELECT run_id FROM expiry_runs)")
+    ))? {
         return Err(StoreError::Integrity(format!(
             "evaluation {id} keeps full history for a source-expired run"
         )));
@@ -417,12 +479,19 @@ fn validate_retained_below_floors_filtered(
     // a later event that supplies no evidence of its own (cannot evaluate)
     // keeps it by identity. Evidence of a continuously unresolved episode is
     // always protected, so any other compact citation is under-retention.
-    if let Some(id) = first(&format!("SELECT f.event_id FROM {live_events} f WHERE {live} AND (EXISTS(SELECT 1 FROM evaluation_runs e WHERE e.evaluation_id=f.evaluation_id AND e.source_expired=1) OR EXISTS(SELECT 1 FROM finding_evidence v JOIN admitted_reports a ON a.report_id=v.report_id WHERE v.event_id=f.event_id AND a.source_expired=1 AND NOT {})) LIMIT 1", released_recitation_sql("f", "v")))? {
+    if let Some(id) = first(&format!(
+        "SELECT f.event_id FROM {live_events} f WHERE {live} AND (EXISTS(SELECT 1 FROM evaluation_runs e WHERE e.evaluation_id=f.evaluation_id AND e.source_expired=1) OR EXISTS(SELECT 1 FROM finding_evidence v JOIN admitted_reports a ON a.report_id=v.report_id WHERE v.event_id=f.event_id AND a.source_expired=1 AND NOT {})) LIMIT 1",
+        released_recitation_sql("f", "v")
+    ))? {
         return Err(StoreError::Integrity(format!(
             "live protected closure compacted: finding event {id}"
         )));
     }
-    if let Some(id) = first(&(format!("SELECT c.evaluation_id FROM saved_check_events c JOIN evaluation_runs e ON e.evaluation_id=c.evaluation_id WHERE e.source_expired=1{evaluation_filter} AND c.outcome='claimed' ") + "AND NOT EXISTS(SELECT 1 FROM saved_check_events t WHERE t.evaluation_id=c.evaluation_id AND t.outcome IN ('refused','passed','failed')) LIMIT 1"))? {
+    if let Some(id) = first(
+        &(format!(
+            "SELECT c.evaluation_id FROM saved_check_events c JOIN evaluation_runs e ON e.evaluation_id=c.evaluation_id WHERE e.source_expired=1{evaluation_filter} AND c.outcome='claimed' "
+        ) + "AND NOT EXISTS(SELECT 1 FROM saved_check_events t WHERE t.evaluation_id=c.evaluation_id AND t.outcome IN ('refused','passed','failed')) LIMIT 1"),
+    )? {
         return Err(StoreError::Integrity(format!(
             "live protected closure compacted: saved-check claim {id}"
         )));
@@ -579,9 +648,7 @@ fn released_islands(connection: &Connection, b: &RetentionBoundary) -> Result<i6
 /// over the same envelope fields the engine's lineage key covers. Compact
 /// rows carry no envelope and never match a full row.
 pub(crate) fn lineage_sql(alias: &str) -> String {
-    let field = |path: &str| {
-        format!("json_extract(CAST({alias}.detail_json AS TEXT),'{path}')")
-    };
+    let field = |path: &str| format!("json_extract(CAST({alias}.detail_json AS TEXT),'{path}')");
     format!(
         "json_array({},{},{},{},{},{},{})",
         field("$.context.instance_id"),
@@ -759,13 +826,23 @@ fn plan_expiry(
     // surviving full evaluation keeps the reports it names (watermark report
     // and any report id its envelope carries).
     loop {
-        let protected: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_protected", [], |r| r.get(0))?;
-        let islands: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_evaluations WHERE disposition='island'", [], |r| r.get(0))?;
+        let protected: i64 =
+            tx.query_row("SELECT COUNT(*) FROM expiry_protected", [], |r| r.get(0))?;
+        let islands: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM expiry_evaluations WHERE disposition='island'",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute("INSERT OR IGNORE INTO expiry_protected SELECT trigger_run_id FROM expiry_evaluations WHERE disposition='island' AND trigger_run_id IS NOT NULL AND trigger_run_id IN (SELECT run_id FROM expiry_runs)", [])?;
         tx.execute("UPDATE expiry_evaluations SET disposition='island' WHERE trigger_run_id IN (SELECT run_id FROM expiry_protected)", [])?;
         tx.execute("INSERT OR IGNORE INTO expiry_protected SELECT r.run_id FROM raw_submissions r JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND (EXISTS(SELECT 1 FROM evaluation_watermarks w JOIN evaluation_runs e ON e.evaluation_id=w.evaluation_id WHERE w.instance_id=a.instance_id AND w.max_report_sequence=a.report_sequence AND (e.evaluation_sequence>?1 OR e.evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='island'))) OR EXISTS(SELECT 1 FROM evaluation_runs e, json_tree(CAST(e.detail_json AS TEXT)) j WHERE e.source_expired=0 AND e.min_cited_report_sequence IS NOT NULL AND e.min_cited_report_sequence<=a.report_sequence AND (e.evaluation_sequence>?1 OR e.evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='island')) AND j.type='text' AND j.value=a.report_id))", [ef])?;
-        let protected_after: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_protected", [], |r| r.get(0))?;
-        let islands_after: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_evaluations WHERE disposition='island'", [], |r| r.get(0))?;
+        let protected_after: i64 =
+            tx.query_row("SELECT COUNT(*) FROM expiry_protected", [], |r| r.get(0))?;
+        let islands_after: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM expiry_evaluations WHERE disposition='island'",
+            [],
+            |r| r.get(0),
+        )?;
         if protected == protected_after && islands == islands_after {
             break;
         }
@@ -775,8 +852,13 @@ fn plan_expiry(
     tx.execute("UPDATE expiry_evaluations SET disposition='compact' WHERE disposition='delete' AND (evaluation_id IN (SELECT evaluation_id FROM finding_events) OR evaluation_id IN (SELECT evaluation_id FROM saved_check_events WHERE evaluation_id IS NOT NULL))", [])?;
     tx.execute("INSERT INTO expiry_compact_reports SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE a.source_expired=0 AND a.report_sequence<=?1 AND r.run_id IN (SELECT run_id FROM expiry_runs) AND r.run_id NOT IN (SELECT run_id FROM expiry_protected) AND (a.report_id IN (SELECT report_id FROM finding_evidence) OR r.run_id IN (SELECT trigger_run_id FROM expiry_evaluations WHERE disposition='compact'))", [rf])?;
     tx.execute("INSERT INTO expiry_dead_runs SELECT e.run_id, EXISTS(SELECT 1 FROM raw_submissions r JOIN expiry_compact_reports c ON c.report_id=(SELECT a.report_id FROM admitted_reports a WHERE a.submission_id=r.submission_id) WHERE r.run_id=e.run_id) FROM expiry_runs e WHERE e.run_id NOT IN (SELECT run_id FROM expiry_protected)", [])?;
-    let affected_runs: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_dead_runs", [], |r| r.get(0))?;
-    let affected_evaluations: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_evaluations WHERE disposition<>'island'", [], |r| r.get(0))?;
+    let affected_runs: i64 =
+        tx.query_row("SELECT COUNT(*) FROM expiry_dead_runs", [], |r| r.get(0))?;
+    let affected_evaluations: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM expiry_evaluations WHERE disposition<>'island'",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(ExpiryPlan {
         evaluation_floor: ef,
         report_floor: rf,
@@ -868,19 +950,28 @@ impl Store {
     pub fn retention_report(&self) -> Result<RetentionReport, StoreError> {
         let b = self.retention_boundary()?;
         let c = &self.connection;
-        let cutoff: Option<String> =
-            c.query_row("SELECT cutoff FROM retention_state WHERE singleton=1", [], |r| r.get(0))?;
+        let cutoff: Option<String> = c.query_row(
+            "SELECT cutoff FROM retention_state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
         let horizon_seconds = self
             .retention_capacity_document()
             .ok()
             .and_then(|document| {
-                serde_json::from_slice::<crate::capacity::OperatingEnvelope>(document.as_bytes()).ok()
+                serde_json::from_slice::<crate::capacity::OperatingEnvelope>(document.as_bytes())
+                    .ok()
             })
             .map(|envelope| envelope.policy.horizon_seconds);
         let count = |sql: &str| -> Result<i64, StoreError> {
             let mut statement = c.prepare(sql)?;
             let n = statement.parameter_count();
-            let floors = [b.evaluation_floor, b.report_floor, b.intake_floor, b.status_floor];
+            let floors = [
+                b.evaluation_floor,
+                b.report_floor,
+                b.intake_floor,
+                b.status_floor,
+            ];
             Ok(statement.query_row(rusqlite::params_from_iter(&floors[..n]), |r| r.get(0))?)
         };
         let mut report = RetentionReport {
@@ -899,7 +990,9 @@ impl Store {
             "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL AND NOT {CUSTODY_TERMINAL}"
         );
         report.custody_pending_events = count(&custody)?;
-        report.custody_unknown_events = count("SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o JOIN notification_delivery_events d ON d.notification_id=o.notification_id WHERE o.finding_event_id IS NOT NULL AND d.outcome='unknown'")?;
+        report.custody_unknown_events = count(
+            "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o JOIN notification_delivery_events d ON d.notification_id=o.notification_id WHERE o.finding_event_id IS NOT NULL AND d.outcome='unknown'",
+        )?;
         report.custody_bound_notifications =
             count("SELECT COUNT(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL")?;
         report.custody_unbound_notifications =
@@ -929,20 +1022,60 @@ impl Store {
         report.island_evaluations = count(
             "SELECT COUNT(*) FROM evaluation_runs WHERE evaluation_sequence<=?1 AND source_expired=0",
         )?;
-        report.island_runs = count("SELECT COUNT(*) FROM watcher_runs w WHERE EXISTS(SELECT 1 FROM status_events s WHERE s.run_id=w.run_id AND s.status_sequence<=?4)")?;
+        report.island_runs = count(
+            "SELECT COUNT(*) FROM watcher_runs w WHERE EXISTS(SELECT 1 FROM status_events s WHERE s.run_id=w.run_id AND s.status_sequence<=?4)",
+        )?;
         let live = live_finding_event_sql("f");
         let newest = lineage_newest_sql("e");
         let island = "e.evaluation_sequence<=?1 AND e.source_expired=0";
         let island_run = "EXISTS(SELECT 1 FROM status_events s WHERE s.run_id=x.run_id AND s.status_sequence<=?4)";
         for (kind, sql) in [
-            ("unresolved_finding", format!("SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND EXISTS(SELECT 1 FROM finding_events f JOIN finding_current c ON c.finding_id=f.finding_id JOIN finding_events h ON h.event_id=c.latest_event_id WHERE f.evaluation_id=e.evaluation_id AND h.condition_state<>'explicitly_absent' AND {live})")),
-            ("notification_custody", format!("SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND EXISTS(SELECT 1 FROM finding_events f JOIN notification_outbox o ON o.finding_event_id=f.event_id WHERE f.evaluation_id=e.evaluation_id AND NOT {CUSTODY_TERMINAL})")),
-            ("saved_check_claim", format!("SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND EXISTS(SELECT 1 FROM saved_check_events c WHERE c.evaluation_id=e.evaluation_id AND c.outcome='claimed' AND NOT EXISTS(SELECT 1 FROM saved_check_events t WHERE t.evaluation_id=c.evaluation_id AND t.outcome IN ('refused','passed','failed')))")),
-            ("lineage_latest", format!("SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND {newest}")),
-            ("diagnostic_origin", format!("SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM local_diagnostic_artifact_origins o WHERE o.run_id=x.run_id)")),
-            ("successor_intent", format!("SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM local_successor_acquisition_intents i WHERE i.run_id=x.run_id)")),
-            ("status_current", format!("SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM status_events s JOIN status_current c ON c.latest_status_event_id=s.status_event_id WHERE s.run_id=x.run_id)")),
-            ("latest_report", format!("SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM raw_submissions r JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id=x.run_id AND a.report_sequence=(SELECT MAX(m.report_sequence) FROM admitted_reports m WHERE m.instance_id=a.instance_id))")),
+            (
+                "unresolved_finding",
+                format!(
+                    "SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND EXISTS(SELECT 1 FROM finding_events f JOIN finding_current c ON c.finding_id=f.finding_id JOIN finding_events h ON h.event_id=c.latest_event_id WHERE f.evaluation_id=e.evaluation_id AND h.condition_state<>'explicitly_absent' AND {live})"
+                ),
+            ),
+            (
+                "notification_custody",
+                format!(
+                    "SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND EXISTS(SELECT 1 FROM finding_events f JOIN notification_outbox o ON o.finding_event_id=f.event_id WHERE f.evaluation_id=e.evaluation_id AND NOT {CUSTODY_TERMINAL})"
+                ),
+            ),
+            (
+                "saved_check_claim",
+                format!(
+                    "SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND EXISTS(SELECT 1 FROM saved_check_events c WHERE c.evaluation_id=e.evaluation_id AND c.outcome='claimed' AND NOT EXISTS(SELECT 1 FROM saved_check_events t WHERE t.evaluation_id=c.evaluation_id AND t.outcome IN ('refused','passed','failed')))"
+                ),
+            ),
+            (
+                "lineage_latest",
+                format!("SELECT COUNT(*) FROM evaluation_runs e WHERE {island} AND {newest}"),
+            ),
+            (
+                "diagnostic_origin",
+                format!(
+                    "SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM local_diagnostic_artifact_origins o WHERE o.run_id=x.run_id)"
+                ),
+            ),
+            (
+                "successor_intent",
+                format!(
+                    "SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM local_successor_acquisition_intents i WHERE i.run_id=x.run_id)"
+                ),
+            ),
+            (
+                "status_current",
+                format!(
+                    "SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM status_events s JOIN status_current c ON c.latest_status_event_id=s.status_event_id WHERE s.run_id=x.run_id)"
+                ),
+            ),
+            (
+                "latest_report",
+                format!(
+                    "SELECT COUNT(*) FROM watcher_runs x WHERE {island_run} AND EXISTS(SELECT 1 FROM raw_submissions r JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id=x.run_id AND a.report_sequence=(SELECT MAX(m.report_sequence) FROM admitted_reports m WHERE m.instance_id=a.instance_id))"
+                ),
+            ),
         ] {
             report.islands_by_root.insert(kind.to_owned(), count(&sql)?);
         }
@@ -956,22 +1089,29 @@ impl Store {
     /// write would be admitted now. Read-only.
     pub fn capacity_report(&self) -> Result<CapacityReport, StoreError> {
         let recorded = self.retention_capacity_document()?;
-        let value: serde_json::Value = serde_json::from_slice(recorded.as_bytes())
-            .map_err(|error| StoreError::Invariant(format!("persisted capacity envelope invalid: {error}")))?;
+        let value: serde_json::Value =
+            serde_json::from_slice(recorded.as_bytes()).map_err(|error| {
+                StoreError::Invariant(format!("persisted capacity envelope invalid: {error}"))
+            })?;
         if value.pointer("/observed/file_limit_bytes").is_none() {
             return Err(StoreError::Invariant(
                 "persisted admission file-limit observation unavailable".into(),
             ));
         }
-        let envelope: crate::capacity::OperatingEnvelope = serde_json::from_value(value)
-            .map_err(|error| StoreError::Invariant(format!("persisted capacity envelope invalid: {error}")))?;
-        let path = self
-            .path()
-            .ok_or_else(|| StoreError::Invariant("capacity report requires a file-backed store".into()))?;
+        let envelope: crate::capacity::OperatingEnvelope =
+            serde_json::from_value(value).map_err(|error| {
+                StoreError::Invariant(format!("persisted capacity envelope invalid: {error}"))
+            })?;
+        let path = self.path().ok_or_else(|| {
+            StoreError::Invariant("capacity report requires a file-backed store".into())
+        })?;
         let observed = crate::capacity::observe(path)?;
-        let page_count: i64 = self.connection.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-        let freelist_pages: i64 =
-            self.connection.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let page_count: i64 = self
+            .connection
+            .query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let freelist_pages: i64 = self
+            .connection
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
         Ok(CapacityReport {
             requested_byte_ceiling: envelope.policy.byte_ceiling,
             admission_file_limit_bytes: envelope.observed.file_limit_bytes,
@@ -1169,9 +1309,9 @@ impl Store {
         let (proof, promoted) = self.with_read_snapshot(|store, bounds| {
             let semantic = validate(store)?;
             let promoted = match (semantic, engine_rules) {
-                (Some(semantic), Some(rules)) => {
-                    store.promoted_certification(bounds, semantic, rules).map_err(E::from)?
-                }
+                (Some(semantic), Some(rules)) => store
+                    .promoted_certification(bounds, semantic, rules)
+                    .map_err(E::from)?,
                 _ => None,
             };
             Ok::<_, E>((
@@ -1218,17 +1358,23 @@ impl Store {
         let mut failure: Option<E> = None;
         let result = {
             let mut pending = validate_candidates;
-            let mut wrapper = |store: &Self, candidates: &ExpiryCandidates| -> Result<(), StoreError> {
-                let Some(validate) = pending.take() else {
-                    return Ok(());
+            let mut wrapper =
+                |store: &Self, candidates: &ExpiryCandidates| -> Result<(), StoreError> {
+                    let Some(validate) = pending.take() else {
+                        return Ok(());
+                    };
+                    validate(store, candidates).map_err(|error| {
+                        failure = Some(error);
+                        StoreError::Invariant("expiry candidate validation failed".into())
+                    })
                 };
-                validate(store, candidates).map_err(|error| {
-                    failure = Some(error);
-                    StoreError::Invariant("expiry candidate validation failed".into())
-                })
-            };
             if supplied {
-                self.expire_ordinary_before_checked(cutoff, Some(&proof), Some(&mut wrapper), max_candidate_runs)
+                self.expire_ordinary_before_checked(
+                    cutoff,
+                    Some(&proof),
+                    Some(&mut wrapper),
+                    max_candidate_runs,
+                )
             } else {
                 self.expire_ordinary_before_checked(cutoff, Some(&proof), None, max_candidate_runs)
             }
@@ -1260,9 +1406,11 @@ impl Store {
             return Ok(None);
         };
         if certified.engine_rules != engine_rules
-            || certified.frontier.tables.iter().any(|(table, frontier)| {
-                frontier.max_rowid > bounds.max_rowid(table)
-            })
+            || certified
+                .frontier
+                .tables
+                .iter()
+                .any(|(table, frontier)| frontier.max_rowid > bounds.max_rowid(table))
         {
             return Ok(None);
         }
@@ -1369,7 +1517,12 @@ impl Store {
         }
         let before = boundary(&tx)?;
         let plan = plan_expiry(&tx, cutoff, &before, max_candidate_runs)?;
-        let (ef, rf, inf, sf) = (plan.evaluation_floor, plan.report_floor, plan.intake_floor, plan.status_floor);
+        let (ef, rf, inf, sf) = (
+            plan.evaluation_floor,
+            plan.report_floor,
+            plan.intake_floor,
+            plan.status_floor,
+        );
         let floors_moved = (ef, rf, inf, sf)
             != (
                 before.evaluation_floor,
@@ -1429,7 +1582,9 @@ impl Store {
             .prepare("SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id WHERE x.disposition<>'island'")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let mut delta = carry.as_ref().map(|watermark| ExpiryDelta::new(&watermark.frontier));
+        let mut delta = carry
+            .as_ref()
+            .map(|watermark| ExpiryDelta::new(&watermark.frontier));
         #[cfg(test)]
         crash_phase_for_test("before_mutations", 71);
         tx.execute(
@@ -1446,34 +1601,114 @@ impl Store {
         // compact decision records retire with their watermarks and refusals.
         // Each mutation records the covered rows it removes or rewrites.
         for (table, mutation) in [
-            ("refusals", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island') OR run_id IN (SELECT run_id FROM expiry_dead_runs) OR submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("evaluation_watermarks", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island')")),
-            ("evaluation_runs", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='delete')")),
-            ("evaluation_runs", Mutation::Repack(Some("source_expired=1, detail_json=CAST('{}' AS BLOB)"), "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='compact')")),
-            ("observation_coverage", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("observations", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("report_coverage", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("report_errors", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("admitted_reports", Mutation::Delete("submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs)) AND report_id NOT IN (SELECT report_id FROM expiry_compact_reports)")),
-            ("admitted_reports", Mutation::Repack(Some("source_expired=1, canonical_json=CAST('{}' AS BLOB), validated_report_json=CAST('{}' AS BLOB), next_checkpoint_json=NULL"), "report_id IN (SELECT report_id FROM expiry_compact_reports)")),
-            ("provider_intake_acknowledgments", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("local_watcher_provider_intakes", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("legacy_v3_watcher_run_intake_gaps", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("raw_submissions", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs) AND submission_id NOT IN (SELECT a.submission_id FROM admitted_reports a JOIN expiry_compact_reports c ON c.report_id=a.report_id)")),
-            ("raw_submissions", Mutation::Repack(Some("source_expired=1, raw_bytes=X''"), "submission_id IN (SELECT a.submission_id FROM admitted_reports a JOIN expiry_compact_reports c ON c.report_id=a.report_id)")),
-            ("status_events", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("watcher_runs", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=0)")),
+            (
+                "refusals",
+                Mutation::Delete(
+                    "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island') OR run_id IN (SELECT run_id FROM expiry_dead_runs) OR submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs))",
+                ),
+            ),
+            (
+                "evaluation_watermarks",
+                Mutation::Delete(
+                    "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island')",
+                ),
+            ),
+            (
+                "evaluation_runs",
+                Mutation::Delete(
+                    "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='delete')",
+                ),
+            ),
+            (
+                "evaluation_runs",
+                Mutation::Repack(
+                    Some("source_expired=1, detail_json=CAST('{}' AS BLOB)"),
+                    "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='compact')",
+                ),
+            ),
+            (
+                "observation_coverage",
+                Mutation::Delete(
+                    "report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))",
+                ),
+            ),
+            (
+                "observations",
+                Mutation::Delete(
+                    "report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))",
+                ),
+            ),
+            (
+                "report_coverage",
+                Mutation::Delete(
+                    "report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))",
+                ),
+            ),
+            (
+                "report_errors",
+                Mutation::Delete(
+                    "report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))",
+                ),
+            ),
+            (
+                "admitted_reports",
+                Mutation::Delete(
+                    "submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs)) AND report_id NOT IN (SELECT report_id FROM expiry_compact_reports)",
+                ),
+            ),
+            (
+                "admitted_reports",
+                Mutation::Repack(
+                    Some(
+                        "source_expired=1, canonical_json=CAST('{}' AS BLOB), validated_report_json=CAST('{}' AS BLOB), next_checkpoint_json=NULL",
+                    ),
+                    "report_id IN (SELECT report_id FROM expiry_compact_reports)",
+                ),
+            ),
+            (
+                "provider_intake_acknowledgments",
+                Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)"),
+            ),
+            (
+                "local_watcher_provider_intakes",
+                Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)"),
+            ),
+            (
+                "legacy_v3_watcher_run_intake_gaps",
+                Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)"),
+            ),
+            (
+                "raw_submissions",
+                Mutation::Delete(
+                    "run_id IN (SELECT run_id FROM expiry_dead_runs) AND submission_id NOT IN (SELECT a.submission_id FROM admitted_reports a JOIN expiry_compact_reports c ON c.report_id=a.report_id)",
+                ),
+            ),
+            (
+                "raw_submissions",
+                Mutation::Repack(
+                    Some("source_expired=1, raw_bytes=X''"),
+                    "submission_id IN (SELECT a.submission_id FROM admitted_reports a JOIN expiry_compact_reports c ON c.report_id=a.report_id)",
+                ),
+            ),
+            (
+                "status_events",
+                Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)"),
+            ),
+            (
+                "watcher_runs",
+                Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=0)"),
+            ),
         ] {
             deleted += mutation.apply(&tx, table, delta.as_mut())?;
         }
         // Anchor runs are kept unchanged (not counted as deleted or
         // compacted); re-inserting them after their neighbours' deletion
         // packs them into fewer pages.
-        Mutation::Repack(None, "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)").apply(
-            &tx,
-            "watcher_runs",
-            delta.as_mut(),
-        )?;
+        Mutation::Repack(
+            None,
+            "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)",
+        )
+        .apply(&tx, "watcher_runs", delta.as_mut())?;
         let retire_ids:Vec<String>=tx.prepare("SELECT intake_id FROM provider_intake_attempts WHERE history_expired=0 AND intake_sequence<=?1 AND intake_id IN (SELECT intake_id FROM expiry_links)")?.query_map([inf],|r|r.get(0))?.collect::<Result<_,_>>()?;
         for id in &retire_ids {
             let (run,submission,report,digest):(String,Option<String>,Option<String>,Option<String>)=tx.query_row("SELECT run_id,submission_id,report_id,semantic_digest FROM expiry_links WHERE intake_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
@@ -1507,11 +1742,11 @@ impl Store {
         for id in &retire_ids {
             tx.execute("INSERT INTO expiry_retired_intakes VALUES(?1)", [id])?;
         }
-        Mutation::Repack(None, "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)").apply(
-            &tx,
-            "provider_intake_attempts",
-            delta.as_mut(),
-        )?;
+        Mutation::Repack(
+            None,
+            "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)",
+        )
+        .apply(&tx, "provider_intake_attempts", delta.as_mut())?;
         tx.execute("UPDATE retention_state SET generation=?1,evaluation_floor=?2,report_floor=?3,intake_floor=?4,status_floor=?5,cutoff=?6,lineage_floors_json=?7,delete_enabled=0 WHERE singleton=1",params![next.generation,ef,rf,inf,sf,cutoff,document.as_bytes()])?;
         // The resulting boundary is validated in full except for retired
         // commitments: with a scoped validation, only those retired by this
@@ -1540,10 +1775,19 @@ impl Store {
                 .carry(&tx, &watermark.frontier)
                 .ok()
                 .flatten()
-                .map(|frontier| (watermark, frontier, carry_semantic(watermark, &affected_sequences, ef))),
+                .map(|frontier| {
+                    (
+                        watermark,
+                        frontier,
+                        carry_semantic(watermark, &affected_sequences, ef),
+                    )
+                }),
             _ => None,
         };
-        let reanchored = match (&store.validation.open_frontier, &store.validation.store_validated) {
+        let reanchored = match (
+            &store.validation.open_frontier,
+            &store.validation.store_validated,
+        ) {
             (Some(open), Some(validated)) => Some((
                 crate::history_scope::reanchor_bounds(&tx, open)?,
                 crate::history_scope::reanchor_bounds(&tx, validated)?,
@@ -1633,17 +1877,31 @@ pub struct ExpiryCandidates {
 
 fn expiry_candidates(tx: &Connection) -> Result<ExpiryCandidates, StoreError> {
     let strings = |sql: &str| -> Result<Vec<String>, StoreError> {
-        Ok(tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        Ok(tx
+            .prepare(sql)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
     };
     let numbers = |sql: &str| -> Result<Vec<i64>, StoreError> {
-        Ok(tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        Ok(tx
+            .prepare(sql)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
     };
     Ok(ExpiryCandidates {
-        evaluation_sequences: numbers("SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id ORDER BY 1")?,
+        evaluation_sequences: numbers(
+            "SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id ORDER BY 1",
+        )?,
         run_ids: strings("SELECT run_id FROM expiry_runs ORDER BY run_id")?,
-        report_ids: strings("SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0 ORDER BY a.report_sequence")?,
-        intake_ids: strings("SELECT l.intake_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0 ORDER BY p.intake_sequence")?,
-        status_sequences: numbers("SELECT status_sequence FROM status_events WHERE run_id IN (SELECT run_id FROM expiry_runs) ORDER BY 1")?,
+        report_ids: strings(
+            "SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0 ORDER BY a.report_sequence",
+        )?,
+        intake_ids: strings(
+            "SELECT l.intake_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0 ORDER BY p.intake_sequence",
+        )?,
+        status_sequences: numbers(
+            "SELECT status_sequence FROM status_events WHERE run_id IN (SELECT run_id FROM expiry_runs) ORDER BY 1",
+        )?,
     })
 }
 
@@ -1653,7 +1911,8 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
     let mut raw = tx.prepare("SELECT submission_id, raw_bytes, raw_sha256 FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_runs) AND source_expired=0")?;
     let mut rows = raw.query([])?;
     while let Some(row) = rows.next()? {
-        let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (id, bytes, stored): (String, Vec<u8>, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
         let recomputed = crate::sha256_digest(&bytes);
         if recomputed != stored {
             return Err(StoreError::Integrity(format!(
@@ -1664,7 +1923,8 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
     let mut reports = tx.prepare("SELECT a.report_id, a.canonical_json, a.semantic_digest FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0")?;
     let mut rows = reports.query([])?;
     while let Some(row) = rows.next()? {
-        let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (id, bytes, stored): (String, Vec<u8>, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
         let document = CanonicalDocument::from_canonical_bytes(bytes)
             .map_err(|error| StoreError::Integrity(format!("admitted report {id}: {error}")))?;
         if document.digest() != stored {
@@ -1677,7 +1937,8 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
     let mut intakes = tx.prepare("SELECT p.intake_id, p.raw_bytes, p.raw_sha256 FROM provider_intake_attempts p JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0")?;
     let mut rows = intakes.query([])?;
     while let Some(row) = rows.next()? {
-        let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (id, bytes, stored): (String, Vec<u8>, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
         let recomputed = crate::sha256_digest(&bytes);
         if recomputed != stored {
             return Err(StoreError::Integrity(format!(
@@ -1748,12 +2009,21 @@ enum Mutation {
 
 /// Delete and re-insert the rows of `table` matching `predicate`, with
 /// `set` applied to the re-inserted form. Returns the rows rewritten.
-fn repack(tx: &Connection, table: &str, set: Option<&str>, predicate: &str) -> Result<usize, StoreError> {
+fn repack(
+    tx: &Connection,
+    table: &str,
+    set: Option<&str>,
+    predicate: &str,
+) -> Result<usize, StoreError> {
     let columns: Vec<String> = tx
         .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    let list = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(",");
+    let list = columns
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(",");
     tx.execute_batch("DROP TABLE IF EXISTS temp.expiry_repack")?;
     tx.execute(
         &format!("CREATE TEMP TABLE expiry_repack AS SELECT rowid AS repack_rowid, {list} FROM main.{table} WHERE {predicate}"),
@@ -1763,7 +2033,9 @@ fn repack(tx: &Connection, table: &str, set: Option<&str>, predicate: &str) -> R
         tx.execute(&format!("UPDATE temp.expiry_repack SET {set}"), [])?;
     }
     tx.execute(
-        &format!("DELETE FROM main.{table} WHERE rowid IN (SELECT repack_rowid FROM temp.expiry_repack)"),
+        &format!(
+            "DELETE FROM main.{table} WHERE rowid IN (SELECT repack_rowid FROM temp.expiry_repack)"
+        ),
         [],
     )?;
     let inserted = tx.execute(
@@ -1782,8 +2054,12 @@ impl Mutation {
         delta: Option<&mut ExpiryDelta>,
     ) -> Result<usize, StoreError> {
         match (self, delta) {
-            (Self::Delete(predicate), None) => Ok(tx.execute(&format!("DELETE FROM {table} WHERE {predicate}"), [])?),
-            (Self::Update(set, predicate), None) => Ok(tx.execute(&format!("UPDATE {table} SET {set} WHERE {predicate}"), [])?),
+            (Self::Delete(predicate), None) => {
+                Ok(tx.execute(&format!("DELETE FROM {table} WHERE {predicate}"), [])?)
+            }
+            (Self::Update(set, predicate), None) => {
+                Ok(tx.execute(&format!("UPDATE {table} SET {set} WHERE {predicate}"), [])?)
+            }
             (Self::Delete(predicate), Some(delta)) => {
                 let removed = delta.covered_rows(tx, table, predicate)?;
                 let changed = tx.execute(&format!("DELETE FROM {table} WHERE {predicate}"), [])?;
@@ -1801,7 +2077,8 @@ impl Mutation {
             }
             (Self::Update(set, predicate), Some(delta)) => {
                 let before = delta.covered_rows(tx, table, predicate)?;
-                let changed = tx.execute(&format!("UPDATE {table} SET {set} WHERE {predicate}"), [])?;
+                let changed =
+                    tx.execute(&format!("UPDATE {table} SET {set} WHERE {predicate}"), [])?;
                 let after = delta.covered_rows(tx, table, predicate)?;
                 delta.removed(table, &before);
                 delta.added(table, &after);
