@@ -11,16 +11,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Identifier of the fixed-stage qualification evaluator.
 pub const EVALUATOR_ID: &str = "nq-ng.campaign-stage-qualification-evaluator/v1";
 
+/// Schema identifier for a fixed-stage qualification profile.
 pub const CAMPAIGN_STAGE_QUALIFICATION_PROFILE_SCHEMA_V1: &str =
     "nq-ng.campaign-stage-qualification-profile/v1";
+/// Schema identifier for fixed-stage producer evidence.
 pub const CAMPAIGN_STAGE_QUALIFICATION_EVIDENCE_SCHEMA_V1: &str =
     "nq-ng.campaign-stage-qualification-evidence/v1";
+/// Schema identifier for a fixed-stage qualification receipt.
 pub const CAMPAIGN_STAGE_QUALIFICATION_SCHEMA_V1: &str = "nq-ng.campaign-stage-qualification/v1";
+/// Schema identifier for fixed-stage receipt replay.
 pub const CAMPAIGN_STAGE_QUALIFICATION_REPLAY_SCHEMA_V1: &str =
     "nq-ng.campaign-stage-qualification-replay/v1";
 
+/// Claims excluded from all fixed-stage qualification receipts.
 pub const CAMPAIGN_STAGE_QUALIFICATION_NONCLAIMS_V1: &[&str] = &[
     "standing",
     "authorization",
@@ -30,25 +36,33 @@ pub const CAMPAIGN_STAGE_QUALIFICATION_NONCLAIMS_V1: &[&str] = &[
     "freshness or present applicability",
 ];
 
+/// Git object identity with an explicit object format.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GitObjectIdentityV1 {
     /// `sha1` or `sha256`; the digest is lower-case hexadecimal.
     pub object_format: String,
+    /// Lowercase hexadecimal object digest of the length required by the object format.
     pub digest: String,
 }
 
+/// Identity of the evidence producer and its executing program.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceProducerIdentityV1 {
+    /// Identifier of the evidence producer.
     pub producer_id: String,
+    /// Version of the evidence producer.
     pub producer_version: String,
+    /// SHA-256 digest of the evidence producer's executable.
     pub executable_sha256: String,
 }
 
+/// Executable, arguments, working directory, and environment bound to a gate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GateExecutionContextV1 {
+    /// SHA-256 digest of the gate executable.
     pub executable_sha256: String,
     /// SHA-256 over a versioned, length-prefixed argv transcript.
     pub argv_transcript_sha256: String,
@@ -58,45 +72,71 @@ pub struct GateExecutionContextV1 {
     pub environment_transcript_sha256: String,
 }
 
+/// Required command context and exit status for one ordered gate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GateRequirementV1 {
+    /// Zero-based position in the profile's gate sequence.
     pub ordinal: u32,
+    /// Gate identifier, unique within the profile.
     pub gate_id: String,
+    /// Exact execution context required for this gate.
     pub context: GateExecutionContextV1,
+    /// Exit code required for the gate to pass.
     pub required_exit_code: i32,
 }
 
+/// Required artifact at a specific path and byte digest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactRequirementV1 {
+    /// Artifact path relative to the repository root.
     pub repository_relative_path: String,
+    /// Required SHA-256 digest of the artifact bytes.
     pub sha256: String,
 }
 
+/// Workspace property named by the profile and assessed by the evidence producer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WorkspaceCustodyPredicateV1 {
+    /// The workspace belongs to the declared repository.
     RepositoryIdentityMatches,
+    /// A write and read of persisted workspace data agreed.
     PersistentWriteReadRoundTrip,
+    /// The observed head and tree remained stable during qualification.
     HeadAndTreeStableDuringQualification,
+    /// Observed worktree cleanliness matched the profile.
     WorktreeMatchesDeclaredCleanliness,
+    /// Observed workspace mutations stayed within the declared scope.
     MutationScopeRespected,
 }
 
+/// Fixed requirements for qualifying an exact repository stage result.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageQualificationProfileV1 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Identifier of the stage profile.
     pub profile_id: String,
+    /// SHA-256 digest identifying the campaign packet.
     pub campaign_packet_sha256: String,
+    /// Stage identifier within the campaign.
     pub stage_id: String,
+    /// Identity of the repository named by the stage.
     pub repository_id: String,
+    /// Fully qualified Git ref named by the stage.
     pub repository_ref: String,
+    /// Git commit identity of the predecessor.
     pub predecessor_head: GitObjectIdentityV1,
+    /// Git tree identity of the predecessor.
     pub predecessor_tree: GitObjectIdentityV1,
+    /// Git commit identity of the stage result.
     pub result_head: GitObjectIdentityV1,
+    /// Git tree identity of the stage result.
     pub result_tree: GitObjectIdentityV1,
+    /// Exact producer identity required by the profile.
     pub expected_evidence_producer: EvidenceProducerIdentityV1,
     /// Exactly ordered, contiguous from ordinal zero, and fail-fast.
     pub ordered_gates: Vec<GateRequirementV1>,
@@ -105,9 +145,11 @@ pub struct CampaignStageQualificationProfileV1 {
     pub required_artifacts: Vec<ArtifactRequirementV1>,
     /// Exact set of required workspace-custody predicates.
     pub required_workspace_predicates: Vec<WorkspaceCustodyPredicateV1>,
+    /// Required worktree cleanliness. A value of `false` requires a dirty worktree.
     pub expected_clean_worktree: bool,
 }
 
+/// Factual outcome of an ordered gate, including explicitly skipped gates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "outcome",
@@ -115,37 +157,60 @@ pub struct CampaignStageQualificationProfileV1 {
     deny_unknown_fields
 )]
 pub enum GateOutcomeV1 {
+    /// The gate completed with a known exit code and output digests.
     Completed {
+        /// Observed exit code, compared with the profile's required value.
         exit_code: i32,
+        /// SHA-256 digest of the captured standard output.
         stdout_sha256: String,
+        /// SHA-256 digest of the captured standard error.
         stderr_sha256: String,
     },
     /// Lawful only after the first completed gate with a non-required exit.
-    NotRunAfterFailure { failed_gate_ordinal: u32 },
+    NotRunAfterFailure {
+        /// Ordinal of the first gate that completed with a non-required exit code.
+        failed_gate_ordinal: u32,
+    },
     /// Producer could not retain an exact result. This is never failure proof.
-    Indeterminate { reason: String },
+    Indeterminate {
+        /// Producer's description of why the exact gate result is unavailable.
+        reason: String,
+    },
 }
 
+/// Producer testimony about one gate in the declared order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GateEvidenceV1 {
+    /// Zero-based position of the observed gate.
     pub ordinal: u32,
+    /// Identifier of the gate that this evidence describes.
     pub gate_id: String,
+    /// Observed execution context, required to match the profile.
     pub context: GateExecutionContextV1,
+    /// Recorded gate start in milliseconds since the Unix epoch.
     pub started_at_unix_ms: u64,
+    /// Recorded gate finish in milliseconds since the Unix epoch.
     pub finished_at_unix_ms: u64,
+    /// Producer-reported gate outcome.
     pub outcome: GateOutcomeV1,
 }
 
+/// Producer observation of the presence and contents of an artifact.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactEvidenceV1 {
+    /// Artifact path relative to the repository root.
     pub repository_relative_path: String,
+    /// Whether the producer observed the artifact at the declared path.
     pub present: bool,
+    /// SHA-256 digest of the artifact bytes when present.
     pub sha256: Option<String>,
+    /// SHA-256 digest of the producer's underlying observation.
     pub observation_sha256: String,
 }
 
+/// Producer-reported outcome of a workspace custody observation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "outcome",
@@ -153,110 +218,185 @@ pub struct ArtifactEvidenceV1 {
     deny_unknown_fields
 )]
 pub enum WorkspacePredicateOutcomeV1 {
+    /// The observation supports the predicate.
     Passed,
-    Failed { reason: String },
-    Indeterminate { reason: String },
+    /// The observation establishes that the predicate failed.
+    Failed {
+        /// Producer's description of the observed failure.
+        reason: String,
+    },
+    /// The producer could not determine whether the predicate holds.
+    Indeterminate {
+        /// Producer's description of the missing or insufficient observation.
+        reason: String,
+    },
 }
 
+/// An observed workspace predicate and the digest of its observation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceCustodyEvidenceV1 {
+    /// Workspace property addressed by this observation.
     pub predicate: WorkspaceCustodyPredicateV1,
+    /// SHA-256 digest of the producer's underlying observation.
     pub observation_sha256: String,
+    /// Producer-reported result of the observation.
     pub outcome: WorkspacePredicateOutcomeV1,
 }
 
+/// Producer observations bound to a specific fixed-stage profile and result.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageQualificationEvidenceV1 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Identifier of the producer's evidence document.
     pub evidence_id: String,
+    /// Identifier of the stage profile.
     pub profile_id: String,
     /// Digest of the exact profile document evaluated by the producer.
     pub profile_sha256: String,
+    /// SHA-256 digest identifying the campaign packet.
     pub campaign_packet_sha256: String,
+    /// Stage identifier within the campaign.
     pub stage_id: String,
+    /// Identity of the repository named by the stage.
     pub repository_id: String,
+    /// Fully qualified Git ref named by the stage.
     pub repository_ref: String,
+    /// Git commit identity of the predecessor.
     pub predecessor_head: GitObjectIdentityV1,
+    /// Git tree identity of the predecessor.
     pub predecessor_tree: GitObjectIdentityV1,
+    /// Git commit identity of the stage result.
     pub result_head: GitObjectIdentityV1,
+    /// Git tree identity of the stage result.
     pub result_tree: GitObjectIdentityV1,
+    /// Identity of the producer that supplied the evidence.
     pub producer: EvidenceProducerIdentityV1,
+    /// Start of evidence collection in milliseconds since the Unix epoch.
     pub qualification_started_at_unix_ms: u64,
+    /// End of evidence collection in milliseconds since the Unix epoch.
     pub qualification_finished_at_unix_ms: u64,
+    /// Gate observations in the order declared by the profile.
     pub gates: Vec<GateEvidenceV1>,
+    /// Observation for each declared artifact, including any observed absence.
     pub artifacts: Vec<ArtifactEvidenceV1>,
+    /// Observation for each declared workspace custody predicate.
     pub workspace_custody: Vec<WorkspaceCustodyEvidenceV1>,
+    /// Observed cleanliness of the worktree. `None` means unknown.
     pub observed_clean_worktree: Option<bool>,
 }
 
+/// Conclusion derived for the exact stage evidence.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum QualificationStatusV1 {
+    /// The evidence supports every required predicate.
     Qualified,
+    /// Complete, matching evidence establishes a failed predicate.
     Failed,
+    /// Qualification and failure remain unresolved.
     Indeterminate,
 }
 
+/// Reason codes emitted by the stage evaluators.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum QualificationReasonV1 {
+    /// Every required predicate was established.
     AllRequiredPredicatesHold,
+    /// A required gate completed with a different exit code.
     RequiredGateFailed,
+    /// A required artifact was absent or its digest differed.
     RequiredArtifactFailed,
+    /// A workspace custody predicate or the cleanliness requirement failed.
     WorkspaceCustodyFailed,
+    /// Evidentiary completeness remains unresolved.
     EvidenceIncomplete,
+    /// The exact contract or identity bindings remain unresolved.
     ContractOrIdentityMismatch,
 }
 
+/// Historical qualification of the bound profile and evidence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageQualificationReceiptV1 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Identifier derived from the profile and evidence identifiers.
     pub receipt_id: String,
+    /// Identifier of the evaluator that derived the receipt.
     pub evaluator_id: String,
+    /// Version of the evaluator that derived the receipt.
     pub evaluator_version: String,
+    /// SHA-256 digest of the executable used for evaluation.
     pub evaluator_executable_sha256: String,
+    /// Evaluation time in milliseconds since the Unix epoch.
     pub evaluated_at_unix_ms: u64,
+    /// Identifier of the stage profile.
     pub profile_id: String,
+    /// Canonical SHA-256 digest of the exact stage profile.
     pub profile_sha256: String,
+    /// Identifier of the producer's evidence document.
     pub evidence_id: String,
+    /// Canonical SHA-256 digest of the exact evidence document.
     pub evidence_sha256: String,
+    /// SHA-256 digest identifying the campaign packet.
     pub campaign_packet_sha256: String,
+    /// Stage identifier within the campaign.
     pub stage_id: String,
+    /// Identity of the repository named by the stage.
     pub repository_id: String,
+    /// Fully qualified Git ref named by the stage.
     pub repository_ref: String,
+    /// Git commit identity of the predecessor.
     pub predecessor_head: GitObjectIdentityV1,
+    /// Git tree identity of the predecessor.
     pub predecessor_tree: GitObjectIdentityV1,
+    /// Git commit identity of the stage result.
     pub result_head: GitObjectIdentityV1,
+    /// Git tree identity of the stage result.
     pub result_tree: GitObjectIdentityV1,
+    /// Qualification status derived from the bound evidence.
     pub status: QualificationStatusV1,
+    /// Ordered reason codes for the derived status.
     pub reasons: Vec<QualificationReasonV1>,
     /// Explicitly restates the contract boundary in every receipt.
     pub does_not_establish: Vec<String>,
+    /// Canonical SHA-256 digest of the receipt with this field cleared.
     pub receipt_sha256: String,
 }
 
+/// Evaluator identity recorded in qualification receipts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct QualificationEvaluatorIdentityV1 {
+    /// Identifier of the stage evaluator contract.
     pub evaluator_id: String,
+    /// Version of the evaluator implementation.
     pub evaluator_version: String,
+    /// SHA-256 digest identifying the evaluator executable.
     pub executable_sha256: String,
 }
 
+/// Comparison of a fixed-stage receipt with deterministic recomputation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageQualificationReplayV1 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Whether the entire receipt and its recorded digest match recomputation.
     pub matches: bool,
+    /// Receipt digest supplied for replay.
     pub expected_receipt_sha256: String,
+    /// Receipt digest derived again from the replay inputs.
     pub recomputed_receipt_sha256: String,
 }
 
 /// Deterministically evaluate one exact closed profile against one factual
 /// evidence document. The caller supplies no verdict or reason.
+#[must_use]
 pub fn evaluate_campaign_stage_qualification(
     profile: &CampaignStageQualificationProfileV1,
     evidence: &CampaignStageQualificationEvidenceV1,
@@ -368,6 +508,8 @@ pub fn evaluate_campaign_stage_qualification(
     receipt
 }
 
+/// Recompute a historical receipt using its recorded evaluator identity and time.
+#[must_use]
 pub fn replay_campaign_stage_qualification(
     profile: &CampaignStageQualificationProfileV1,
     evidence: &CampaignStageQualificationEvidenceV1,
@@ -552,7 +694,6 @@ fn gates_are_well_formed(
                 },
                 Some(first),
             ) if *failed_gate_ordinal == first => {}
-            (GateOutcomeV1::Indeterminate { .. }, _) => return false,
             _ => return false,
         }
     }

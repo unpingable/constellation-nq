@@ -17,17 +17,23 @@ use crate::stage_qualification::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Identifier of the reservation-based stage realization evaluator.
 pub const EVALUATOR_ID: &str = "nq-ng.campaign-stage-realization-evaluator/v2";
 
+/// Schema identifier for a stage realization profile.
 pub const CAMPAIGN_STAGE_REALIZATION_PROFILE_SCHEMA_V2: &str =
     "nq-ng.campaign-stage-realization-profile/v2";
+/// Schema identifier for stage realization evidence.
 pub const CAMPAIGN_STAGE_REALIZATION_EVIDENCE_SCHEMA_V2: &str =
     "nq-ng.campaign-stage-realization-evidence/v2";
+/// Schema identifier for a stage realization qualification receipt.
 pub const CAMPAIGN_STAGE_REALIZATION_RECEIPT_SCHEMA_V2: &str =
     "nq-ng.campaign-stage-realization-qualification/v2";
+/// Schema identifier for stage realization receipt replay.
 pub const CAMPAIGN_STAGE_REALIZATION_REPLAY_SCHEMA_V2: &str =
     "nq-ng.campaign-stage-realization-replay/v2";
 
+/// Claims excluded from all stage realization qualification receipts.
 pub const CAMPAIGN_STAGE_REALIZATION_NONCLAIMS_V2: &[&str] = &[
     "standing",
     "authorization",
@@ -38,70 +44,116 @@ pub const CAMPAIGN_STAGE_REALIZATION_NONCLAIMS_V2: &[&str] = &[
     "reservation validity outside this exact profile",
 ];
 
+/// Required source of the repository state before the stage.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PredecessorRequirementV2 {
+    /// Start from explicitly declared Git object identities.
     InitialGit {
+        /// Declared initial commit identity.
         head: GitObjectIdentityV1,
+        /// Declared initial tree identity.
         tree: GitObjectIdentityV1,
     },
+    /// Start from the qualified result of a prior stage in the same campaign.
     PriorStageRealization {
+        /// Identifier of the required prior stage.
         stage_id: String,
+        /// Evidence reservation of the required prior stage.
         reservation: String,
     },
 }
 
+/// Predeclared requirements for a single reservation realization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageRealizationProfileV2 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Identifier of the stage profile.
     pub profile_id: String,
+    /// Identifier for the evidence slot declared by the profile.
     pub evidence_reservation: String,
+    /// SHA-256 digest identifying the campaign packet.
     pub campaign_packet_sha256: String,
+    /// Stage identifier within the campaign.
     pub stage_id: String,
+    /// Identity of the repository named by the stage.
     pub repository_id: String,
+    /// Fully qualified Git ref named by the stage.
     pub repository_ref: String,
+    /// How the required predecessor commit and tree must be established.
     pub predecessor: PredecessorRequirementV2,
+    /// Git commit identity of the predecessor.
     pub predecessor_head: GitObjectIdentityV1,
+    /// Git tree identity of the predecessor.
     pub predecessor_tree: GitObjectIdentityV1,
     /// Content identity of the predeclared executor-plan template. It is not a
     /// future Docket attempt, Porter run, result object, or settlement.
     pub executor_plan_template: String,
+    /// Exact producer identity required by the profile.
     pub expected_evidence_producer: EvidenceProducerIdentityV1,
+    /// Required fail-fast gate sequence, with contiguous ordinals from zero.
     pub ordered_gates: Vec<GateRequirementV1>,
+    /// Exact set of artifacts required from the realized stage.
     pub required_artifacts: Vec<ArtifactRequirementV1>,
+    /// Exact set of required workspace custody predicates.
     pub required_workspace_predicates: Vec<WorkspaceCustodyPredicateV1>,
+    /// Required worktree cleanliness. A value of `false` requires a dirty worktree.
     pub expected_clean_worktree: bool,
 }
 
+/// Producer-supplied identities for one realized attempt and its Git result.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExactRealizationChainV2 {
+    /// Identifier for the evidence slot declared by the profile.
     pub evidence_reservation: String,
+    /// SHA-256 identity of the Docket attempt.
     pub docket_attempt: String,
+    /// Predeclared template identity bound to this attempt.
     pub executor_plan_template: String,
+    /// SHA-256 identity of the plan realized for this attempt.
     pub executor_plan: String,
+    /// SHA-256 identity of the recorded Docket settlement.
     pub docket_settlement: String,
+    /// Identifier of the recorded Porter run.
     pub porter_run_id: String,
+    /// SHA-256 digest of the Porter record for the run.
     pub porter_record_sha256: String,
+    /// SHA-256 identity of the executor receipt.
     pub executor_receipt: String,
+    /// Git commit identity of the predecessor.
     pub predecessor_head: GitObjectIdentityV1,
+    /// Git tree identity of the predecessor.
     pub predecessor_tree: GitObjectIdentityV1,
+    /// Git commit identity of the stage result.
     pub result_head: GitObjectIdentityV1,
+    /// Git tree identity of the stage result.
     pub result_tree: GitObjectIdentityV1,
 }
 
+/// Producer evidence for the reservation, its predecessor, and the repository gates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageRealizationEvidenceV2 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Identifier of the producer's evidence document.
     pub evidence_id: String,
+    /// Identifier of the stage profile.
     pub profile_id: String,
+    /// Canonical SHA-256 digest of the exact stage profile.
     pub profile_sha256: String,
+    /// Identifier for the evidence slot declared by the profile.
     pub evidence_reservation: String,
+    /// SHA-256 digest identifying the campaign packet.
     pub campaign_packet_sha256: String,
+    /// Stage identifier within the campaign.
     pub stage_id: String,
+    /// Identity of the repository named by the stage.
     pub repository_id: String,
+    /// Fully qualified Git ref named by the stage.
     pub repository_ref: String,
     /// Exact prior NQ inputs and receipt for a prior-reservation predecessor.
     /// Initial Git predecessors require this to be absent.
@@ -109,58 +161,99 @@ pub struct CampaignStageRealizationEvidenceV2 {
     /// Zero chains is absence; more than one is retained conflict. Neither can
     /// qualify. This vector is never reduced by selecting a winner.
     pub realizations: Vec<ExactRealizationChainV2>,
+    /// Identity of the producer that supplied the evidence.
     pub producer: EvidenceProducerIdentityV1,
+    /// Start of evidence collection in milliseconds since the Unix epoch.
     pub qualification_started_at_unix_ms: u64,
+    /// End of evidence collection in milliseconds since the Unix epoch.
     pub qualification_finished_at_unix_ms: u64,
+    /// Gate observations in the order declared by the profile.
     pub gates: Vec<GateEvidenceV1>,
+    /// Observation for each declared artifact, including any observed absence.
     pub artifacts: Vec<ArtifactEvidenceV1>,
+    /// Observation for each declared workspace custody predicate.
     pub workspace_custody: Vec<WorkspaceCustodyEvidenceV1>,
+    /// Observed cleanliness of the worktree. `None` means unknown.
     pub observed_clean_worktree: Option<bool>,
 }
 
+/// Exact inputs and result required to replay a prior stage qualification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PriorStageQualificationV2 {
+    /// Profile against which the prior stage was evaluated.
     pub profile: Box<CampaignStageRealizationProfileV2>,
+    /// Producer evidence for the prior stage.
     pub evidence: Box<CampaignStageRealizationEvidenceV2>,
+    /// Recorded qualification receipt for the prior stage.
     pub receipt: Box<CampaignStageRealizationReceiptV2>,
 }
 
+/// Historical qualification of the exact reservation evidence and supplied chains.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageRealizationReceiptV2 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Identifier derived from the profile and evidence identifiers.
     pub receipt_id: String,
+    /// Identifier of the evaluator that derived the receipt.
     pub evaluator_id: String,
+    /// Version of the evaluator that derived the receipt.
     pub evaluator_version: String,
+    /// SHA-256 digest of the executable used for evaluation.
     pub evaluator_executable_sha256: String,
+    /// Evaluation time in milliseconds since the Unix epoch.
     pub evaluated_at_unix_ms: u64,
+    /// Identifier of the stage profile.
     pub profile_id: String,
+    /// Canonical SHA-256 digest of the exact stage profile.
     pub profile_sha256: String,
+    /// Identifier of the producer's evidence document.
     pub evidence_id: String,
+    /// Canonical SHA-256 digest of the exact evidence document.
     pub evidence_sha256: String,
+    /// Identifier for the evidence slot declared by the profile.
     pub evidence_reservation: String,
+    /// SHA-256 digest identifying the campaign packet.
     pub campaign_packet_sha256: String,
+    /// Stage identifier within the campaign.
     pub stage_id: String,
+    /// Identity of the repository named by the stage.
     pub repository_id: String,
+    /// Fully qualified Git ref named by the stage.
     pub repository_ref: String,
     /// Retains the complete supplied chain set. A conflict is never collapsed.
     pub realizations: Vec<ExactRealizationChainV2>,
+    /// Qualification status derived from the bound evidence.
     pub status: QualificationStatusV1,
+    /// Ordered reason codes for the derived status.
     pub reasons: Vec<QualificationReasonV1>,
+    /// Claims outside this receipt's scope.
     pub does_not_establish: Vec<String>,
+    /// Canonical SHA-256 digest of the receipt with this field cleared.
     pub receipt_sha256: String,
 }
 
+/// Comparison of a realization receipt with deterministic recomputation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignStageRealizationReplayV2 {
+    /// Schema identifier for this document.
     pub schema: String,
+    /// Whether the entire receipt and its recorded digest match recomputation.
     pub matches: bool,
+    /// Receipt digest supplied for replay.
     pub expected_receipt_sha256: String,
+    /// Receipt digest derived again from the replay inputs.
     pub recomputed_receipt_sha256: String,
 }
 
+/// Qualify the evidence for one predeclared reservation.
+///
+/// The evaluator requires one matching chain and an established predecessor.
+/// Missing or conflicting realization evidence yields an indeterminate receipt.
+#[must_use]
 pub fn evaluate_campaign_stage_realization(
     profile: &CampaignStageRealizationProfileV2,
     evidence: &CampaignStageRealizationEvidenceV2,
@@ -194,52 +287,13 @@ pub fn evaluate_campaign_stage_realization(
         && realization_matches(profile, &evidence.realizations[0]);
 
     let (status, reasons) = if outer_exact && chain_exact {
-        let chain = &evidence.realizations[0];
-        let v1_profile = CampaignStageQualificationProfileV1 {
-            schema: CAMPAIGN_STAGE_QUALIFICATION_PROFILE_SCHEMA_V1.to_owned(),
-            profile_id: format!("{}#realized", profile.profile_id),
-            campaign_packet_sha256: profile.campaign_packet_sha256.clone(),
-            stage_id: profile.stage_id.clone(),
-            repository_id: profile.repository_id.clone(),
-            repository_ref: profile.repository_ref.clone(),
-            predecessor_head: profile.predecessor_head.clone(),
-            predecessor_tree: profile.predecessor_tree.clone(),
-            result_head: chain.result_head.clone(),
-            result_tree: chain.result_tree.clone(),
-            expected_evidence_producer: profile.expected_evidence_producer.clone(),
-            ordered_gates: profile.ordered_gates.clone(),
-            required_artifacts: profile.required_artifacts.clone(),
-            required_workspace_predicates: profile.required_workspace_predicates.clone(),
-            expected_clean_worktree: profile.expected_clean_worktree,
-        };
-        let v1_evidence = CampaignStageQualificationEvidenceV1 {
-            schema: CAMPAIGN_STAGE_QUALIFICATION_EVIDENCE_SCHEMA_V1.to_owned(),
-            evidence_id: format!("{}#realized", evidence.evidence_id),
-            profile_id: v1_profile.profile_id.clone(),
-            profile_sha256: canonical_sha256(&v1_profile),
-            campaign_packet_sha256: evidence.campaign_packet_sha256.clone(),
-            stage_id: evidence.stage_id.clone(),
-            repository_id: evidence.repository_id.clone(),
-            repository_ref: evidence.repository_ref.clone(),
-            predecessor_head: chain.predecessor_head.clone(),
-            predecessor_tree: chain.predecessor_tree.clone(),
-            result_head: chain.result_head.clone(),
-            result_tree: chain.result_tree.clone(),
-            producer: evidence.producer.clone(),
-            qualification_started_at_unix_ms: evidence.qualification_started_at_unix_ms,
-            qualification_finished_at_unix_ms: evidence.qualification_finished_at_unix_ms,
-            gates: evidence.gates.clone(),
-            artifacts: evidence.artifacts.clone(),
-            workspace_custody: evidence.workspace_custody.clone(),
-            observed_clean_worktree: evidence.observed_clean_worktree,
-        };
-        let inner = evaluate_campaign_stage_qualification(
-            &v1_profile,
-            &v1_evidence,
+        evaluate_repository_predicates(
+            profile,
+            evidence,
+            &evidence.realizations[0],
             evaluator,
             evaluated_at_unix_ms,
-        );
-        (inner.status, inner.reasons)
+        )
     } else {
         (
             QualificationStatusV1::Indeterminate,
@@ -282,6 +336,8 @@ pub fn evaluate_campaign_stage_realization(
     receipt
 }
 
+/// Recompute a realization receipt using its recorded evaluator identity and time.
+#[must_use]
 pub fn replay_campaign_stage_realization(
     profile: &CampaignStageRealizationProfileV2,
     evidence: &CampaignStageRealizationEvidenceV2,
@@ -304,6 +360,60 @@ pub fn replay_campaign_stage_realization(
         expected_receipt_sha256: receipt.receipt_sha256.clone(),
         recomputed_receipt_sha256: recomputed.receipt_sha256,
     }
+}
+
+fn evaluate_repository_predicates(
+    profile: &CampaignStageRealizationProfileV2,
+    evidence: &CampaignStageRealizationEvidenceV2,
+    chain: &ExactRealizationChainV2,
+    evaluator: &QualificationEvaluatorIdentityV1,
+    evaluated_at_unix_ms: u64,
+) -> (QualificationStatusV1, Vec<QualificationReasonV1>) {
+    let v1_profile = CampaignStageQualificationProfileV1 {
+        schema: CAMPAIGN_STAGE_QUALIFICATION_PROFILE_SCHEMA_V1.to_owned(),
+        profile_id: format!("{}#realized", profile.profile_id),
+        campaign_packet_sha256: profile.campaign_packet_sha256.clone(),
+        stage_id: profile.stage_id.clone(),
+        repository_id: profile.repository_id.clone(),
+        repository_ref: profile.repository_ref.clone(),
+        predecessor_head: profile.predecessor_head.clone(),
+        predecessor_tree: profile.predecessor_tree.clone(),
+        result_head: chain.result_head.clone(),
+        result_tree: chain.result_tree.clone(),
+        expected_evidence_producer: profile.expected_evidence_producer.clone(),
+        ordered_gates: profile.ordered_gates.clone(),
+        required_artifacts: profile.required_artifacts.clone(),
+        required_workspace_predicates: profile.required_workspace_predicates.clone(),
+        expected_clean_worktree: profile.expected_clean_worktree,
+    };
+    let v1_evidence = CampaignStageQualificationEvidenceV1 {
+        schema: CAMPAIGN_STAGE_QUALIFICATION_EVIDENCE_SCHEMA_V1.to_owned(),
+        evidence_id: format!("{}#realized", evidence.evidence_id),
+        profile_id: v1_profile.profile_id.clone(),
+        profile_sha256: canonical_sha256(&v1_profile),
+        campaign_packet_sha256: evidence.campaign_packet_sha256.clone(),
+        stage_id: evidence.stage_id.clone(),
+        repository_id: evidence.repository_id.clone(),
+        repository_ref: evidence.repository_ref.clone(),
+        predecessor_head: chain.predecessor_head.clone(),
+        predecessor_tree: chain.predecessor_tree.clone(),
+        result_head: chain.result_head.clone(),
+        result_tree: chain.result_tree.clone(),
+        producer: evidence.producer.clone(),
+        qualification_started_at_unix_ms: evidence.qualification_started_at_unix_ms,
+        qualification_finished_at_unix_ms: evidence.qualification_finished_at_unix_ms,
+        gates: evidence.gates.clone(),
+        artifacts: evidence.artifacts.clone(),
+        workspace_custody: evidence.workspace_custody.clone(),
+        observed_clean_worktree: evidence.observed_clean_worktree,
+    };
+    let inner = evaluate_campaign_stage_qualification(
+        &v1_profile,
+        &v1_evidence,
+        evaluator,
+        evaluated_at_unix_ms,
+    );
+    (inner.status, inner.reasons)
 }
 
 fn realization_matches(
