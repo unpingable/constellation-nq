@@ -3577,6 +3577,7 @@ impl Store {
         &mut self,
         input: &LocalSuccessorAcquisitionIntentInput,
     ) -> Result<(), StoreError> {
+        type StoredDispatchIntent = (String, String, String, String, String, Vec<u8>, String);
         for (name, value) in [
             ("local successor acquisition", &input.acquisition_id),
             ("local successor watcher", &input.watcher_instance_id),
@@ -3591,7 +3592,7 @@ impl Store {
         )?;
         validate_digest("local successor selection", &input.selection_digest)?;
         let transaction = self.immediate_transaction()?;
-        let existing: Option<(String,String,String,String,String,Vec<u8>,String)> = transaction.query_row(
+        let existing: Option<StoredDispatchIntent> = transaction.query_row(
             "SELECT watcher_instance_id, watcher_semantic_digest, selection_digest, run_id, intake_id, intent_json, intent_digest FROM local_successor_acquisition_intents WHERE acquisition_id = ?1",
             [&input.acquisition_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?))
         ).optional()?;
@@ -8071,9 +8072,10 @@ impl Store {
         validate_bounded_identity("saved check evaluation_id", evaluation_id)?;
         let claim: Value = serde_json::from_slice(detail.as_bytes())
             .map_err(|_| StoreError::Invariant("saved check claim detail is not JSON".into()))?;
-        if !claim
+        if claim
             .get("binding")
-            .is_some_and(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty)
         {
             return Err(StoreError::Invariant(
                 "saved check claim requires an explicit nonempty binding".into(),
@@ -8625,11 +8627,11 @@ fn validate_v13_upgrade_source(path: &Path) -> Result<(), StoreError> {
 /// normal current-store opener. This deliberately excludes v13-only tables
 /// and invariants, which did not exist in the retained source.
 fn validate_v13_upgrade_source_connection(connection: &Connection) -> Result<(), StoreError> {
-    if pragma_i64(&connection, "user_version")? != 13
-        || pragma_i64(&connection, "application_id")? != APPLICATION_ID
+    if pragma_i64(connection, "user_version")? != 13
+        || pragma_i64(connection, "application_id")? != APPLICATION_ID
     {
         return Err(StoreError::SchemaVersionMismatch {
-            found: pragma_i64(&connection, "user_version")?,
+            found: pragma_i64(connection, "user_version")?,
             supported: 13,
         });
     }
@@ -8699,11 +8701,11 @@ fn validate_v12_upgrade_source(path: &Path) -> Result<(), StoreError> {
 /// normal current-store opener. This deliberately excludes v13-only tables
 /// and invariants, which did not exist in the retained source.
 fn validate_v12_upgrade_source_connection(connection: &Connection) -> Result<(), StoreError> {
-    if pragma_i64(&connection, "user_version")? != 12
-        || pragma_i64(&connection, "application_id")? != APPLICATION_ID
+    if pragma_i64(connection, "user_version")? != 12
+        || pragma_i64(connection, "application_id")? != APPLICATION_ID
     {
         return Err(StoreError::SchemaVersionMismatch {
-            found: pragma_i64(&connection, "user_version")?,
+            found: pragma_i64(connection, "user_version")?,
             supported: 12,
         });
     }
@@ -10907,16 +10909,13 @@ fn validate_provider_intake_selection(
              LEFT JOIN provider_intake_acknowledgments AS acknowledgment
                ON acknowledgment.intake_id = intake.intake_id
               AND acknowledgment.provider_admission_id = intake.provider_admission_id
-             WHERE {}
+             WHERE ({}) AND {}
              GROUP BY intake.intake_id
              HAVING COUNT(DISTINCT local.run_id) <> 1
                  OR COUNT(DISTINCT acknowledgment.acknowledgment_id) <> 1
              ORDER BY intake.intake_id LIMIT 1",
-                format!(
-                    "({}) AND {}",
-                    selection.intakes(),
-                    retention::available_intake_condition(connection, "intake")?
-                )
+                selection.intakes(),
+                retention::available_intake_condition(connection, "intake")?,
             ),
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -13707,28 +13706,46 @@ fn collection_receipt_for_run(
     })
 }
 
-fn insert_collection(
+fn verify_collection_identity_not_retired(
     transaction: &Transaction<'_>,
     collection: &CollectionInput,
-) -> Result<CollectionReceipt, StoreError> {
-    if retention::boundary(transaction)?.generation > 0 {
-        let (submission, report) = collection.submission.as_ref().map_or((None, None), |s| {
+) -> Result<(), StoreError> {
+    if retention::boundary(transaction)?.generation <= 0 {
+        return Ok(());
+    }
+    let (submission, report) = collection
+        .submission
+        .as_ref()
+        .map_or((None, None), |submission| {
             (
-                Some(s.submission_id.as_str()),
-                match &s.disposition {
-                    SubmissionDisposition::Admitted(r) => Some(r.report_id.as_str()),
+                Some(submission.submission_id.as_str()),
+                match &submission.disposition {
+                    SubmissionDisposition::Admitted(report) => Some(report.report_id.as_str()),
                     SubmissionDisposition::Rejected { .. } => None,
                 },
             )
         });
-        let reused:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM provider_intake_attempts WHERE history_expired=1 AND (retired_run_id=?1 OR retired_submission_id=?2 OR retired_report_id=?3))",params![collection.run.run_id,submission,report],|r|r.get(0))?;
-        if reused {
-            return Err(StoreError::ReplayConflict(
-                "collection reuses an expired immutable occurrence identity".into(),
-            ));
-        }
+    let reused: bool = transaction.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM provider_intake_attempts WHERE history_expired=1
+              AND (retired_run_id=?1 OR retired_submission_id=?2 OR retired_report_id=?3)
+        )",
+        params![collection.run.run_id, submission, report],
+        |row| row.get(0),
+    )?;
+    if reused {
+        return Err(StoreError::ReplayConflict(
+            "collection reuses an expired immutable occurrence identity".into(),
+        ));
     }
+    Ok(())
+}
 
+fn insert_collection(
+    transaction: &Transaction<'_>,
+    collection: &CollectionInput,
+) -> Result<CollectionReceipt, StoreError> {
+    verify_collection_identity_not_retired(transaction, collection)?;
     insert_provider_intake(transaction, &collection.intake)?;
     insert_run(transaction, &collection.run)?;
     insert_local_provider_intake_link(
@@ -14983,7 +15000,7 @@ mod tests {
             let path = root.path().join("cardinality.db");
             let mut store = Store::initialize_with_capacity(
                 &path,
-                604800,
+                604_800,
                 Some(256 * 1024 * 1024),
                 Some(1024 * 1024),
                 Some(1024 * 1024),
@@ -15037,7 +15054,7 @@ mod tests {
                 assert_eq!(admitted_report_count(&store), 1);
                 assert_eq!(
                     expiry.boundary.report_floor,
-                    ((cycle + 1) * cardinality - 1) as i64
+                    i64::try_from((cycle + 1) * cardinality - 1).unwrap()
                 );
                 retention_qualification_phase(&store, &case, "retire", started);
                 let started = std::time::Instant::now();
@@ -15068,7 +15085,7 @@ mod tests {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
-                assert_eq!(total, ((cycle + 1) * cardinality) as i64);
+                assert_eq!(total, i64::try_from((cycle + 1) * cardinality).unwrap());
                 assert_eq!(retired, total - 1);
                 retention_qualification_phase(&store, &case, "reopen-and-replay", started);
             }
@@ -15083,7 +15100,7 @@ mod tests {
         // 64 MiB aggregate explicitly accommodates duplicate raw custody and WAL.
         let mut store = Store::initialize_with_capacity(
             &path,
-            604800,
+            604_800,
             Some(64 * 1024 * 1024),
             Some(1024 * 1024),
             Some(1024 * 1024),
@@ -15307,7 +15324,7 @@ mod tests {
             let path = root.path().join("state.db");
             let mut store = Store::initialize_with_capacity(
                 &path,
-                604800,
+                604_800,
                 Some(16 * 1024 * 1024),
                 Some(1024 * 1024),
                 Some(1024 * 1024),
@@ -15420,7 +15437,7 @@ mod tests {
     fn certified_crash_fixture(path: &Path) -> RetentionBoundary {
         let mut store = Store::initialize_with_capacity(
             path,
-            604800,
+            604_800,
             Some(16 * 1024 * 1024),
             Some(1024 * 1024),
             Some(1024 * 1024),
@@ -15525,7 +15542,7 @@ mod tests {
             {
                 let mut store = Store::initialize_with_capacity(
                     &path,
-                    604800,
+                    604_800,
                     Some(16 * 1024 * 1024),
                     Some(1024 * 1024),
                     Some(1024 * 1024),

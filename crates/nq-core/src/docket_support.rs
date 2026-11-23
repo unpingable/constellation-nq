@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dossier {
-    dossier_format: String,
+    #[serde(rename = "dossier_format")]
+    format: String,
     attempt: String,
     state: String,
     version: u64,
@@ -39,7 +40,8 @@ struct Authorization {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Issuance {
-    issuance_id: String,
+    #[serde(rename = "issuance_id")]
+    id: String,
     decision_id: String,
     issuer_principal: String,
     issuer_key_id: String,
@@ -139,7 +141,8 @@ struct Authority {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ratification {
-    ratification: String,
+    #[serde(rename = "ratification")]
+    id: String,
     actor: String,
     standing_use: String,
     at_ms: u64,
@@ -148,7 +151,8 @@ struct Ratification {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
-    grant: String,
+    #[serde(rename = "grant")]
+    id: String,
     actor: String,
     act: String,
     attempt_digest_binding: String,
@@ -160,7 +164,8 @@ struct Grant {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reservation {
-    reservation: String,
+    #[serde(rename = "reservation")]
+    id: String,
     basis: String,
     expires_at_ms: u64,
     consumed_by: Option<String>,
@@ -232,7 +237,8 @@ struct RecoveryFact {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Resolution {
-    resolution: String,
+    #[serde(rename = "resolution")]
+    id: String,
     fact: String,
     verdict: String,
     recovery_standing_use: String,
@@ -324,6 +330,7 @@ struct Qualification {
     does_not_establish: String,
 }
 
+/// Schema for a compiled Docket purpose support receipt.
 pub const SCHEMA: &str = "nq.docket-purpose-support/v1";
 
 fn snapshot_identity(raw: &[u8]) -> Result<(Sha256Digest, Sha256Digest), String> {
@@ -353,6 +360,12 @@ fn snapshot_identity(raw: &[u8]) -> Result<(Sha256Digest, Sha256Digest), String>
     ))
 }
 
+/// Qualifies a Docket dossier and records its snapshot in trusted local history.
+///
+/// # Errors
+///
+/// Returns an error for rejected dossier evidence, a conflicting snapshot, or
+/// a failure to record or seal the local history context.
 pub fn qualify_with_history(
     raw: &[u8],
     r: &Request,
@@ -367,39 +380,91 @@ pub fn qualify_with_history(
         core,
         "nq.docket-source-snapshot/v1"
     )?);
-    receipt.as_object_mut().unwrap().remove("receipt_id");
-    receipt["receipt_id"] = json!(semantic_digest(&receipt).map_err(|e| e.to_string())?);
+    seal_receipt(&mut receipt)?;
     Ok(receipt)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Exact attempt and consumer context for Docket purpose support.
 pub struct Request {
+    /// Enrolled Docket attempt identifier.
     pub attempt: String,
+    /// Expected attempt or ref-continuity subject.
     pub subject: String,
+    /// Configured read-only consumer profile.
     pub consumer: String,
+    /// Requested use of the claim.
     pub purpose: String,
+    /// Exact claim identifier to evaluate.
     pub claim: String,
+    /// Evaluation time in UTC.
     pub evaluated_at: DateTime<Utc>,
+    /// Independent Continuity support receipt when supplied.
     pub continuity_support: Option<crate::continuity_support::ContinuitySupport>,
 }
 
-/// Observed by the bounded producer, never a file-import custody upgrade.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Producer binding for one directly acquired Docket dossier.
 pub struct Acquisition {
+    /// Digest of the acquiring executable.
     pub executable_digest: Sha256Digest,
+    /// Source location used for acquisition.
     pub state_locator: String,
+    /// Acquired Docket attempt identifier.
     pub attempt: String,
+    /// Acquisition time in UTC.
     pub observed_at: DateTime<Utc>,
+    /// Digest of the exact acquired dossier bytes.
     pub raw_digest: Sha256Digest,
 }
 
 /// Replays the factual projection, not source authentication or present truth.
+///
+/// # Errors
+///
+/// Returns an error when the raw dossier, enrollment, custody, or supporting
+/// receipts cannot be verified or the result cannot be sealed.
 pub fn qualify(
     raw: &[u8],
     r: &Request,
     acquisition: Option<&Acquisition>,
 ) -> Result<Value, String> {
+    let (d, subject) = verify_subject(raw, r)?;
+    let raw_digest = sha256_bytes(raw);
+    let custody = if let Some(a) = acquisition {
+        if a.attempt != r.attempt
+            || a.raw_digest != raw_digest
+            || a.state_locator.is_empty()
+            || a.observed_at > r.evaluated_at
+        {
+            return Err("acquisition binding mismatch".into());
+        }
+        "native_observation"
+    } else {
+        "external_projection"
+    };
+    let context = recorded_context(&d)?;
+    let mut decision = select_decision(r, &d, custody, &context, acquisition);
+    let subject_digest = semantic_digest(&subject).map_err(|e| e.to_string())?;
+    let supporting = continuity_support(r, &subject, &subject_digest, &raw_digest, &mut decision)?;
+    let mut receipt = json!({"schema":SCHEMA,"request":r,"request_digest":semantic_digest(r).map_err(|e|e.to_string())?,
+        "subject":subject,"subject_digest":subject_digest,"claim":r.claim,"decision":decision,
+        "source_record_utf8":std::str::from_utf8(raw).map_err(|e|e.to_string())?,"source_digest":raw_digest,
+        "acquisition":acquisition,"snapshot_context":null,"custody_basis":custody,"generated_at":r.evaluated_at,
+        "expires_at":r.evaluated_at.checked_add_signed(chrono::Duration::seconds(900)).ok_or("time overflow")?,
+        "premises":context.premises,"unresolved_residuals":context.residuals,"retained_contradictions":context.contradictions,
+        "supporting_receipts":supporting,"does_not_establish":[
+            "Docket reports normal committed state; NQ does not independently establish settlement",
+            "native observation names direct bounded acquisition, not truth of Docket assertions",
+            "premises remain asserted; no upstream obligations discharged",
+            "currentness requires independent exact PresentEvidencePort evidence",
+            "no action authority, retry, effect success, or authorization granted"]});
+    seal_receipt(&mut receipt)?;
+    Ok(receipt)
+}
+
+fn verify_subject(raw: &[u8], r: &Request) -> Result<(Dossier, String), String> {
     let d: Dossier =
         nq_protocol::decode_json_document(raw, 4 * 1024 * 1024).map_err(|e| e.to_string())?;
     let wire: Value =
@@ -410,7 +475,7 @@ pub fn qualify(
             "v3 must explicitly carry only logical repository identity and nullable subject".into(),
         );
     }
-    if d.dossier_format != "gwr:attempt-dossier:v3" || d.attempt != r.attempt {
+    if d.format != "gwr:attempt-dossier:v3" || d.attempt != r.attempt {
         return Err("wrong Docket schema/attempt".into());
     }
     let repository = d
@@ -465,19 +530,16 @@ pub fn qualify(
     if subject != r.subject {
         return Err("request subject mismatch".into());
     }
-    let raw_digest = sha256_bytes(raw);
-    let custody = if let Some(a) = acquisition {
-        if a.attempt != r.attempt
-            || a.raw_digest != raw_digest
-            || a.state_locator.is_empty()
-            || a.observed_at > r.evaluated_at
-        {
-            return Err("acquisition binding mismatch".into());
-        }
-        "native_observation"
-    } else {
-        "external_projection"
-    };
+    Ok((d, subject))
+}
+
+struct RecordedContext {
+    premises: Vec<String>,
+    residuals: Vec<String>,
+    contradictions: Vec<String>,
+}
+
+fn recorded_context(d: &Dossier) -> Result<RecordedContext, String> {
     let mut premises = Vec::new();
     for p in &d.identity.settlement_premises {
         if p.trim().is_empty() {
@@ -550,19 +612,34 @@ pub fn qualify(
         contradictions.push("Docket settlement fields disagree".to_owned());
     }
     if let Some(q) = &d.qualification {
-        if q.custody_premise.as_deref().is_none_or(|p| p.is_empty())
-            || q.custody_premise_asserted_not_verified != Some(true)
-        {
-            return Err("recovery qualification missing asserted custody premise".into());
-        }
+        let premise = q
+            .custody_premise
+            .as_deref()
+            .filter(|premise| {
+                !premise.is_empty() && q.custody_premise_asserted_not_verified == Some(true)
+            })
+            .ok_or("recovery qualification missing asserted custody premise")?;
         premises.push(format!(
-            "Recovery premise {}; asserted, not verified",
-            q.custody_premise.as_deref().unwrap()
+            "Recovery premise {premise}; asserted, not verified",
         ));
         if !q.evidence_agrees {
             contradictions.push("Docket retained evidence disagrees".to_owned());
         }
     }
+    Ok(RecordedContext {
+        premises,
+        residuals,
+        contradictions,
+    })
+}
+
+fn select_decision(
+    r: &Request,
+    d: &Dossier,
+    custody: &str,
+    context: &RecordedContext,
+    acquisition: Option<&Acquisition>,
+) -> &'static str {
     let allowed_purpose = [
         "continue_observing",
         "wait",
@@ -581,25 +658,33 @@ pub fn qualify(
         "claim_not_authorized_for_consumer"
     } else if custody == "external_projection" && r.consumer == "nightshift-readonly" {
         "custody_basis_not_accepted"
-    } else if !contradictions.is_empty() {
+    } else if !context.contradictions.is_empty() {
         "contradiction_retained"
-    } else if !residuals.is_empty() {
+    } else if !context.residuals.is_empty() {
         "residual_obligations_unresolved"
     } else if d.state != "committed" {
         "claim_not_verified"
     } else {
         "supported_readonly"
     };
-    if let Some(a) = acquisition {
-        if r.evaluated_at
-            .signed_duration_since(a.observed_at)
+    if let Some(acquisition) = acquisition
+        && r.evaluated_at
+            .signed_duration_since(acquisition.observed_at)
             .num_seconds()
             >= 900
-        {
-            decision = "stale_evidence";
-        }
+    {
+        decision = "stale_evidence";
     }
-    let subject_digest = semantic_digest(&subject).map_err(|e| e.to_string())?;
+    decision
+}
+
+fn continuity_support(
+    r: &Request,
+    subject: &str,
+    subject_digest: &Sha256Digest,
+    raw_digest: &Sha256Digest,
+    decision: &mut &'static str,
+) -> Result<Vec<Value>, String> {
     let mut supporting = Vec::new();
     if r.consumer == "nightshift-readonly-continuity" {
         if let Some(s) = &r.continuity_support {
@@ -607,44 +692,37 @@ pub fn qualify(
             if s.snapshot_context.is_none() {
                 return Err("continuity support lacks scoped source-history qualification".into());
             }
-            if s.binding.subject_digest != subject_digest
+            if &s.binding.subject_digest != subject_digest
                 || s.binding.principal != r.consumer
                 || s.binding.purpose != "continue_observing"
-                || s.receipt_id == raw_digest
+                || &s.receipt_id == raw_digest
             {
                 return Err("continuity support subject/principal/purpose mismatch".into());
             }
             let at = DateTime::parse_from_rfc3339(&s.evaluation_time)
                 .map_err(|e| e.to_string())?
                 .with_timezone(&Utc);
-            if decision == "supported_readonly"
+            if *decision == "supported_readonly"
                 && (s.disposition != "eligible"
                     || at > r.evaluated_at
                     || r.evaluated_at.signed_duration_since(at).num_seconds() >= 900)
             {
-                decision = "supporting_evidence_not_current_or_verified";
+                *decision = "supporting_evidence_not_current_or_verified";
             }
             supporting.push(json!({"claim":s.claim,"content_hash":s.receipt_id,"status":s.disposition,"subject":subject}));
-        } else if decision == "supported_readonly" {
-            decision = "supporting_evidence_missing";
+        } else if *decision == "supported_readonly" {
+            *decision = "supporting_evidence_missing";
         }
     }
-    let mut receipt = json!({"schema":SCHEMA,"request":r,"request_digest":semantic_digest(r).map_err(|e|e.to_string())?,
-        "subject":subject,"subject_digest":subject_digest,"claim":r.claim,"decision":decision,
-        "source_record_utf8":std::str::from_utf8(raw).map_err(|e|e.to_string())?,"source_digest":raw_digest,
-        "acquisition":acquisition,"snapshot_context":null,"custody_basis":custody,"generated_at":r.evaluated_at,
-        "expires_at":r.evaluated_at.checked_add_signed(chrono::Duration::seconds(900)).ok_or("time overflow")?,
-        "premises":premises,"unresolved_residuals":residuals,"retained_contradictions":contradictions,
-        "supporting_receipts":supporting,"does_not_establish":[
-            "Docket reports normal committed state; NQ does not independently establish settlement",
-            "native observation names direct bounded acquisition, not truth of Docket assertions",
-            "premises remain asserted; no upstream obligations discharged",
-            "currentness requires independent exact PresentEvidencePort evidence",
-            "no action authority, retry, effect success, or authorization granted"]});
-    receipt["receipt_id"] = json!(semantic_digest(&receipt).map_err(|e| e.to_string())?);
-    Ok(receipt)
+    Ok(supporting)
 }
 
+/// Recomputes a Docket support receipt from the retained source and request.
+///
+/// # Errors
+///
+/// Returns an error if embedded evidence cannot be reopened, a snapshot
+/// context differs, or recomputation fails to reproduce the receipt.
 pub fn replay(receipt: &Value) -> Result<(), String> {
     let request: Request =
         serde_json::from_value(receipt["request"].clone()).map_err(|e| e.to_string())?;
@@ -672,11 +750,19 @@ pub fn replay(receipt: &Value) -> Result<(), String> {
             return Err("Docket snapshot context mismatch".into());
         }
         expected["snapshot_context"] = json!(context);
-        expected.as_object_mut().unwrap().remove("receipt_id");
-        expected["receipt_id"] = json!(semantic_digest(&expected).map_err(|e| e.to_string())?);
+        seal_receipt(&mut expected)?;
     }
     if expected != *receipt {
         return Err("Docket purpose replay mismatch".into());
     }
+    Ok(())
+}
+
+fn seal_receipt(receipt: &mut Value) -> Result<(), String> {
+    receipt
+        .as_object_mut()
+        .ok_or("Docket receipt must be an object")?
+        .remove("receipt_id");
+    receipt["receipt_id"] = json!(semantic_digest(receipt).map_err(|error| error.to_string())?);
     Ok(())
 }

@@ -5,20 +5,33 @@ use chrono::{DateTime, Utc};
 use nq_protocol::{Sha256Digest, semantic_digest};
 use serde::{Deserialize, Serialize};
 
+/// Schema for one recorded repository execution.
 pub const SCHEMA: &str = "nq.repository_state.execution.v1";
+/// Identifier for the fixed Git-status evaluation.
 pub const PROFILE: &str = "nq.repository_state.git_status.v1";
+/// Maximum captured stdout bytes per operation.
 pub const MAX_OUTPUT: usize = 1_048_576;
 
+/// Worktree and filesystem identity captured at acquisition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RepositorySubject {
+    /// Absolute worktree root.
     pub worktree: String,
+    /// Device number of the worktree root.
     pub device: u64,
+    /// Inode number of the worktree root.
     pub inode: u64,
+    /// Absolute Git metadata directory.
     pub git_directory: String,
 }
 
 impl RepositorySubject {
+    /// Hashes the canonical subject representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the subject cannot be canonicalized.
     pub fn identity(&self) -> Result<Sha256Digest, String> {
         semantic_digest(self).map_err(|e| e.to_string())
     }
@@ -29,43 +42,78 @@ impl RepositorySubject {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CommandObservation {
+    /// Operation name from [`OPERATIONS`].
     pub operation: String,
+    /// Process exit code when available.
     pub exit_code: Option<i32>,
+    /// Captured stdout bytes.
     pub stdout: Vec<u8>,
+    /// Collector-reported acquisition failure, if any.
     pub failure: Option<String>,
 }
 
+/// Bounded inputs to the repository-state evaluator.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryEvidence {
+    /// Observed worktree and filesystem identity.
     pub subject: RepositorySubject,
+    /// Canonical digest of [`Self::subject`].
     pub subject_identity: Sha256Digest,
+    /// Acquisition start in UTC.
     pub started_at: DateTime<Utc>,
+    /// Acquisition end in UTC.
     pub ended_at: DateTime<Utc>,
+    /// Digest of the Git executable used for acquisition.
     pub git_executable: Sha256Digest,
+    /// Digest of the collector executable that produced this evidence.
     pub collector_executable: Sha256Digest,
+    /// Digest of the captured index, when present.
     pub index_snapshot: Option<Sha256Digest>,
+    /// Digest of the captured repository exclude file, when present.
     pub exclude_snapshot: Option<Sha256Digest>,
+    /// Identifier for the isolation and index-rebuild procedure.
     pub configuration: String,
+    /// Command observations in [`OPERATIONS`] order.
     pub commands: Vec<CommandObservation>,
 }
 
+/// Repository status supported by the bounded observation interval.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RepositoryDisposition {
-    Clean { head: String },
-    ChangesPresent { head: String },
-    NotEstablished { reason: String },
+    /// The acquired porcelain status is empty.
+    Clean {
+        /// HEAD object identifier observed before and after acquisition.
+        head: String,
+    },
+    /// The acquired porcelain status contains one or more changes.
+    ChangesPresent {
+        /// HEAD object identifier observed before and after acquisition.
+        head: String,
+    },
+    /// The observations do not support a repository-state conclusion.
+    NotEstablished {
+        /// Reason the acquisition could not establish a disposition.
+        reason: String,
+    },
 }
 
+/// Replayable repository evidence and its bound disposition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryExecution {
+    /// Wire schema identifier.
     pub schema: String,
+    /// Repository profile identifier.
     pub profile: String,
+    /// Evaluator source-closure digest.
     pub evaluator_source: String,
+    /// Exact captured evaluation inputs.
     pub evidence: RepositoryEvidence,
+    /// Historical disposition produced by evaluating the captured inputs.
     pub disposition: RepositoryDisposition,
+    /// Digest binding the identities, evidence, and disposition.
     pub content_digest: Sha256Digest,
 }
 
@@ -83,6 +131,12 @@ pub const OPERATIONS: [&str; 10] = [
     "rebuilt_index",
 ];
 
+/// Evaluates the captured commands for the observation interval.
+///
+/// # Errors
+///
+/// Returns an error when the subject binding, operation accounting, or command
+/// output is invalid or inconsistent.
 pub fn evaluate(evidence: &RepositoryEvidence) -> Result<RepositoryDisposition, String> {
     if evidence.configuration != "nq.isolated_git_configuration.rebuilt_index.v2"
         || evidence.subject_identity != evidence.subject.identity()?
@@ -172,7 +226,10 @@ pub fn evaluate(evidence: &RepositoryEvidence) -> Result<RepositoryDisposition, 
             return Err("invalid index framing".into());
         }
     }
-    let status = &outputs[3].stdout;
+    classify_status(&outputs[3].stdout, head)
+}
+
+fn classify_status(status: &[u8], head: &str) -> Result<RepositoryDisposition, String> {
     if status.is_empty() {
         return Ok(RepositoryDisposition::Clean { head: head.into() });
     }
@@ -193,7 +250,7 @@ pub fn evaluate(evidence: &RepositoryEvidence) -> Result<RepositoryDisposition, 
             return Err("invalid porcelain entry".into());
         }
         if entry[..2].iter().any(|b| b"RC".contains(b))
-            && entries.next().is_none_or(|e| e.is_empty())
+            && entries.next().is_none_or(<[u8]>::is_empty)
         {
             return Err("missing rename source".into());
         }
@@ -202,6 +259,11 @@ pub fn evaluate(evidence: &RepositoryEvidence) -> Result<RepositoryDisposition, 
 }
 
 impl RepositoryExecution {
+    /// Evaluates the evidence and binds the result to this evaluator's identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid evidence or if the result cannot be canonicalized.
     pub fn produce(evidence: RepositoryEvidence) -> Result<Self, String> {
         let disposition = evaluate(&evidence)?;
         let mut result = Self {
@@ -229,6 +291,11 @@ impl RepositoryExecution {
 
     /// Replay requires this exact evaluator source closure and exact producing
     /// executable; callers separately enroll the expected subject and time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the artifact identity, digest, or disposition fails
+    /// verification or the evidence cannot be reopened.
     pub fn replay(&self, producer: &Sha256Digest) -> Result<(), String> {
         if self.schema != SCHEMA
             || self.profile != PROFILE

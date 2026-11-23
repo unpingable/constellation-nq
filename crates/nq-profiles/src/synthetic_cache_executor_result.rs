@@ -145,13 +145,15 @@ impl Detector for SyntheticCacheResultDetector {
         let age = input
             .evaluated_at
             .signed_duration_since(executor_observed_at);
+        let within_reliance_window = age.to_std().is_ok_and(|age| {
+            age <= std::time::Duration::from_secs(DESCRIPTOR.freshness.reliance_seconds)
+        });
         if report.profile != DESCRIPTOR.profile
             || report.profile_digest != DETECTOR_DESCRIPTOR.profile_digest
             || report.status != SemanticReportStatus::Complete
             || report.coverage.get("synthetic_cache_result")
                 != Some(&SemanticCoverageState::Complete)
-            || age < chrono::Duration::zero()
-            || age > chrono::Duration::seconds(DESCRIPTOR.freshness.reliance_seconds as i64)
+            || !within_reliance_window
         {
             return cannot_evaluate(
                 input,
@@ -256,47 +258,49 @@ impl ProfileModule for SyntheticCacheExecutorResultProfile {
     fn validate_binding(&self, c: &ValidationContext) -> Result<(), ProfileRefusal> {
         binding(c, self.descriptor()).map(|_| ())
     }
-    fn validate(&self, c: &ValidationContext, r: &ReportInput) -> ValidationResult {
-        let s = binding(c, self.descriptor())?;
-        let a = validate_common(self.descriptor(), c, r)?;
-        if a.status == SemanticReportStatus::Failed {
-            return Ok(a);
+    fn validate(&self, context: &ValidationContext, input: &ReportInput) -> ValidationResult {
+        let scope = binding(context, self.descriptor())?;
+        let report = validate_common(self.descriptor(), context, input)?;
+        if report.status == SemanticReportStatus::Failed {
+            return Ok(report);
         }
-        match a.coverage.get("synthetic_cache_result") {
-            Some(SemanticCoverageState::Complete) if a.observations.len() == 1 => {}
-            Some(SemanticCoverageState::Unavailable) if a.observations.is_empty() => return Ok(a),
+        match report.coverage.get("synthetic_cache_result") {
+            Some(SemanticCoverageState::Complete) if report.observations.len() == 1 => {}
+            Some(SemanticCoverageState::Unavailable) if report.observations.is_empty() => {
+                return Ok(report);
+            }
             _ => {
                 return Err(inconsistent(
-                    c,
+                    context,
                     self.descriptor(),
                     "coverage and observation cardinality disagree",
                 ));
             }
         }
-        let o = &a.observations[0];
-        let p: ResultPayload = serde_json::from_value(o.payload.clone())
-            .map_err(|e| invalid(c, self.descriptor(), e.to_string()))?;
-        validate_basis(self.descriptor(), c, &p.evidence_basis)?;
-        if p.evidence_basis.capabilities_used != a.used_capabilities
-            || o.observed_at != a.observed_at
+        let observation = &report.observations[0];
+        let payload: ResultPayload = serde_json::from_value(observation.payload.clone())
+            .map_err(|error| invalid(context, self.descriptor(), error.to_string()))?;
+        validate_basis(self.descriptor(), context, &payload.evidence_basis)?;
+        if payload.evidence_basis.capabilities_used != report.used_capabilities
+            || observation.observed_at != report.observed_at
         {
             return Err(inconsistent(
-                c,
+                context,
                 self.descriptor(),
                 "basis or retained-record read time differs",
             ));
         }
-        if p.attempt != s.attempt
-            || p.marker != s.marker
-            || p.subject != s.subject
-            || p.scope != s.scope
-            || p.work != s.work
-            || p.work_schema != s.work_schema
-            || p.executor_plan != s.executor_plan
-            || p.executor_program_digest != s.executor_program_digest
+        if payload.attempt != scope.attempt
+            || payload.marker != scope.marker
+            || payload.subject != scope.subject
+            || payload.scope != scope.scope
+            || payload.work != scope.work
+            || payload.work_schema != scope.work_schema
+            || payload.executor_plan != scope.executor_plan
+            || payload.executor_program_digest != scope.executor_program_digest
         {
             return Err(inconsistent(
-                c,
+                context,
                 self.descriptor(),
                 "payload differs from exact attempt scope",
             ));
@@ -307,31 +311,38 @@ impl ProfileModule for SyntheticCacheExecutorResultProfile {
             ("HIT", "cache-a", "1"),
             ("HIT", "cache-b", "2"),
         ];
-        let sequence_ok = p.cache_sequence.len() == 4
-            && p.cache_sequence.iter().zip(expected).all(|(v, e)| {
-                (
-                    v.cache.as_str(),
-                    v.cache_node.as_str(),
-                    v.origin_count.as_str(),
-                    v.status,
-                ) == (e.0, e.1, e.2, 200)
-            });
-        if p.outcome != "success"
-            || !digest(&p.settlement)
-            || !digest(&p.receipt)
-            || p.health_status != 200
+        let sequence_ok = payload.cache_sequence.len() == 4
+            && payload
+                .cache_sequence
+                .iter()
+                .zip(expected)
+                .all(|(row, expected)| {
+                    (
+                        row.cache.as_str(),
+                        row.cache_node.as_str(),
+                        row.origin_count.as_str(),
+                        row.status,
+                    ) == (expected.0, expected.1, expected.2, 200)
+                });
+        if payload.outcome != "success"
+            || !digest(&payload.settlement)
+            || !digest(&payload.receipt)
+            || payload.health_status != 200
             || !sequence_ok
-            || p.failure_cache_nodes.len() != 4
-            || p.failure_cache_nodes.iter().any(|v| v != "cache-b")
-            || p.restored_nodes != ["cache-a", "cache-b"]
+            || payload.failure_cache_nodes.len() != 4
+            || payload
+                .failure_cache_nodes
+                .iter()
+                .any(|node| node != "cache-b")
+            || payload.restored_nodes != ["cache-a", "cache-b"]
         {
             return Err(inconsistent(
-                c,
+                context,
                 self.descriptor(),
                 "result lacks the fixed successful observations",
             ));
         }
-        Ok(a)
+        Ok(report)
     }
     fn project(&self, r: &ValidatedReport) -> ProjectionResult {
         r.observations

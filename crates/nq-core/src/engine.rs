@@ -1797,6 +1797,10 @@ pub enum RetentionAttempt {
 
 /// Classify an expiry error: `Ok(attempt)` for a refusal the collection may
 /// proceed past, `Err` for every other failure.
+///
+/// # Errors
+///
+/// Returns the original error if it is not a recognized store refusal.
 pub fn classify_retention_attempt(
     result: Result<nq_store::RetentionResult, EngineError>,
 ) -> Result<RetentionAttempt, EngineError> {
@@ -2782,6 +2786,11 @@ impl CollectionEngine {
     /// Acquire a caller-named ordinary-local successor through the existing
     /// admitted watcher/provider path. A retained start without completion is
     /// deliberately outcome-unknown, never a reason to dispatch again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a conflicting watcher binding, an unsettled prior
+    /// acquisition, failed collection or custody, or an invalid artifact.
     pub fn diagnostic_acquire_successor_local(
         &mut self,
         watcher: &WatcherConfig,
@@ -2829,6 +2838,11 @@ impl CollectionEngine {
     }
 
     /// Read only an already terminal local successor occurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing occurrence, a mismatched watcher binding,
+    /// unsettled custody, or an invalid retained artifact.
     pub fn diagnostic_replay_local_successor(
         &self,
         watcher: &WatcherConfig,
@@ -8923,6 +8937,11 @@ pub const EXPIRY_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from
 /// reader that reopens them, not by each expiry. Both daemon startup and
 /// collection use this boundary; a no-op prefix probe avoids replay, and
 /// snapshot changes before deletion are explicitly refused.
+///
+/// # Errors
+///
+/// Returns an error for a refused first batch, failed validation, or a store
+/// error that prevents expiry.
 pub fn expire_ordinary_history(
     store: &mut Store,
     cutoff: &str,
@@ -8936,6 +8955,11 @@ pub fn expire_ordinary_history(
 /// (the budget ran out, or a batch stayed refused after its retries once
 /// earlier batches committed; when none committed, the refusal is returned as
 /// the error).
+///
+/// # Errors
+///
+/// Returns an error for a refused first batch, failed validation, or a store
+/// error that prevents expiry.
 pub fn expire_ordinary_history_within(
     store: &mut Store,
     cutoff: &str,
@@ -8965,25 +8989,29 @@ pub fn expire_ordinary_history_within(
                 refused += 1;
                 continue;
             }
-            Err(EngineError::Store(error)) if error.is_refusal() && total.is_some() => {
-                let mut total = total.expect("an earlier batch committed");
-                total.candidates_remaining = true;
-                return Ok(total);
+            Err(error) => {
+                if matches!(&error, EngineError::Store(store_error) if store_error.is_refusal())
+                    && let Some(mut committed) = total
+                {
+                    committed.candidates_remaining = true;
+                    return Ok(committed);
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
         let more = batch.candidates_remaining && batch.deleted_rows > 0;
-        total = Some(match total {
+        let committed = match total {
             None => batch,
             Some(previous) => nq_store::RetentionResult {
                 boundary: batch.boundary,
                 deleted_rows: previous.deleted_rows + batch.deleted_rows,
                 candidates_remaining: batch.candidates_remaining,
             },
-        });
+        };
         if !more || started.elapsed() >= budget {
-            return Ok(total.expect("at least one batch ran"));
+            return Ok(committed);
         }
+        total = Some(committed);
     }
 }
 
@@ -12906,13 +12934,17 @@ sys.stdout.write("\n")
         }
     }
 
+    /// Long-lived watcher bindings reuse one admission across measurements.
+    #[derive(Clone)]
+    enum TestAdmissionReuse {
+        Disabled,
+        AwaitingAdmission,
+        Active { id: String, suffix: String },
+    }
+
     thread_local! {
-        /// Measurement fixtures that model one long-lived binding reuse one
-        /// admission for every collection (as a configured watcher does)
-        /// instead of admitting per collection: `Some(None)` enables reuse
-        /// and `Some(Some(id))` holds the admission to reuse.
-        static REUSED_ADMISSION_FOR_TEST: std::cell::RefCell<Option<Option<(String, String)>>> =
-            const { std::cell::RefCell::new(None) };
+        static REUSED_ADMISSION_FOR_TEST: std::cell::RefCell<TestAdmissionReuse> =
+            const { std::cell::RefCell::new(TestAdmissionReuse::Disabled) };
     }
 
     fn seed_compiled_admission(
@@ -12921,16 +12953,19 @@ sys.stdout.write("\n")
         instance_id: &str,
         suffix: &str,
     ) -> String {
-        if let Some(Some((reused, _))) =
+        if let TestAdmissionReuse::Active { id, .. } =
             REUSED_ADMISSION_FOR_TEST.with(|cell| cell.borrow().clone())
         {
-            return reused;
+            return id;
         }
         let admission_id = seed_compiled_admission_once(store, profile, instance_id, suffix);
         REUSED_ADMISSION_FOR_TEST.with(|cell| {
             let mut cell = cell.borrow_mut();
-            if cell.is_some() {
-                *cell = Some(Some((admission_id.clone(), suffix.to_owned())));
+            if matches!(*cell, TestAdmissionReuse::AwaitingAdmission) {
+                *cell = TestAdmissionReuse::Active {
+                    id: admission_id.clone(),
+                    suffix: suffix.to_owned(),
+                };
             }
         });
         admission_id
@@ -13994,8 +14029,7 @@ sys.stdout.write("\n")
     /// collections at `load` (8.0 keeps a finding open, 1.0 has none), with
     /// three young collections at the same load (`incremental`: also expire
     /// all but the two newest after every collection, as a one-second horizon
-    /// does): (page_count - freelist) x
-    /// page_size, and the compact/anchor row counts.
+    /// does): `(page_count - freelist) * page_size`, and the compact/anchor row counts.
     fn residue_after_expiry(
         path: &Path,
         retired: usize,
@@ -14004,7 +14038,8 @@ sys.stdout.write("\n")
     ) -> (i64, i64) {
         let config = holes_engine_config(path);
         let watcher = config.watchers[0].clone();
-        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+        REUSED_ADMISSION_FOR_TEST
+            .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::AwaitingAdmission);
         let mut store = Store::initialize_with_capacity(
             path,
             604_800,
@@ -14054,7 +14089,7 @@ sys.stdout.write("\n")
                 None,
             );
         }
-        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = TestAdmissionReuse::Disabled);
         let result = expire_ordinary_history(&mut store, &cutoff).expect("expiry");
         assert!(
             result.deleted_rows > 0 && !result.candidates_remaining,
@@ -14140,7 +14175,8 @@ sys.stdout.write("\n")
     fn lock_hold_fixture(path: &Path, candidates: usize) -> (NqConfig, String) {
         let config = holes_engine_config(path);
         let watcher = config.watchers[0].clone();
-        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+        REUSED_ADMISSION_FOR_TEST
+            .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::AwaitingAdmission);
         let mut store = Store::initialize_with_capacity(
             path,
             604_800,
@@ -14183,7 +14219,7 @@ sys.stdout.write("\n")
                 None,
             );
         }
-        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = TestAdmissionReuse::Disabled);
         (config, cutoff)
     }
 
@@ -14423,7 +14459,7 @@ sys.stdout.write("\n")
         store.validate().expect("refusals preserve the store");
     }
 
-    /// Current finding states as (condition_state, visibility_state).
+    /// Current finding states as (`condition_state`, `visibility_state`).
     fn audit_finding_states(store: &Store) -> Vec<(String, String)> {
         store
             .finding_snapshots()
@@ -14457,6 +14493,57 @@ sys.stdout.write("\n")
             .collect::<Result<Vec<_>, _>>()
             .expect("finding event rows");
         (count, first_sequence, events)
+    }
+
+    fn assert_compacted_finding_evidence(
+        path: &Path,
+        finding_count: i64,
+        events: &[(String, i64)],
+    ) {
+        let (after_count, _, after_events) = audit_finding_probe(path);
+        assert_eq!(
+            after_count, finding_count,
+            "finding events are never retired"
+        );
+        assert_eq!(&after_events, events, "finding lineage unchanged");
+        let connection = rusqlite::Connection::open(path).expect("probe");
+        let (compact_evaluations, full_finding_evaluations): (i64, i64) = connection
+            .query_row(
+                "SELECT COALESCE(SUM(e.source_expired),0), COALESCE(SUM(1-e.source_expired),0) FROM finding_events f JOIN evaluation_runs e ON e.evaluation_id=f.evaluation_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("finding evaluation dispositions");
+        assert_eq!(compact_evaluations, finding_count);
+        assert_eq!(full_finding_evaluations, 0);
+        let compact_reports: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM finding_evidence v JOIN admitted_reports a ON a.report_id=v.report_id WHERE a.source_expired=1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("compact evidence reports");
+        let evidence: i64 = connection
+            .query_row("SELECT COUNT(*) FROM finding_evidence", [], |r| r.get(0))
+            .expect("evidence count");
+        assert_eq!(compact_reports, evidence);
+    }
+
+    fn assert_expired_finding_remains_visible(store: &Store, path: &Path) {
+        store.validate().expect("holes validate");
+        validate_semantic_history(store).expect("surviving typed history validates");
+        assert!(
+            audit_finding_states(store)
+                .iter()
+                .all(|(condition, _)| condition == "explicitly_absent"),
+            "the resolved finding is still reported"
+        );
+        status_snapshot_v3(store).expect("status after holes");
+        let report_id = after_events_report(path);
+        assert!(matches!(
+            store.verify_admitted_snapshot(&report_id),
+            Err(nq_store::SnapshotVerificationError::ReportExpired(_))
+        ));
     }
 
     /// NQ #27 D1 (repaired; the failing specimen is preserved on
@@ -14560,48 +14647,8 @@ sys.stdout.write("\n")
         assert!(second.boundary.evaluation_floor > first.boundary.evaluation_floor);
         assert!(second.boundary.generation > first.boundary.generation);
         assert!(third.boundary.generation >= second.boundary.generation);
-        let (after_count, _, after_events) = audit_finding_probe(&path);
-        assert_eq!(
-            after_count, finding_count,
-            "finding events are never retired"
-        );
-        assert_eq!(after_events, events, "finding lineage unchanged");
-        let connection = rusqlite::Connection::open(&path).expect("probe");
-        let (compact_evaluations, full_finding_evaluations): (i64, i64) = connection
-            .query_row(
-                "SELECT COALESCE(SUM(e.source_expired),0), COALESCE(SUM(1-e.source_expired),0) FROM finding_events f JOIN evaluation_runs e ON e.evaluation_id=f.evaluation_id",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("finding evaluation dispositions");
-        assert_eq!(compact_evaluations, finding_count);
-        assert_eq!(full_finding_evaluations, 0);
-        let compact_reports: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM finding_evidence v JOIN admitted_reports a ON a.report_id=v.report_id WHERE a.source_expired=1",
-                [],
-                |r| r.get(0),
-            )
-            .expect("compact evidence reports");
-        let evidence: i64 = connection
-            .query_row("SELECT COUNT(*) FROM finding_evidence", [], |r| r.get(0))
-            .expect("evidence count");
-        assert_eq!(compact_reports, evidence);
-        drop(connection);
-        store.validate().expect("holes validate");
-        validate_semantic_history(&store).expect("surviving typed history validates");
-        assert!(
-            audit_finding_states(&store)
-                .iter()
-                .all(|(condition, _)| condition == "explicitly_absent"),
-            "the resolved finding is still reported"
-        );
-        status_snapshot_v3(&store).expect("status after holes");
-        let report_id = after_events_report(&path);
-        assert!(matches!(
-            store.verify_admitted_snapshot(&report_id),
-            Err(nq_store::SnapshotVerificationError::ReportExpired(_))
-        ));
+        assert_compacted_finding_evidence(&path, finding_count, &events);
+        assert_expired_finding_remains_visible(&store, &path);
     }
 
     fn holes_fixture(path: &Path, loads: &[f64], prefix: &str) -> (Store, NqConfig) {
@@ -14653,7 +14700,7 @@ sys.stdout.write("\n")
         result
     }
 
-    /// (event_revision, event_kind, evaluation source_expired, event_id) in revision order.
+    /// (`event_revision`, `event_kind`, evaluation `source_expired`, `event_id`) in revision order.
     fn finding_dispositions(path: &Path) -> Vec<(i64, String, i64, String)> {
         let connection = rusqlite::Connection::open(path).expect("probe");
         let mut statement = connection
@@ -15227,9 +15274,11 @@ sys.stdout.write("\n")
             let loads = vec![1.0; collections];
             // One admission for every collection, as a configured binding
             // has (each open checks every admission's context digest).
-            REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+            REUSED_ADMISSION_FOR_TEST
+                .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::AwaitingAdmission);
             let (mut store, _) = holes_fixture(&path, &loads, "startup");
-            REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+            REUSED_ADMISSION_FOR_TEST
+                .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::Disabled);
             store
                 .append_genesis(&nq_store::GenesisInput {
                     genesis_id: "genesis-startup".to_owned(),
@@ -15271,62 +15320,7 @@ sys.stdout.write("\n")
             .expect("cited report")
     }
 
-    /// NQ #27 S4 fixture at `path`: one resolved finding, one open finding
-    /// (kept open by every later collection) and one `unknown`-custody
-    /// notification, all aged and expired (generation >= 1); then one aged
-    /// candidate collection at the prefix and `target` collections in total,
-    /// none aged at the returned candidate cutoffs. Three candidates precede
-    /// the growth, each retired alone by its own cutoff. Returns (first
-    /// cutoff, first, second and third candidate cutoffs, growth
-    /// milliseconds).
-    fn s4_fixture(
-        path: &Path,
-        watcher: &WatcherConfig,
-        target: usize,
-    ) -> (String, String, String, String, f64) {
-        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
-        let mut store = Store::initialize_with_capacity(
-            path,
-            604_800,
-            Some(1024 * 1024 * 1024),
-            Some(0),
-            Some(0),
-        )
-        .expect("bounded store");
-        store
-            .append_genesis(&nq_store::GenesisInput {
-                genesis_id: "genesis-s4".to_owned(),
-                legacy_manifest_digest: None,
-                created_at: timestamp(Utc::now()),
-                detail: canonical(&json!({"source": "s4"})).expect("detail"),
-            })
-            .expect("sole genesis");
-        let mut committed = 0usize;
-        let mut commit = |store: &mut Store, observed: DateTime<Utc>, load: f64| {
-            let suffix = format!("s4-{committed}");
-            commit_real_host_detector_report(
-                store,
-                watcher,
-                &format!("report-{suffix}"),
-                &suffix,
-                observed,
-                load,
-                None,
-            );
-            committed += 1;
-            committed
-        };
-        let base = Utc::now() - Duration::seconds(30);
-        for (index, load) in [8.0, 1.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0]
-            .iter()
-            .enumerate()
-        {
-            commit(
-                &mut store,
-                base + Duration::milliseconds(i64::try_from(index).unwrap() * 10),
-                *load,
-            );
-        }
+    fn retain_unknown_s4_notification(path: &Path, store: &mut Store) {
         let first_event: String = rusqlite::Connection::open(path)
             .expect("probe")
             .query_row(
@@ -15377,6 +15371,66 @@ sys.stdout.write("\n")
                 })
                 .expect("delivery event");
         }
+    }
+
+    /// NQ #27 S4 fixture at `path`: one resolved finding, one open finding
+    /// (kept open by every later collection) and one `unknown`-custody
+    /// notification, all aged and expired (generation >= 1); then one aged
+    /// candidate collection at the prefix and `target` collections in total,
+    /// none aged at the returned candidate cutoffs. Three candidates precede
+    /// the growth, each retired alone by its own cutoff. Returns (first
+    /// cutoff, first, second and third candidate cutoffs, growth
+    /// milliseconds).
+    fn s4_fixture(
+        path: &Path,
+        watcher: &WatcherConfig,
+        target: usize,
+    ) -> (String, String, String, String, f64) {
+        REUSED_ADMISSION_FOR_TEST
+            .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::AwaitingAdmission);
+        let mut store = Store::initialize_with_capacity(
+            path,
+            604_800,
+            Some(1024 * 1024 * 1024),
+            Some(0),
+            Some(0),
+        )
+        .expect("bounded store");
+        store
+            .append_genesis(&nq_store::GenesisInput {
+                genesis_id: "genesis-s4".to_owned(),
+                legacy_manifest_digest: None,
+                created_at: timestamp(Utc::now()),
+                detail: canonical(&json!({"source": "s4"})).expect("detail"),
+            })
+            .expect("sole genesis");
+        let mut committed = 0usize;
+        let mut commit = |store: &mut Store, observed: DateTime<Utc>, load: f64| {
+            let suffix = format!("s4-{committed}");
+            commit_real_host_detector_report(
+                store,
+                watcher,
+                &format!("report-{suffix}"),
+                &suffix,
+                observed,
+                load,
+                None,
+            );
+            committed += 1;
+            committed
+        };
+        let base = Utc::now() - Duration::seconds(30);
+        for (index, load) in [8.0, 1.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0]
+            .iter()
+            .enumerate()
+        {
+            commit(
+                &mut store,
+                base + Duration::milliseconds(i64::try_from(index).unwrap() * 10),
+                *load,
+            );
+        }
+        retain_unknown_s4_notification(path, &mut store);
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let first_cutoff = timestamp(Utc::now());
         let first = expire_ordinary_history(&mut store, &first_cutoff).expect("first expiry");
@@ -15394,7 +15448,7 @@ sys.stdout.write("\n")
         // Reclaim the islands released while growing (each new open-finding
         // event supersedes the latest one), so (d) below has no candidate.
         expire_ordinary_history(&mut store, &first_cutoff).expect("settling expiry");
-        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = TestAdmissionReuse::Disabled);
         let third = candidate_cutoffs.pop().expect("third candidate");
         let second = candidate_cutoffs.pop().expect("second candidate");
         let first_candidate = candidate_cutoffs.pop().expect("first candidate");
@@ -15435,15 +15489,15 @@ sys.stdout.write("\n")
             auxiliary_bytes: Some(0),
         };
         let watcher = config.watchers[0].clone();
-        let targets: Vec<usize> = std::env::var("NQ_S4_TARGETS")
-            .ok()
-            .map(|value| {
+        let targets: Vec<usize> = std::env::var("NQ_S4_TARGETS").ok().map_or_else(
+            || vec![50, 100, 200, 400, 800],
+            |value| {
                 value
                     .split(',')
                     .map(|n| n.trim().parse().expect("target"))
                     .collect()
-            })
-            .unwrap_or_else(|| vec![50, 100, 200, 400, 800]);
+            },
+        );
         let measure = |work: &mut dyn FnMut()| -> (f64, u64) {
             nq_store::start_sql_work_count();
             let started = std::time::Instant::now();
@@ -15501,12 +15555,12 @@ sys.stdout.write("\n")
                 drop(engine);
                 (store_cost, engine_cost, mode)
             };
-            let (a, b, first_mode) = open_pair(&config);
+            let (first_store_open, first_engine_open, first_mode) = open_pair(&config);
             let (c_store, c_engine, second_mode) = open_pair(&config);
-            let c = (c_store.0 + c_engine.0, c_store.1 + c_engine.1);
+            let restart_open = (c_store.0 + c_engine.0, c_store.1 + c_engine.1);
             let mut engine = CollectionEngine::open(&config).expect("engine for expiry");
             let mut zero = None;
-            let d = measure(&mut || {
+            let zero_candidate_expiry = measure(&mut || {
                 let store = engine.store_mut_for_test();
                 store.count_sql_work_on_this_handle();
                 zero = Some(
@@ -15515,7 +15569,7 @@ sys.stdout.write("\n")
             });
             let zero = zero.expect("zero result");
             let mut one = None;
-            let e = measure(&mut || {
+            let one_candidate_expiry = measure(&mut || {
                 let store = engine.store_mut_for_test();
                 store.count_sql_work_on_this_handle();
                 one = Some(
@@ -15526,7 +15580,7 @@ sys.stdout.write("\n")
             let one = one.expect("one result");
             drop(engine);
             let (f_store, f_engine, transition_mode) = open_pair(&config);
-            let f = (f_store.0 + f_engine.0, f_store.1 + f_engine.1);
+            let post_transition_open = (f_store.0 + f_engine.0, f_store.1 + f_engine.1);
             // A second one-candidate expiry whose process stops after COMMIT
             // and before the carried watermark is written.
             let sidecar = nq_store::watermark_path(&path);
@@ -15541,16 +15595,17 @@ sys.stdout.write("\n")
                 std::fs::write(&sidecar, before_crash).expect("restore the pre-commit watermark");
             }
             let (g_store, g_engine, crash_mode) = open_pair(&config);
-            let g = (g_store.0 + g_engine.0, g_store.1 + g_engine.1);
+            let recovery_open = (g_store.0 + g_engine.0, g_store.1 + g_engine.1);
             let (h_store, h_engine, recovered_mode) = open_pair(&config);
-            let h = (h_store.0 + h_engine.0, h_store.1 + h_engine.1);
+            let post_recovery_open = (h_store.0 + h_engine.0, h_store.1 + h_engine.1);
             // Long-lived engine (Phase 8 B2): the daemon's collector opens
             // once, other handles append `S4_COLLECTOR_GROWTH` collections and
             // a sweep engine records a fresh sidecar; then the collector's
             // quantum expiry runs. (i) is the expiry, (j) the next ordinary
             // open, which must cost what (c) costs.
             let mut collector = CollectionEngine::open(&config).expect("long-lived collector");
-            REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+            REUSED_ADMISSION_FOR_TEST
+                .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::AwaitingAdmission);
             {
                 let mut other = Store::open(&path).expect("other handle");
                 for index in 0..S4_COLLECTOR_GROWTH {
@@ -15566,12 +15621,13 @@ sys.stdout.write("\n")
                     );
                 }
             }
-            REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+            REUSED_ADMISSION_FOR_TEST
+                .with(|cell| *cell.borrow_mut() = TestAdmissionReuse::Disabled);
             drop(CollectionEngine::open(&config).expect("sweep records a fresh sidecar"));
             let fresh_sidecar: nq_store::ValidationWatermark =
                 serde_json::from_slice(&std::fs::read(&sidecar).expect("sidecar")).expect("decode");
             let mut collected = None;
-            let i = measure(&mut || {
+            let collector_expiry = measure(&mut || {
                 let store = collector.store_mut_for_test();
                 store.count_sql_work_on_this_handle();
                 collected = Some(
@@ -15583,7 +15639,7 @@ sys.stdout.write("\n")
             let carried_sidecar: nq_store::ValidationWatermark =
                 serde_json::from_slice(&std::fs::read(&sidecar).expect("sidecar")).expect("decode");
             let (j_store, j_engine, collector_mode) = open_pair(&config);
-            let j = (j_store.0 + j_engine.0, j_store.1 + j_engine.1);
+            let post_collector_open = (j_store.0 + j_engine.0, j_store.1 + j_engine.1);
             let retained = rows(&path);
             println!(
                 "S4C N={target} rows={retained} grow_ms={grow_ms:.0} \
@@ -15593,35 +15649,42 @@ sys.stdout.write("\n")
                  i_ms={:.1} i_ticks={} i_deleted={} j_ms={:.1} j_ticks={} \
                  collector_sidecar_eval_seq fresh={} carried={} \
                  open=a:{first_mode}/c:{second_mode}/f:{transition_mode}/g:{crash_mode}/h:{recovered_mode}/j:{collector_mode}",
-                a.0,
-                a.1,
-                b.0,
-                b.1,
-                c.0,
-                c.1,
-                d.0,
-                d.1,
+                first_store_open.0,
+                first_store_open.1,
+                first_engine_open.0,
+                first_engine_open.1,
+                restart_open.0,
+                restart_open.1,
+                zero_candidate_expiry.0,
+                zero_candidate_expiry.1,
                 zero.deleted_rows,
-                e.0,
-                e.1,
+                one_candidate_expiry.0,
+                one_candidate_expiry.1,
                 one.deleted_rows,
                 one.boundary.generation,
-                f.0,
-                f.1,
-                g.0,
-                g.1,
-                h.0,
-                h.1,
+                post_transition_open.0,
+                post_transition_open.1,
+                recovery_open.0,
+                recovery_open.1,
+                post_recovery_open.0,
+                post_recovery_open.1,
                 crashed.deleted_rows,
-                i.0,
-                i.1,
+                collector_expiry.0,
+                collector_expiry.1,
                 collected.deleted_rows,
-                j.0,
-                j.1,
+                post_collector_open.0,
+                post_collector_open.1,
                 fresh_sidecar.frontier.evaluation_sequence,
                 carried_sidecar.frontier.evaluation_sequence
             );
-            table.push((target, c, e, one.deleted_rows, zero.deleted_rows, j));
+            table.push((
+                target,
+                restart_open,
+                one_candidate_expiry,
+                one.deleted_rows,
+                zero.deleted_rows,
+                post_collector_open,
+            ));
             last_path = Some((path, candidate_cutoff));
         }
         // Released-island cycle on the last fixture: resolve the open
@@ -15843,10 +15906,12 @@ sys.stdout.write("\n")
         .expect("materialize host report");
         let raw_bytes = nq_protocol::canonical_json_bytes(&report).expect("canonical host report");
         let run_id = run.run_id.clone();
-        let evaluator_suffix = REUSED_ADMISSION_FOR_TEST
-            .with(|cell| cell.borrow().clone())
-            .flatten()
-            .map_or_else(|| suffix.to_owned(), |(_, first)| first);
+        let evaluator_suffix = REUSED_ADMISSION_FOR_TEST.with(|cell| match &*cell.borrow() {
+            TestAdmissionReuse::Active { suffix, .. } => suffix.clone(),
+            TestAdmissionReuse::Disabled | TestAdmissionReuse::AwaitingAdmission => {
+                suffix.to_owned()
+            }
+        });
         let evaluator_artifact_digest =
             nq_protocol::sha256_bytes(format!("evaluator-{evaluator_suffix}").as_bytes())
                 .into_string();
@@ -16460,7 +16525,7 @@ sys.stdout.write("\n")
         };
         validate_compiled_watcher(&watcher).expect("owner-valid watcher");
         let config = NqConfig {
-            retention: Default::default(),
+            retention: crate::config::RetentionConfig::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
             socket_path: root.join("nqd.sock"),
@@ -16659,7 +16724,7 @@ sys.stdout.write("\n")
             checkpoint_policy: CheckpointPolicy::Disabled,
         };
         let config = NqConfig {
-            retention: Default::default(),
+            retention: crate::config::RetentionConfig::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
             socket_path: root.join("nqd.sock"),
@@ -16739,7 +16804,7 @@ sys.stdout.write("\n")
             checkpoint_policy: CheckpointPolicy::Disabled,
         };
         let config = NqConfig {
-            retention: Default::default(),
+            retention: crate::config::RetentionConfig::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
             socket_path: root.join("nqd.sock"),
@@ -22292,7 +22357,7 @@ sys.stdout.write("\n")
             // of leaving the opener running.
             let results: Vec<_> = collectors
                 .into_iter()
-                .map(|collector| collector.join())
+                .map(std::thread::ScopedJoinHandle::join)
                 .collect();
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let opens = opener.join().expect("opener");

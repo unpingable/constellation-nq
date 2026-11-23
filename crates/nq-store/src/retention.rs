@@ -1503,17 +1503,14 @@ impl Store {
             (Some(_), Some(frontier), true) => Some(frontier.clone()),
             _ => None,
         };
-        match &scoped {
-            Some(frontier) => {
-                validate_boundary_scoped(&tx, Scope::after(frontier))?;
-                // Do not trust an advisory validation sidecar when selecting
-                // deletion: selection below reads only the database.
-                crate::validate_stored_digests(&tx, Scope::after(frontier))?;
-            }
-            None => {
-                validate_boundary(&tx)?;
-                crate::validate_stored_digests(&tx, Scope::FULL)?;
-            }
+        if let Some(frontier) = &scoped {
+            validate_boundary_scoped(&tx, Scope::after(frontier))?;
+            // Do not trust an advisory validation sidecar when selecting
+            // deletion: selection below reads only the database.
+            crate::validate_stored_digests(&tx, Scope::after(frontier))?;
+        } else {
+            validate_boundary(&tx)?;
+            crate::validate_stored_digests(&tx, Scope::FULL)?;
         }
         let before = boundary(&tx)?;
         let plan = plan_expiry(&tx, cutoff, &before, max_candidate_runs)?;

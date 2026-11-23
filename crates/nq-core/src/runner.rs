@@ -168,7 +168,7 @@ impl StdioRunner {
         deadline: Duration,
         limits: &ResourceLimits,
     ) -> RunCapture {
-        self.run_verified_inner(launch, Some(request_json), deadline, limits)
+        Self::run_verified_inner(launch, Some(request_json), deadline, limits)
     }
 
     /// Execute a fixed-argument helper that has no stdin request contract.
@@ -181,12 +181,11 @@ impl StdioRunner {
         deadline: Duration,
         limits: &ResourceLimits,
     ) -> RunCapture {
-        self.run_verified_inner(launch, None, deadline, limits)
+        Self::run_verified_inner(launch, None, deadline, limits)
     }
 
     #[allow(clippy::too_many_lines)]
     fn run_verified_inner(
-        &self,
         launch: &VerifiedLaunch,
         request_json: Option<&[u8]>,
         deadline: Duration,

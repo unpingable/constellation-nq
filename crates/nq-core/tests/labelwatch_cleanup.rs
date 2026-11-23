@@ -1,17 +1,15 @@
+//! Exercise cleanup prerequisites and exact read-only replay.
+
 use nq_core::labelwatch_cleanup::{Request, qualify, replay};
 use serde_json::{Value, json};
 
 // Reuse the exact earlier profile's meaningful fixture and controls. Its
 // production implementation and original tests remain unchanged.
-mod held {
-    include!("labelwatch_relief.rs");
-    pub fn inputs() -> (Value, Request) {
-        fixture()
-    }
-}
+#[path = "labelwatch_relief.rs"]
+mod held;
 
 fn fixture() -> (Value, Request) {
-    let (source, mut held_request) = held::inputs();
+    let (source, mut held_request) = held::fixture();
     held_request.schema = "nq.labelwatch-held-acquisition-request/v1".into();
     let backup = json!({"device":2,"inode":3,"bytes":4096,"uid":1000,"gid":1000,"mode":384,"sha256":"d".repeat(64)});
     let mut restore = backup.clone();
@@ -129,7 +127,7 @@ fn long_bounded_acquisition_needs_distinct_fresh_unchanged_custody() {
         qualify(&serde_json::to_vec(&changed).unwrap(), &request).unwrap()["disposition"],
         "REFUTED"
     );
-    source["acquisition_duration_ms"] = json!(181000);
+    source["acquisition_duration_ms"] = json!(181_000);
     assert_eq!(
         qualify(&serde_json::to_vec(&source).unwrap(), &request).unwrap()["disposition"],
         "NOT_OBSERVABLE"

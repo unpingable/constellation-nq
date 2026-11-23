@@ -109,7 +109,9 @@ impl Default for RetentionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationRouteConfig {
+    /// Local route reference used by a notification proposal.
     pub reference: String,
+    /// Delivery protocol for the route.
     pub transport: NotificationTransportKind,
     /// Environment variable name holding an HTTPS endpoint at dispatch time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,8 +123,10 @@ pub struct NotificationRouteConfig {
     /// Descriptor-validated local inbox root for the `local_file` transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_inbox_directory: Option<PathBuf>,
+    /// Maximum duration of one dispatch in milliseconds.
     #[serde(default = "default_notification_timeout_ms")]
     pub timeout_ms: u64,
+    /// Maximum retained response size in bytes.
     #[serde(default = "default_notification_response_bytes")]
     pub max_response_bytes: usize,
     /// Optional canonical Nightshift replay required for owner-minted attention.
@@ -134,10 +138,15 @@ pub struct NotificationRouteConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NightshiftAttentionReplayConfig {
+    /// Absolute path to the replay executable.
     pub executable: PathBuf,
+    /// Expected digest of the executable bytes.
     pub executable_sha256: String,
+    /// Absolute location of the admitted Nightshift store.
     pub store_locator: PathBuf,
+    /// Exact attention policy digest approved for replay.
     pub approved_policy_digest: String,
+    /// Local account used to execute the replay.
     pub execution_account: String,
 }
 
@@ -145,8 +154,11 @@ pub struct NightshiftAttentionReplayConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationTransportKind {
+    /// Slack incoming webhook.
     Slack,
+    /// Discord incoming webhook.
     Discord,
+    /// Descriptor-validated local inbox file delivery.
     LocalFile,
     /// `PagerDuty` Events API v2 with a fixed endpoint and an environment routing key.
     #[serde(rename = "pagerduty")]
@@ -578,7 +590,7 @@ impl NqConfig {
                             "is required for a local_file route",
                         )
                     })?;
-                    require_absolute(&format!("{base}.local_inbox_directory"), inbox)?;
+                    require_absolute(format!("{base}.local_inbox_directory"), inbox)?;
                 }
             }
             if !(100..=60_000).contains(&route.timeout_ms) {
@@ -595,11 +607,11 @@ impl NqConfig {
             }
             if let Some(replay) = &route.nightshift_attention_replay {
                 require_absolute(
-                    &format!("{base}.nightshift_attention_replay.executable"),
+                    format!("{base}.nightshift_attention_replay.executable"),
                     &replay.executable,
                 )?;
                 require_absolute(
-                    &format!("{base}.nightshift_attention_replay.store_locator"),
+                    format!("{base}.nightshift_attention_replay.store_locator"),
                     &replay.store_locator,
                 )?;
                 for (field, value) in [
@@ -1082,7 +1094,7 @@ version = 1
         );
         let config = NqConfig::from_toml(&text).expect("retention overrides");
         assert_eq!(config.retention.horizon_seconds, 86400);
-        assert_eq!(config.retention.byte_ceiling, Some(536870912));
+        assert_eq!(config.retention.byte_ceiling, Some(536_870_912));
         let zero = text.replace("horizon_seconds = 86400", "horizon_seconds = 0");
         assert!(NqConfig::from_toml(&zero).is_err());
         let unknown = format!("{text}\nunknown_retention_option = true");

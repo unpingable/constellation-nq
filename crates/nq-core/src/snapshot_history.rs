@@ -3,9 +3,13 @@ use nq_protocol::{Sha256Digest, semantic_digest};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+/// Scoped local evidence of one observed source snapshot.
 pub struct SnapshotContext {
+    /// Digest of the configured local snapshot history scope.
     pub history_scope: Sha256Digest,
+    /// Digest identifying the source snapshot coordinates.
     pub snapshot_key: Sha256Digest,
+    /// Digest of the retained source facts at those coordinates.
     pub core_digest: Sha256Digest,
 }
 pub(crate) fn record(

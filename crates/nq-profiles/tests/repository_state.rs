@@ -1,3 +1,5 @@
+//! Exercise exact historical Git-status observations and replay.
+
 use nq_profiles::repository_state::*;
 use nq_protocol::sha256_bytes;
 

@@ -66,6 +66,11 @@ struct ObservationShape {
     facts: Value,
 }
 
+/// Computes the canonical semantic digest of a queue-contract document.
+///
+/// # Errors
+///
+/// Returns an error when the document cannot be canonicalized.
 pub fn digest(value: &Value) -> Result<String, String> {
     semantic_digest(value)
         .map(|v| v.to_string())
@@ -81,11 +86,11 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
 }
 
 fn evaluate(profile: &Value, facts: &Value) -> Result<bool, String> {
-    fn compare(fact: &str, kind: &str, value: Value, comparator: &str) -> Value {
+    fn compare(fact: &str, kind: &str, value: &Value, comparator: &str) -> Value {
         json!({"operator":"compare","fact":fact,"comparator":comparator,"value":{"type":kind,"value":value}})
     }
     let access_schema = json!([{"path":"exists","type":"bool"},{"path":"readable","type":"bool"},{"path":"write_transaction_available","type":"bool"}]);
-    let access = json!({"operator":"all","clauses":[compare("exists","bool",json!(true),"eq"),compare("readable","bool",json!(true),"eq"),compare("write_transaction_available","bool",json!(true),"eq")]});
+    let access = json!({"operator":"all","clauses":[compare("exists","bool",&json!(true),"eq"),compare("readable","bool",&json!(true),"eq"),compare("write_transaction_available","bool",&json!(true),"eq")]});
     if profile["input_schema"] == access_schema && profile["predicate"] == access {
         let a = facts["exists"].as_bool().ok_or("indeterminate: exists")?;
         let b = facts["readable"]
@@ -97,7 +102,7 @@ fn evaluate(profile: &Value, facts: &Value) -> Result<bool, String> {
         return Ok(a && b && c);
     }
     let continuity_schema = json!([{"path":"quick_check","type":"string"},{"path":"write_transaction_acquired","type":"bool"}]);
-    let continuity = json!({"operator":"all","clauses":[compare("quick_check","string",json!("ok"),"eq"),compare("write_transaction_acquired","bool",json!(true),"eq")]});
+    let continuity = json!({"operator":"all","clauses":[compare("quick_check","string",&json!("ok"),"eq"),compare("write_transaction_acquired","bool",&json!(true),"eq")]});
     if profile["input_schema"] == continuity_schema && profile["predicate"] == continuity {
         let a = facts["quick_check"]
             .as_str()
@@ -108,11 +113,11 @@ fn evaluate(profile: &Value, facts: &Value) -> Result<bool, String> {
         return Ok(a == "ok" && b);
     }
     for (field, floor) in [
-        ("free_bytes", 15032385536_u64),
-        ("freelist_count", 5000000_u64),
+        ("free_bytes", 15_032_385_536_u64),
+        ("freelist_count", 5_000_000_u64),
     ] {
         if profile["input_schema"] == json!([{"path":field,"type":"u64"}])
-            && profile["predicate"] == compare(field, "u64", json!(floor), "ge")
+            && profile["predicate"] == compare(field, "u64", &json!(floor), "ge")
         {
             return facts[field]
                 .as_u64()
@@ -158,6 +163,12 @@ fn profile<'a>(catalog: &'a Value, project: &str, concern: &str) -> Result<&'a V
     Ok(p)
 }
 
+/// Admits one exact concern binding from the fixed Monitor inventory and catalog.
+///
+/// # Errors
+///
+/// Returns an error for invalid, ambiguous, or unsupported inputs, a digest
+/// mismatch, or a receipt that cannot be canonicalized.
 pub fn admit(
     inventory: &Value,
     catalog: &Value,
@@ -270,6 +281,11 @@ pub fn admit(
     Ok(receipt)
 }
 
+/// Recomputes admission and compares it with the exact retained receipt.
+///
+/// # Errors
+///
+/// Returns an error when the receipt or the admission inputs cannot be verified.
 pub fn replay(receipt: &Value, inventory: &Value, catalog: &Value) -> Result<bool, String> {
     Ok(admit(
         inventory,
@@ -280,6 +296,12 @@ pub fn replay(receipt: &Value, inventory: &Value, catalog: &Value) -> Result<boo
     )? == *receipt)
 }
 
+/// Evaluates supporting facts against the exact replayed admission profile.
+///
+/// # Errors
+///
+/// Returns an error for a mismatched or unestablished primary admission,
+/// unsupported or unavailable facts, or a result that cannot be canonicalized.
 pub fn support(
     receipt: &Value,
     inventory: &Value,

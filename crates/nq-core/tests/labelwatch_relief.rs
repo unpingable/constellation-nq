@@ -1,7 +1,9 @@
+//! Exercise held and post-release observation contracts.
+
 use nq_core::labelwatch_relief::{Request, qualify, replay};
 use serde_json::{Value, json};
 
-fn fixture() -> (Value, Request) {
+pub(crate) fn fixture() -> (Value, Request) {
     let file = json!({"device":1,"inode":2,"bytes":4096,"uid":1000,"gid":1000,"mode":384,"sha256":"a".repeat(64)});
     let writers = json!({"main":{"active":true,"pid":10,"start_ticks":1},"discovery":{"active":true,"pid":11,"start_ticks":2}});
     let s = json!({"schema":"labelwatch.sqlite-relief-observation/v1","source_owner":"Labelwatch read-only observer",
@@ -9,7 +11,7 @@ fn fixture() -> (Value, Request) {
         "application_revision":"a".repeat(40),"started_at":"2026-09-08T00:00:00Z","completed_at":"2026-09-08T00:00:01Z",
         "database":{"state":"OBSERVED","value":{"identity":file,"verification_sha256":"b".repeat(64),
             "matches_declared_cut":true,"application_schema":23,"integrity":"ok","progress_meta_sha256":"c".repeat(64)}},
-        "filesystem":{"state":"OBSERVED","value":{"device":1,"free_bytes":100000}},
+        "filesystem":{"state":"OBSERVED","value":{"device":1,"free_bytes":100_000}},
         "original_presence":{"state":"OBSERVED","value":{"present":true,"identity":file}},
         "write_hold":{"state":"OBSERVED","value":true},"writers":{"state":"OBSERVED","value":writers},
         "unknowns":[],"limitations":["explicitly labeled policy fixture, not an actual observation"]});

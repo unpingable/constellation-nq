@@ -156,7 +156,7 @@ pub fn resolve_policy(
     if horizon_seconds == 0 {
         return Err(refusal("retention horizon must be positive"));
     }
-    let fifth = observed.total_bytes / 5 + u64::from(observed.total_bytes % 5 != 0);
+    let fifth = observed.total_bytes.div_ceil(5);
     Ok(CapacityPolicy {
         horizon_seconds,
         byte_ceiling,
@@ -164,6 +164,46 @@ pub fn resolve_policy(
         reserve_is_automatic: reserve_bytes.is_none(),
         auxiliary_bytes: auxiliary_bytes.unwrap_or(64 * 1024 * 1024),
     })
+}
+
+fn aggregate_ceiling(
+    policy: &CapacityPolicy,
+    observed: &CapacityObservation,
+) -> Result<u64, StoreError> {
+    if policy.reserve_is_automatic
+        && policy.reserve_bytes
+            != resolve_policy(
+                policy.horizon_seconds,
+                policy.byte_ceiling,
+                None,
+                Some(policy.auxiliary_bytes),
+                observed,
+            )?
+            .reserve_bytes
+    {
+        return Err(refusal(
+            "automatic reserve differs from admission observation",
+        ));
+    }
+    if observed.available_inodes < 8 {
+        return Err(refusal("insufficient free inodes"));
+    }
+    let capacity = add(observed.available_bytes, observed.occupied_bytes)?
+        .checked_sub(policy.reserve_bytes)
+        .ok_or_else(|| refusal("filesystem reserve unavailable"))?;
+    let automatic = add(
+        observed.occupied_bytes,
+        observed
+            .available_bytes
+            .checked_sub(policy.reserve_bytes)
+            .ok_or_else(|| refusal("filesystem reserve unavailable"))?
+            / 2,
+    )?;
+    let ceiling = policy.byte_ceiling.unwrap_or(automatic);
+    if ceiling > capacity {
+        return Err(refusal("requested ceiling exceeds capacity minus reserve"));
+    }
+    Ok(ceiling)
 }
 
 /// Versioned, serializable conservative operating envelope.
@@ -202,39 +242,7 @@ impl OperatingEnvelope {
         {
             return Err(refusal("invalid horizon or SQLite page size"));
         }
-        if policy.reserve_is_automatic
-            && policy.reserve_bytes
-                != resolve_policy(
-                    policy.horizon_seconds,
-                    policy.byte_ceiling,
-                    None,
-                    Some(policy.auxiliary_bytes),
-                    &observed,
-                )?
-                .reserve_bytes
-        {
-            return Err(refusal(
-                "automatic reserve differs from admission observation",
-            ));
-        }
-        if observed.available_inodes < 8 {
-            return Err(refusal("insufficient free inodes"));
-        }
-        let capacity = add(observed.available_bytes, observed.occupied_bytes)?
-            .checked_sub(policy.reserve_bytes)
-            .ok_or_else(|| refusal("filesystem reserve unavailable"))?;
-        let automatic = add(
-            observed.occupied_bytes,
-            observed
-                .available_bytes
-                .checked_sub(policy.reserve_bytes)
-                .ok_or_else(|| refusal("filesystem reserve unavailable"))?
-                / 2,
-        )?;
-        let aggregate_bytes = policy.byte_ceiling.unwrap_or(automatic);
-        if aggregate_bytes > capacity {
-            return Err(refusal("requested ceiling exceeds capacity minus reserve"));
-        }
+        let aggregate_bytes = aggregate_ceiling(&policy, &observed)?;
         let frame_bytes = add(page_size, 24)?;
         let padding_frames = (MAX_SQLITE_SECTOR_BYTES - 1).div_ceil(frame_bytes);
         let padding_bytes = padding_frames
@@ -353,8 +361,7 @@ impl OperatingEnvelope {
             if let Ok(metadata) = std::fs::metadata(candidate) {
                 let cap = match index {
                     0 => self.main_bytes,
-                    1 => self.wal_bytes,
-                    2 => shm_allowance(wal_frame_ceiling(self)?)?,
+                    2 => shm_bound,
                     _ => self.wal_bytes,
                 };
                 if metadata.len() > cap {
@@ -503,7 +510,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(requested.horizon_seconds, 604800);
+        assert_eq!(requested.horizon_seconds, 604_800);
     }
     #[test]
     fn bound_reserves_full_database_and_full_wal() {
@@ -1304,12 +1311,12 @@ fn operation_guard_with_timeout(
     timeout: std::time::Duration,
 ) -> Result<OperationGuard, StoreError> {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(envelope_fault(
-                "database requires an unaliased regular pathname",
-            ));
-        }
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && (!metadata.is_file() || metadata.nlink() != 1)
+    {
+        return Err(envelope_fault(
+            "database requires an unaliased regular pathname",
+        ));
     }
     let lock = capacity_lock_path(path)?;
     let deadline = std::time::Instant::now() + timeout;

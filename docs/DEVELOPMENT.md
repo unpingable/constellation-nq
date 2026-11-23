@@ -8,6 +8,13 @@ cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+Formatting and documentation edits in `nq-profiles/src` or `nq-protocol/src`
+rotate the compiled evaluator source digest and every `profile_semantic_id`.
+Record the previous and candidate identities during qualification. Before
+deploying a rotated build, use the existing [historical binary and schema
+upgrade procedure](OPERATIONS.md#historical-binary-and-schema-upgrade) to
+keep the producing binaries and retained evidence together.
+
 Helper wire fixtures and JSON Schemas live in `protocol/`. Authority-free
 system-cut schemas and fixtures live separately in `system-contract/`; the
 Rust compiler additionally resolves every publishable observation obligation

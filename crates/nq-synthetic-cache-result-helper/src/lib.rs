@@ -566,37 +566,7 @@ impl ResultSource for SystemResultSource {
 }
 
 fn read_result_scope(scope: &ResultScope) -> Result<ResultAcquisition, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&scope.executor_record)
-        .map_err(|e| format!("executor record unavailable: {e}"))?;
-    if !file
-        .metadata()
-        .map_err(|e| format!("executor record metadata unavailable: {e}"))?
-        .file_type()
-        .is_file()
-    {
-        return Err("executor record is not a regular file".into());
-    }
-    let mut bytes = Vec::with_capacity(MAX_RECORD_BYTES.min(8192));
-    file.take((MAX_RECORD_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("executor record unavailable: {e}"))?;
-    if bytes.len() > MAX_RECORD_BYTES {
-        return Err("executor record exceeds 65536 bytes".into());
-    }
-    let record: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("executor record invalid: {e}"))?;
-    if serde_json::to_vec(&record).map_err(|e| e.to_string())? != bytes {
-        return Err("executor record is not exact canonical JSON".into());
-    }
-    if record.get("evidence_schema").and_then(Value::as_str)
-        != Some("maude.local-compose.executor-evidence/v1")
-        || record.get("outcome").and_then(Value::as_str) != Some("success")
-    {
-        return Err("executor record schema or outcome differs".into());
-    }
+    let record = read_executor_record(&scope.executor_record)?;
     let dispatch = record
         .get("dispatch")
         .and_then(Value::as_object)
@@ -611,11 +581,6 @@ fn read_result_scope(scope: &ResultScope) -> Result<ResultAcquisition, String> {
     conn.execute_batch("PRAGMA query_only=ON; BEGIN;")
         .map_err(|e| e.to_string())?;
     let row=conn.query_row("SELECT attempt,executor_marker,subject,scope,work,work_schema,executor_plan,executor_program_digest,settlement,receipt,outcome FROM governed_loop_attempt WHERE attempt=?1",[&scope.attempt],|r|Ok(DocketRow{attempt:r.get(0)?,executor_marker:r.get(1)?,subject:r.get(2)?,scope:r.get(3)?,work:r.get(4)?,work_schema:r.get(5)?,executor_plan:r.get(6)?,executor_program_digest:r.get(7)?,settlement:r.get(8)?,receipt:r.get(9)?,outcome:r.get(10)?})).map_err(|e|format!("settled Docket attempt unavailable: {e}"))?;
-    fn field<'a>(o: &'a serde_json::Map<String, Value>, n: &str) -> Result<&'a str, String> {
-        o.get(n)
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{n} absent"))
-    }
     if row.attempt != scope.attempt
         || row.executor_marker != scope.marker
         || row.subject != scope.subject
@@ -695,6 +660,47 @@ fn read_result_scope(scope: &ResultScope) -> Result<ResultAcquisition, String> {
     })
 }
 
+fn read_executor_record(executor_record: &str) -> Result<Value, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(executor_record)
+        .map_err(|e| format!("executor record unavailable: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("executor record metadata unavailable: {e}"))?
+        .file_type()
+        .is_file()
+    {
+        return Err("executor record is not a regular file".into());
+    }
+    let mut bytes = Vec::with_capacity(MAX_RECORD_BYTES.min(8192));
+    file.take((MAX_RECORD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("executor record unavailable: {e}"))?;
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err("executor record exceeds 65536 bytes".into());
+    }
+    let record: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("executor record invalid: {e}"))?;
+    if serde_json::to_vec(&record).map_err(|e| e.to_string())? != bytes {
+        return Err("executor record is not exact canonical JSON".into());
+    }
+    if record.get("evidence_schema").and_then(Value::as_str)
+        != Some("maude.local-compose.executor-evidence/v1")
+        || record.get("outcome").and_then(Value::as_str) != Some("success")
+    {
+        return Err("executor record schema or outcome differs".into());
+    }
+    Ok(record)
+}
+
+fn field<'a>(o: &'a serde_json::Map<String, Value>, n: &str) -> Result<&'a str, String> {
+    o.get(n)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{n} absent"))
+}
+
 fn cache_row(v: &Value) -> Result<Value, String> {
     Ok(
         json!({"cache":v.get("cache").and_then(Value::as_str).ok_or("cache absent")?,"cache_node":v.get("cache_node").and_then(Value::as_str).ok_or("cache node absent")?,"origin_count":v.get("origin_count").and_then(Value::as_str).ok_or("origin count absent")?,"status":v.get("status").and_then(Value::as_u64).ok_or("status absent")?}),
@@ -735,7 +741,7 @@ mod tests {
                 "restored_nodes":["cache-a","cache-b"]
             },
             "evidence_schema":"maude.local-compose.executor-evidence/v1",
-            "observed_at_unix_ms":1789128000000_i64,
+            "observed_at_unix_ms":1_789_128_000_000_i64,
             "outcome":"success"
         });
         let preimage = serde_json::to_vec(&record).expect("canonical fixture");

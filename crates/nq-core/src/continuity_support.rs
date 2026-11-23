@@ -4,29 +4,48 @@ use nq_protocol::{Sha256Digest, semantic_digest, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Schema for a compiled Continuity memory support receipt.
 pub const SCHEMA: &str = "nq.continuity-memory-support/v1";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+/// Exact source custody and consumer scope configured independently of the export.
 pub struct ContinuityBinding {
+    /// Enrolled Continuity store identifier.
     pub store_id: String,
+    /// Enrolled Continuity memory identifier.
     pub memory_id: String,
+    /// Enrolled scope of the memory.
     pub scope: String,
+    /// Digest of the subject the consumer will correlate.
     pub subject_digest: Sha256Digest,
+    /// Enrolled read-only consumer profile.
     pub principal: String,
+    /// Enrolled reliance purpose.
     pub purpose: String,
+    /// Digest of the exact source export bytes.
     pub raw_source_digest: Sha256Digest,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+/// Replayable factual projection of a Continuity reliance export.
 pub struct ContinuitySupport {
+    /// Receipt schema identifier.
     pub schema: String,
+    /// Canonical digest of the receipt without this field.
     pub receipt_id: Sha256Digest,
+    /// Enrolled source custody and consumer scope.
     pub binding: ContinuityBinding,
+    /// Qualified claim identifier.
     pub claim: String,
+    /// Projected eligibility or indeterminacy.
     pub disposition: String,
+    /// Evaluation time recorded by Continuity.
     pub evaluation_time: String,
+    /// Reason code carried by the source reliance verdict.
     pub source_code: String,
+    /// Exact UTF-8 bytes of the retained source export.
     pub source_record_utf8: String,
+    /// Limits on reliance established by this projection.
     pub limitations: Vec<String>,
     /// Conditional testimony about this configured local intake history only.
     #[serde(default)]
@@ -66,7 +85,10 @@ fn snapshot_identity(raw: &[u8]) -> Result<(Sha256Digest, Sha256Digest), String>
 
 fn seal(receipt: &mut ContinuitySupport) -> Result<(), String> {
     let mut value = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
-    value.as_object_mut().unwrap().remove("receipt_id");
+    value
+        .as_object_mut()
+        .ok_or("continuity receipt is not an object")?
+        .remove("receipt_id");
     receipt.receipt_id = semantic_digest(&value).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -74,6 +96,11 @@ fn seal(receipt: &mut ContinuitySupport) -> Result<(), String> {
 /// Bounded append-only intake guard, not authentication or global history.
 /// The configured directory, immutable records and filesystem durability are
 /// trusted custody. Deleting/resetting it invalidates its continuity claim.
+///
+/// # Errors
+///
+/// Returns an error for rejected source evidence, a conflicting snapshot, or a
+/// failure to record or seal the local history context.
 pub fn qualify_with_history(
     raw: &[u8],
     binding: &ContinuityBinding,
@@ -106,6 +133,11 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
 
 /// Exact source-byte qualification under an externally owned source binding.
 /// The binding is configuration, not authentication inferred from a self-hash.
+///
+/// # Errors
+///
+/// Returns an error for invalid source custody, schema, or reliance testimony,
+/// or if the receipt cannot be sealed.
 pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupport, String> {
     if raw.len() > 2 * 1024 * 1024 || sha256_bytes(raw) != binding.raw_source_digest {
         return Err("source custody digest/size mismatch".into());
@@ -128,8 +160,30 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
     }
     let v: Value =
         nq_protocol::decode_json_document(raw, 2 * 1024 * 1024).map_err(|e| e.to_string())?;
+    verify_export_shape(&v)?;
+    verify_export_values(&v, binding)?;
+    let at = text(&v, "evaluation_time")?;
+    chrono::DateTime::parse_from_rfc3339(at).map_err(|e| e.to_string())?;
+    let (code, disposition, limitations) = project_reliance(&v)?;
+    let mut receipt = ContinuitySupport {
+        schema: SCHEMA.into(),
+        receipt_id: sha256_bytes(b"pending"),
+        binding: binding.clone(),
+        claim: "continuity_rely_eligible".into(),
+        disposition: disposition.into(),
+        evaluation_time: at.into(),
+        source_code: code.into(),
+        source_record_utf8: String::from_utf8(raw.to_vec()).map_err(|e| e.to_string())?,
+        limitations,
+        snapshot_context: None,
+    };
+    seal(&mut receipt)?;
+    Ok(receipt)
+}
+
+fn verify_export_shape(v: &Value) -> Result<(), String> {
     fields(
-        &v,
+        v,
         &[
             "schema",
             "export_id",
@@ -191,10 +245,14 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
         ],
     )?;
     fields(&v["history"], &["event_count", "receipt_count"])?;
+    Ok(())
+}
+
+fn verify_export_values(v: &Value, binding: &ContinuityBinding) -> Result<(), String> {
     // This compiled profile accepts the complete emitted v0 wire form, not
     // partially populated source model inputs. Nullable source facts remain null.
     for (object, keys) in [
-        (&v, &["supersedes", "revoked_by"][..]),
+        (v, &["supersedes", "revoked_by"][..]),
         (&v["source"], &["scope_kind"][..]),
         (&v["source"]["exporter"], &["repo", "commit"][..]),
         (
@@ -228,7 +286,7 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
         v["history"][key].as_u64().ok_or("invalid history count")?;
     }
     for key in ["exported_at", "evaluation_time"] {
-        chrono::DateTime::parse_from_rfc3339(text(&v, key)?).map_err(|e| e.to_string())?;
+        chrono::DateTime::parse_from_rfc3339(text(v, key)?).map_err(|e| e.to_string())?;
     }
     for key in [
         "created_at",
@@ -253,7 +311,7 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
             return Err("source claim/limitation missing".into());
         }
     }
-    if !["observed", "committed", "revoked"].contains(&text(&v, "status")?) {
+    if !["observed", "committed", "revoked"].contains(&text(v, "status")?) {
         return Err("unknown source lifecycle status".into());
     }
     let classes = ["none", "retrieve_only", "advisory", "actionable"];
@@ -266,7 +324,7 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
         .position(|s| Some(*s) == v["effective_reliance"].as_str())
         .ok_or("unknown effective reliance")?;
     // Source-owned tier ceiling, pinned to Continuity aed09d3 api/models.py.
-    let cap = match text(&v, "authoring_tier")? {
+    let cap = match text(v, "authoring_tier")? {
         "revoked" => 0,
         "provenance_unknown" => 1,
         "agent_authored" | "runtime_authored" => 2,
@@ -287,10 +345,12 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
         return Err("source store/memory/scope mismatch".into());
     }
     for field in ["export_id", "content_hash"] {
-        Sha256Digest::parse(text(&v, field)?).map_err(|e| e.to_string())?;
+        Sha256Digest::parse(text(v, field)?).map_err(|e| e.to_string())?;
     }
-    let at = text(&v, "evaluation_time")?;
-    chrono::DateTime::parse_from_rfc3339(at).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn project_reliance(v: &Value) -> Result<(&str, &'static str, Vec<String>), String> {
     let ok = v["rely"]["rely_ok"]
         .as_bool()
         .ok_or("source rely_ok missing")?;
@@ -342,7 +402,7 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
         );
     }
     for k in ["authoring_tier", "reliance_class", "effective_reliance"] {
-        limitations.push(format!("source {k}: {}", text(&v, k)?));
+        limitations.push(format!("source {k}: {}", text(v, k)?));
     }
     let missing = if code == "hard_premise_unavailable" {
         let bad = v["rely"]["details"]["bad_premises"]
@@ -371,24 +431,15 @@ pub fn qualify(raw: &[u8], binding: &ContinuityBinding) -> Result<ContinuitySupp
     } else {
         "not_eligible"
     };
-    let mut receipt = ContinuitySupport {
-        schema: SCHEMA.into(),
-        receipt_id: sha256_bytes(b"pending"),
-        binding: binding.clone(),
-        claim: "continuity_rely_eligible".into(),
-        disposition: disposition.into(),
-        evaluation_time: at.into(),
-        source_code: code.into(),
-        source_record_utf8: String::from_utf8(raw.to_vec()).map_err(|e| e.to_string())?,
-        limitations,
-        snapshot_context: None,
-    };
-    let mut value = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
-    value.as_object_mut().unwrap().remove("receipt_id");
-    receipt.receipt_id = semantic_digest(&value).map_err(|e| e.to_string())?;
-    Ok(receipt)
+    Ok((code, disposition, limitations))
 }
 
+/// Recomputes a Continuity support receipt from the retained source.
+///
+/// # Errors
+///
+/// Returns an error for a source qualification failure or if the receipt or
+/// its snapshot context differs from the recomputed values.
 pub fn replay(receipt: &ContinuitySupport) -> Result<(), String> {
     let mut expected = qualify(receipt.source_record_utf8.as_bytes(), &receipt.binding)?;
     if let Some(context) = &receipt.snapshot_context {

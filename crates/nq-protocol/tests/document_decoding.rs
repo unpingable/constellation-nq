@@ -1,3 +1,5 @@
+//! Exercise strict bounded JSON document decoding.
+
 use nq_protocol::decode_json_document;
 use serde_json::{Value, json};
 
