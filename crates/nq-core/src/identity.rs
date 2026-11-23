@@ -53,6 +53,12 @@ pub const MAX_RESIDENT_LAUNCH_BYTES: u64 = 512 * 1024 * 1024;
 /// Every production helper launch uses this boundary.
 static DESCRIPTOR_LAUNCH: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RETAINED_VERIFICATION_DELAY: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Process-wide logical-byte custody for retained launch snapshots.
 static RESIDENT_LAUNCH_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -574,16 +580,31 @@ impl VerifiedLaunch {
     /// Spawn through the retained descriptors after applying caller-owned
     /// stdio, environment, and process-group settings.
     pub(crate) fn spawn(&self, configure: impl FnOnce(&mut Command)) -> io::Result<Child> {
+        self.spawn_if(configure, || true)
+            .map(|child| child.expect("unconditional spawn cannot be skipped"))
+    }
+
+    /// Verify the retained launch before sampling the primary dispatch gate.
+    /// A closed gate returns `Ok(None)` without starting the primary child.
+    pub(crate) fn spawn_if(
+        &self,
+        configure: impl FnOnce(&mut Command),
+        dispatch_allowed: impl FnOnce() -> bool,
+    ) -> io::Result<Option<Child>> {
         self.verify_retained().map_err(identity_io)?;
         let mut command = Command::new(&self.executable);
         command.args(&self.argv);
         configure(&mut command);
 
         let descriptors = self.inherited_descriptors();
-        spawn_with_inherited_descriptors(&mut command, &descriptors)
+        spawn_with_inherited_descriptors_if(&mut command, &descriptors, dispatch_allowed)
     }
 
     fn verify_retained(&self) -> Result<(), IdentityError> {
+        #[cfg(test)]
+        if let Some(delay) = RETAINED_VERIFICATION_DELAY.take() {
+            std::thread::sleep(delay);
+        }
         for artifact in &self.retained {
             artifact.verify()?;
         }
@@ -682,16 +703,30 @@ pub(crate) fn spawn_with_inherited_descriptors(
     command: &mut Command,
     descriptors: &[RawFd],
 ) -> io::Result<Child> {
+    spawn_with_inherited_descriptors_if(command, descriptors, || true)
+        .map(|child| child.expect("unconditional spawn cannot be skipped"))
+}
+
+fn spawn_with_inherited_descriptors_if(
+    command: &mut Command,
+    descriptors: &[RawFd],
+    dispatch_allowed: impl FnOnce() -> bool,
+) -> io::Result<Option<Child>> {
     let _guard = DESCRIPTOR_LAUNCH
         .lock()
         .map_err(|_| io::Error::other("descriptor launch lock is poisoned"))?;
     let original_flags = make_inheritable(descriptors)?;
-    let spawned = command.spawn();
+    // Include time spent waiting for the launch lock and preparing descriptors.
+    let spawned = if dispatch_allowed() {
+        command.spawn().map(Some)
+    } else {
+        Ok(None)
+    };
     let restored = restore_descriptor_flags(descriptors, &original_flags);
     match (spawned, restored) {
         (Ok(child), Ok(())) => Ok(child),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(mut child), Err(error)) => {
+        (Err(error), Ok(())) | (Ok(None), Err(error)) => Err(error),
+        (Ok(Some(mut child)), Err(error)) => {
             let _ = child.kill();
             let _ = child.wait();
             Err(error)

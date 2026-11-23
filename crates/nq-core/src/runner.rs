@@ -77,7 +77,8 @@ pub enum AcquisitionOutcome {
         /// Pipe write error.
         message: String,
     },
-    /// Deadline expired and the process group was terminated and reaped.
+    /// Request budget expired before primary dispatch or during supervision.
+    /// The runner terminates and reaps any spawned helper process group.
     Timeout,
     /// A persistent-carrier deadline expired in a named exchange phase.
     ExchangeTimeout {
@@ -140,6 +141,7 @@ pub struct StdioRunner;
 impl StdioRunner {
     /// Execute exactly one request. `request_json` must be a JSON document
     /// without framing bytes; the runner appends exactly one LF.
+    /// Initial launch qualification occurs before the request budget starts.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn run(
@@ -159,6 +161,8 @@ impl StdioRunner {
     ///
     /// Pathnames are not consulted for executable, interpreter, script, or
     /// existing path-like fixed-argument bytes.
+    /// The budget includes retained verification. The final pre-dispatch
+    /// check and the supervision loop use the same budget.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn run_verified(
@@ -194,8 +198,18 @@ impl StdioRunner {
     ) -> RunCapture {
         let started_at = Utc::now();
         let started = Instant::now();
-        let mut child = match spawn(launch, limits) {
-            Ok(child) => child,
+        let mut child = match spawn(launch, limits, || started.elapsed() < deadline) {
+            Ok(Some(child)) => child,
+            Ok(None) => {
+                return capture(
+                    started_at,
+                    started,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    AcquisitionOutcome::Timeout,
+                );
+            }
             Err(error) => {
                 return capture(
                     started_at,
@@ -327,28 +341,35 @@ impl StdioRunner {
     }
 }
 
-fn spawn(launch: &VerifiedLaunch, limits: &ResourceLimits) -> io::Result<Child> {
+fn spawn(
+    launch: &VerifiedLaunch,
+    limits: &ResourceLimits,
+    dispatch_allowed: impl FnOnce() -> bool,
+) -> io::Result<Option<Child>> {
     let config = launch.command();
-    launch.spawn(|command| {
-        command
-            .current_dir(launch.working_directory())
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .env("LANG", "C.UTF-8")
-            .env("LC_ALL", "C.UTF-8")
-            .env("TZ", "UTC")
-            .env("HOME", "/nonexistent")
-            .envs(&config.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        isolate_command_with_limits(
-            command,
-            launch.execution_account(),
-            limits.isolation_limits(),
-        );
-    })
+    launch.spawn_if(
+        |command| {
+            command
+                .current_dir(launch.working_directory())
+                .env_clear()
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .env("LANG", "C.UTF-8")
+                .env("LC_ALL", "C.UTF-8")
+                .env("TZ", "UTC")
+                .env("HOME", "/nonexistent")
+                .envs(&config.env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+            isolate_command_with_limits(
+                command,
+                launch.execution_account(),
+                limits.isolation_limits(),
+            );
+        },
+        dispatch_allowed,
+    )
 }
 
 fn failed_spawn_capture(message: String) -> RunCapture {
@@ -668,13 +689,47 @@ mod tests {
             return;
         }
         let result = StdioRunner.run(
-            &shell("read request; sleep 10"),
+            &shell("read request; printf '%d\\n' $$ >&2; exec /bin/sleep 10"),
             b"{}",
-            Duration::from_millis(25),
+            // Leave time for retained verification so this tests reaping a
+            // child that did start, as witnessed by its PID log.
+            Duration::from_secs(2),
             &limits(1024),
         );
+        assert_eq!(
+            result.outcome,
+            AcquisitionOutcome::Timeout,
+            "helper stderr: {:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pid: i32 = std::str::from_utf8(&result.stderr)
+            .expect("helper PID log is UTF-8")
+            .trim()
+            .parse()
+            .expect("helper ran and logged its PID before timing out");
+        assert_eq!(
+            signal::kill(Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH),
+            "timed-out helper leader must be reaped"
+        );
+    }
+
+    #[test]
+    fn expired_retained_verification_does_not_attempt_primary_spawn() {
+        let mut command = shell("exit 0");
+        // The verification probes have their own fixed environment. Only the
+        // primary command receives this value, so reaching its spawn call
+        // would report an invalid-input spawn error even on a loaded host.
+        command.env.insert("NQ_TEST".into(), "\0".into());
+        let launch = VerifiedLaunch::open(&command).expect("qualify stdio helper");
+        let budget = Duration::from_millis(20);
+        crate::identity::RETAINED_VERIFICATION_DELAY.set(Some(budget));
+
+        let result = StdioRunner.run_verified(&launch, b"{}", budget, &limits(1024));
+
         assert_eq!(result.outcome, AcquisitionOutcome::Timeout);
-        assert!(result.duration_ms < 1_000);
+        assert_eq!(result.exit_code, None);
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
     }
 
     #[test]
@@ -961,7 +1016,8 @@ mod tests {
         let capture = StdioRunner.run_verified(
             &launch,
             br#"{"request":true}"#,
-            Duration::from_secs(2),
+            // Exhaustion must not mask the working-directory refusal.
+            Duration::ZERO,
             &limits(1024),
         );
         assert!(
@@ -1033,7 +1089,7 @@ mod tests {
             executable: helper,
             args: vec![
                 "-c".into(),
-                "printf '%d\\n' $$ >&2; trap '' TERM; sleep 10".into(),
+                "printf '%d\\n' $$ >&2; trap '' TERM; exec /bin/sleep 10".into(),
             ],
             env: BTreeMap::new(),
             execution_account: account.configured,
@@ -1043,7 +1099,8 @@ mod tests {
         let timed_out = StdioRunner.run(
             &timeout_command,
             br#"{"request":true}"#,
-            Duration::from_millis(30),
+            // This case requires a child PID before exercising reaping.
+            Duration::from_secs(2),
             &limits(1024),
         );
         assert_eq!(timed_out.outcome, AcquisitionOutcome::Timeout);

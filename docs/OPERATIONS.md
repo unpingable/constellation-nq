@@ -417,6 +417,16 @@ This relies on the [Linux file-seal contract](https://man7.org/linux/man-pages/m
 Working-directory metadata and the mutable startup-runtime closure are still
 verified again before every spawn; no source-file or library check is waived.
 
+For a one-shot stdio request, the monotonic budget starts after initial launch
+qualification and before retained verification. After verification succeeds,
+NQ checks the remaining budget just before dispatching the primary helper, after
+acquiring the descriptor launch lock. If the budget is spent, the request returns
+`timeout` without a primary child. Verification errors still report the
+underlying refusal. Runtime discovery can run a separate, bounded loader probe
+during verification. The clock sample is a dispatch check rather than a strict
+wall-clock limit on return time. Synchronous verification, scheduling between
+the check and spawn, and supervising or reaping a child can extend the elapsed time.
+
 For native ELF startup, NQ first parses the exact retained executable, the
 known glibc loader, and the complete bounded `DT_NEEDED` graph without running
 the loader. Bare sonames resolve only through a fixed architecture-specific
