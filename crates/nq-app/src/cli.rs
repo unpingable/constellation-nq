@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use crate::notification;
@@ -24,7 +24,6 @@ use nq_store::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 
 /// Local-first NQ-ng operator CLI.
 #[derive(Debug, Parser)]
@@ -3343,10 +3342,63 @@ fn atomic_activate(validated_bytes: &[u8], destination: &Path) -> Result<()> {
         .parent()
         .context("destination must have a parent directory")?;
     fs::create_dir_all(parent)?;
-    let mut temporary = NamedTempFile::new_in(parent)?;
+    let previous = match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() => {
+            let existing = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(destination)
+                .context("cannot open active configuration to preserve permissions")?;
+            let opened = existing.metadata()?;
+            if !opened.is_file() || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
+            {
+                bail!("active configuration changed while reading metadata");
+            }
+            require_no_posix_acl(&existing)
+                .context("active configuration has an unsupported POSIX ACL")?;
+            Some(opened)
+        }
+        Ok(_) => bail!("active configuration must be one regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("cannot inspect active configuration metadata"),
+    };
+    // Keep the staged pathname private while changing the new file to the
+    // service's ownership and mode. Those permissions take effect at rename.
+    let staging = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(staging.path())?;
     temporary.write_all(validated_bytes)?;
+    if let Some(previous) = &previous {
+        let file = temporary.as_file();
+        let uid = previous.uid();
+        let gid = previous.gid();
+        let mode = previous.mode() & 0o7777;
+        // Applying group bits can enable named entries inherited from a
+        // directory's default ACL. The active file uses a mode-bit contract.
+        require_no_posix_acl(file).context("cannot preserve mode with an inherited staging ACL")?;
+        let created = file.metadata()?;
+        if (created.uid(), created.gid()) != (uid, gid) {
+            fchown(file, Some(uid), Some(gid))
+                .context("cannot preserve active configuration owner and group")?;
+        }
+        // Ownership changes can clear special mode bits. Set the mode last and
+        // verify it because the kernel can silently clear setgid on chmod.
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .context("cannot preserve active configuration permission bits")?;
+        let staged = file.metadata()?;
+        if (staged.uid(), staged.gid(), staged.mode() & 0o7777) != (uid, gid, mode) {
+            bail!("staged configuration metadata differs from active configuration");
+        }
+    }
     temporary.as_file_mut().sync_all()?;
-    temporary.persist(destination)?;
+    if previous.is_some() {
+        temporary.persist(destination)?;
+    } else {
+        temporary.persist_noclobber(destination)?;
+    }
     File::open(parent)?.sync_all()?;
     Ok(())
 }
@@ -4359,6 +4411,62 @@ helper_runtime_dir = "{}"
             config_fixture().as_bytes()
         );
         NqConfig::load(&active).expect("active config remains the validated document");
+    }
+
+    #[test]
+    fn config_activation_preserves_metadata_with_the_new_inode() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let active = directory.path().join("active.toml");
+        fs::write(&active, b"previous active bytes").expect("write active sentinel");
+        fs::set_permissions(&active, fs::Permissions::from_mode(0o640))
+            .expect("set service-readable active mode");
+        let mut old = File::open(&active).expect("open previous active file");
+        let before = old.metadata().expect("read previous active metadata");
+
+        atomic_activate(config_fixture().as_bytes(), &active).expect("activate validated bytes");
+
+        let after = fs::metadata(&active).expect("read installed metadata");
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.mode() & 0o7777, 0o640);
+        assert_eq!(fs::read(&active).unwrap(), config_fixture().as_bytes());
+        let mut previous = Vec::new();
+        old.read_to_end(&mut previous).unwrap();
+        assert_eq!(previous, b"previous active bytes");
+    }
+
+    #[test]
+    fn config_activation_creates_a_private_new_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let active = directory.path().join("active.toml");
+
+        atomic_activate(config_fixture().as_bytes(), &active).expect("create active config");
+
+        let installed = fs::metadata(&active).expect("read installed metadata");
+        assert_eq!(installed.uid(), nix::unistd::geteuid().as_raw());
+        assert_eq!(installed.mode() & 0o7777 & !0o600, 0);
+    }
+
+    #[test]
+    fn config_activation_refuses_nonregular_destinations_without_replacement() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let active = directory.path().join("active.toml");
+        let other = directory.path().join("existing.toml");
+        fs::write(&other, b"referent sentinel").unwrap();
+        std::os::unix::fs::symlink(&other, &active).unwrap();
+
+        atomic_activate(config_fixture().as_bytes(), &active)
+            .expect_err("an active symlink must not be replaced");
+        assert_eq!(fs::read_link(&active).unwrap(), other);
+        assert_eq!(fs::read(&other).unwrap(), b"referent sentinel");
+
+        fs::remove_file(&active).unwrap();
+        nix::unistd::mkfifo(&active, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        atomic_activate(config_fixture().as_bytes(), &active)
+            .expect_err("an active FIFO must not be opened or replaced");
+        use std::os::unix::fs::FileTypeExt;
+        assert!(fs::symlink_metadata(&active).unwrap().file_type().is_fifo());
     }
 
     #[test]

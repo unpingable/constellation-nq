@@ -675,23 +675,31 @@ silently converted to a Nightshift receipt.
 
 ## Apply configuration safely
 
-There is no daemon reload in this preview. Validate a root-owned candidate,
-stop scheduling, apply it atomically, restore the intended ownership (the
-atomic temporary is owned by the invoking operator), admit affected
-instances, and restart:
+This preview uses a stop/start cycle for configuration changes. Validate a
+root-owned candidate, stop scheduling, apply it atomically, check it as the
+service account, admit affected instances, and restart. Keep the configuration
+directory under operator control and serialize activation with other changes
+to the active file or its metadata.
 
 `config apply` accepts only a regular, final-non-symlink candidate of at most
 1 MiB. It retains the exact bytes it validates, refuses source mutation or
 path replacement observed before activation, and renames only those retained
 bytes into place. A pathname race cannot substitute a different document.
+An existing active destination must be a regular file readable by the applying
+operator. Its UID, GID, and permission bits are copied to the new inode before
+publication. If any of these attributes cannot be preserved, the active file
+stays in place. Use ordinary mode-bit access for the active configuration.
+Activation refuses an active ACL or an inherited staging ACL because applying
+group bits can change effective access under a named ACL. A fresh path uses
+the invoking UID, the directory's normal file group inheritance, and
+permission bits limited to `0600`. Use the package's initial installation
+command above to provision `root:nq` mode `0640` for a new service.
 
 ```sh
 sudo nq --config /etc/nq/nq.toml config check /tmp/nq.toml.candidate
 sudo nq --config /etc/nq/nq.toml config diff /tmp/nq.toml.candidate
 sudo systemctl stop nqd.service
 sudo nq --config /etc/nq/nq.toml config apply /tmp/nq.toml.candidate
-sudo chown root:nq /etc/nq/nq.toml
-sudo chmod 0640 /etc/nq/nq.toml
 sudo -u nq nq --config /etc/nq/nq.toml config check
 nq_helper_command --config /etc/nq/nq.toml watcher admit INSTANCE
 nq_helper_command --config /etc/nq/nq.toml doctor
