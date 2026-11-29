@@ -84,7 +84,12 @@ impl Store {
             store.validation = store
                 .inspect_open_validation(true, sidecar)
                 .map_err(E::from)?;
+            // The full Store pass proved all provider intakes in this pinned,
+            // query-only snapshot. Its callback can reuse that proof, including
+            // for exact intake lookups made during diagnostic validation.
+            store.validation.provider_intakes_validated_in_snapshot = true;
             let (value, semantic) = validate(&store)?;
+            store.validation.provider_intakes_validated_in_snapshot = false;
             let bounds = store.validation.open_frontier.as_ref().ok_or_else(|| {
                 E::from(StoreError::Invariant("full snapshot lacks bounds".into()))
             })?;
