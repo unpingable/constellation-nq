@@ -330,7 +330,10 @@ evaluation floor into the retired-lineage floors. It re-proves, by type and
 digest, exactly the candidates newly crossing the previous floors
 (evaluations, reports, provider intakes and status events beyond them, and
 the aged runs that are not existing islands) and derives the lineage floors
-from those evaluations only. Islands already below the previous floors are
+from those evaluations only. Only an expiry compacts an evaluation, and only
+at or below the floor it sets, so every batch, retiring or not, refuses a
+compact evaluation above the previous floor instead of folding it in
+unproven. Islands already below the previous floors are
 not re-proven by it: it neither changes them nor derives anything it writes
 from them, and corruption in one of them can only make the plan keep more
 rows, which is how it comes to retire nothing. A history mutation in such a

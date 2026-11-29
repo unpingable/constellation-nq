@@ -1114,7 +1114,8 @@ impl Store {
     /// transaction after the deletion plan is selected and before any row
     /// changes, with every candidate the plan may delete, compact or keep as
     /// an island, or, when the plan retires nothing, with the candidates
-    /// newly crossing the previous floors. When this handle verified or
+    /// newly crossing the previous floors (a compact evaluation above the
+    /// previous floor refuses the batch first). When this handle verified or
     /// recorded a watermark under the
     /// current retention boundary, the in-lock store checks are then scoped to
     /// the rows beyond the handle's validated frontier plus those candidates,
@@ -1573,7 +1574,8 @@ impl Store {
         // every evaluation at or below the floor is an island) deletes and
         // rewrites no history row; it moves the floors and folds the rows
         // newly crossing them into the retired-lineage floors. It re-proves
-        // exactly those newly crossing rows. Islands already below the
+        // exactly those newly crossing rows; a compact evaluation among them
+        // refuses the batch below. Islands already below the
         // previous floors are neither changed nor read for anything it
         // writes; they can only have kept more rows, never fewer (NQ #27:
         // with every run an island, re-proving them all made each such batch
@@ -1587,6 +1589,26 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        // Only an expiry compacts an evaluation, and only at or below the
+        // floor it sets, so a compact record above the previous floor was
+        // written out of band. The planned full evaluations, and so the
+        // crossing proof, do not include it, yet lineage folding would read
+        // it: refuse instead.
+        let compact_beyond: Option<i64> = tx
+            .query_row(
+                "SELECT evaluation_sequence FROM evaluation_runs
+                 WHERE evaluation_sequence>?1 AND source_expired<>0
+                 ORDER BY evaluation_sequence LIMIT 1",
+                [before.evaluation_floor],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sequence) = compact_beyond {
+            return Err(StoreError::Integrity(format!(
+                "evaluation {sequence} is a compact record above the retention floor {}",
+                before.evaluation_floor
+            )));
+        }
         if let Some(validate_candidates) = validate_candidates {
             let _candidate_timing = PhaseTiming::start("expiry.candidate_validation");
             let crossing = (!retires).then_some(&before);

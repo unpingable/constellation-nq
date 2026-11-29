@@ -9451,9 +9451,9 @@ pub const EXPIRY_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from
 /// certification does not cover (all of it when it has none) is validated in
 /// a read snapshot, and every candidate closure the deletion plan selects
 /// (deleted, compacted, or kept as an island; for a plan that retires
-/// nothing, the candidates newly crossing the previous floors) is fully
-/// typed- and digest-validated inside the guarded transaction before any row
-/// changes.
+/// nothing, the candidates newly crossing the previous floors, refusing any
+/// compact evaluation above the previous floor) is fully typed- and
+/// digest-validated inside the guarded transaction before any row changes.
 /// The certification relied on is one this handle verified at open or
 /// recorded itself; deletion selection never reads it. Covered rows that are
 /// not candidates are re-proven by `nq admin validate --full` and by every
@@ -22779,9 +22779,54 @@ sys.stdout.write("\n")
     /// floors. A substituted crossing evaluation refuses it.
     #[test]
     fn no_retirement_expiry_re_proves_rows_crossing_the_floors() {
+        let (control, before, after) = no_retirement_crossing_expiry("control", None);
+        let deleted = control.expect("an untampered no-retirement batch commits");
+        assert_eq!(deleted, 0, "the control batch retires nothing");
+        assert!(after.0 > before.0, "the control batch advanced the generation");
+        assert!(after.1 > before.1, "the control batch moved the evaluation floor");
+        let substituted = format!(
+            "detail_json=CAST('{{\"substituted\":true}}' AS BLOB)"
+        );
+        // A crossing row rewritten into the compact form is outside the
+        // planned full evaluations, so only an explicit check catches it
+        // before its lineage is folded into the retired floors.
+        let compacted = "source_expired=1, detail_json=CAST('{}' AS BLOB)".to_owned();
+        let relabelled = format!("{compacted}, detector_id='bogus.detector'");
+        for (label, tamper) in [
+            ("substituted", substituted),
+            ("compacted", compacted),
+            ("relabelled", relabelled),
+        ] {
+            let (result, before, after) = no_retirement_crossing_expiry(label, Some(&tamper));
+            let error = result.expect_err("a tampered crossing evaluation refuses the batch");
+            eprintln!("{label} crossing evaluation: {error}");
+            if label != "substituted" {
+                // Refused by the explicit check, not only because this
+                // evaluation's run happens to reopen it: an evaluation with no
+                // trigger run has no such cover.
+                assert!(
+                    error.to_string().contains("is a compact record above the retention floor"),
+                    "{label}: {error}"
+                );
+            }
+            assert_eq!(
+                before, after,
+                "a refused batch leaves the generation, floors and lineage floors unchanged"
+            );
+        }
+    }
+
+    /// Run one no-retirement expiry over a store with two evaluations beyond
+    /// the previous floor, after applying `tamper` (a SET clause) to the
+    /// older one. Returns the rows the expiry deleted (or its error) and the (generation,
+    /// evaluation floor, lineage floors) before and after it.
+    fn no_retirement_crossing_expiry(
+        label: &str,
+        tamper: Option<&str>,
+    ) -> (Result<usize, EngineError>, (i64, i64, Vec<u8>), (i64, i64, Vec<u8>)) {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let (config, watcher, _) = recently_expired_successor_store(directory.path(), "crossing");
-        add_ordinary_successors(&config, &watcher, "crossing", 3);
+        let (config, watcher, _) = recently_expired_successor_store(directory.path(), label);
+        add_ordinary_successors(&config, &watcher, label, 3);
         std::thread::sleep(std::time::Duration::from_millis(1_100));
         let cutoff = Utc::now().to_rfc3339();
         {
@@ -22794,41 +22839,52 @@ sys.stdout.write("\n")
             )
             .expect("the islands settle below the floors");
         }
-        reopen_with_test_identity(&config)
-            .expect("acquiring engine")
-            .diagnostic_acquire_successor_local(&watcher, "crossing-next")
-            .expect("one more acquisition");
+        for next in ["next", "newest"] {
+            reopen_with_test_identity(&config)
+                .expect("acquiring engine")
+                .diagnostic_acquire_successor_local(&watcher, &format!("{label}-{next}"))
+                .expect("one more acquisition");
+        }
         let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
-        let floor = maintenance
-            .store
-            .retention_boundary()
-            .expect("boundary")
-            .evaluation_floor;
+        let state = || -> (i64, i64, Vec<u8>) {
+            rusqlite::Connection::open(&config.database_path)
+                .expect("probe")
+                .query_row(
+                    "SELECT generation, evaluation_floor, lineage_floors_json FROM retention_state WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("retention state")
+        };
+        let before = state();
         let crossing: i64 = rusqlite::Connection::open(&config.database_path)
             .expect("probe")
             .query_row(
-                "SELECT MAX(evaluation_sequence) FROM evaluation_runs WHERE evaluation_sequence > ?1",
-                [floor],
+                "SELECT MIN(evaluation_sequence) FROM evaluation_runs WHERE evaluation_sequence > ?1",
+                [before.1],
                 |row| row.get(0),
             )
             .expect("an evaluation beyond the floor");
-        mutate_bypassing_triggers(
-            &config.database_path,
-            "evaluation_runs",
-            &format!(
-                "UPDATE evaluation_runs SET detail_json=CAST('{{\"substituted\":true}}' AS BLOB) WHERE evaluation_sequence={crossing}"
-            ),
-        );
+        // The oldest crossing evaluation is not its lineage's newest, so
+        // nothing but the expiry's own crossing proof reopens it.
+        if let Some(tamper) = tamper {
+            mutate_bypassing_triggers(
+                &config.database_path,
+                "evaluation_runs",
+                &format!("UPDATE evaluation_runs SET {tamper} WHERE evaluation_sequence={crossing}"),
+            );
+        }
         std::thread::sleep(std::time::Duration::from_millis(1_100));
         let cutoff = Utc::now().to_rfc3339();
-        let error = expire_ordinary_history_within(
+        let result = expire_ordinary_history_within(
             maintenance.store_mut_for_test(),
             &cutoff,
             EXPIRY_BATCH_RUNS,
             std::time::Duration::from_secs(3600),
         )
-        .expect_err("a substituted crossing evaluation refuses the batch");
-        eprintln!("substituted crossing evaluation {crossing}: {error}");
+        .map(|result| result.deleted_rows);
+        drop(maintenance);
+        (result, before, state())
     }
 
     /// NQ #27 part A control: a certified handle still re-proves every row
