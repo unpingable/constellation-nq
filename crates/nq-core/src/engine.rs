@@ -4523,6 +4523,13 @@ pub fn reopen_diagnostic_artifact(
             )));
         }
     };
+    decode_verified_diagnostic_artifact(artifact_id, &document)
+}
+
+fn decode_verified_diagnostic_artifact(
+    artifact_id: &Sha256Digest,
+    document: &CanonicalDocument,
+) -> Result<SupportedDiagnosticExecution, EngineError> {
     let artifact = SupportedDiagnosticExecution::decode_canonical(document.as_bytes())
         .map_err(|error| EngineError::Invariant(error.to_string()))?;
     if artifact.artifact_id().as_digest() != artifact_id {
@@ -4794,10 +4801,6 @@ pub fn validate_diagnostic_artifact_history(
     }
 }
 
-/// Validate one committed diagnostic artifact: byte verification, and for a
-/// supported local v2 artifact its exact run, provider-intake, evaluation,
-/// and status correspondence. Counts it into `verification`.
-#[allow(clippy::too_many_lines)]
 fn validate_diagnostic_artifact_commitment(
     store: &Store,
     commitment: &nq_store::DiagnosticArtifactCommitment,
@@ -4813,12 +4816,25 @@ fn validate_diagnostic_artifact_commitment(
             commitment.artifact_id
         )));
     };
-    match (access.schema_support, access.byte_state) {
+    validate_diagnostic_artifact_access(store, &access, verification)
+}
+
+/// Count one byte-verified access and prove its supported contract and any
+/// required local run, provider-intake, evaluation, and status correspondence.
+#[allow(clippy::too_many_lines)]
+fn validate_diagnostic_artifact_access(
+    store: &Store,
+    access: &nq_store::DiagnosticArtifactAccess,
+    verification: &mut DiagnosticArtifactHistoryVerification,
+) -> Result<(), EngineError> {
+    let commitment = &access.commitment;
+    match (&access.schema_support, &access.byte_state) {
         (
             DiagnosticArtifactSchemaSupport::Supported,
-            DiagnosticArtifactByteState::VerifiedAvailable { .. },
+            DiagnosticArtifactByteState::VerifiedAvailable { canonical_bytes },
         ) => {
-            let artifact = reopen_diagnostic_artifact(store, &commitment.artifact_id)?;
+            let artifact =
+                decode_verified_diagnostic_artifact(&commitment.artifact_id, canonical_bytes)?;
             if let DiagnosticArtifactOrigin::Local {
                 run_id,
                 evaluation_id,
@@ -5007,7 +5023,7 @@ fn validate_diagnostic_artifact_closure(
             "diagnostic artifact {artifact_id} is not committed"
         )));
     };
-    validate_diagnostic_artifact_commitment(store, &access.commitment, verification)
+    validate_diagnostic_artifact_access(store, &access, verification)
 }
 
 struct LocalV2HistoryContext {
@@ -19151,6 +19167,94 @@ sys.stdout.write("\n")
                 .expect("reopened refusal bytes"),
             original
         );
+    }
+
+    #[test]
+    fn diagnostic_history_reuses_verified_artifact_reads() {
+        let bytes = include_bytes!(
+            "../../../diagnostic-contract-v2/fixtures/valid/completed_bounded_clock.json"
+        );
+        let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let input = nq_store::DiagnosticArtifactImportInput {
+            import_id: "import:diagnostic-history-work".into(),
+            artifact_id: Sha256Digest::parse(value["artifact_id"].as_str().unwrap()).unwrap(),
+            contract_schema: DIAGNOSTIC_EXECUTION_V2_SCHEMA.into(),
+            canonical_bytes: canonical(&value).unwrap(),
+            imported_at: "2026-07-28T12:01:00.000Z".into(),
+        };
+        let mut store = Store::initialize_in_memory().unwrap();
+        store.import_diagnostic_artifact(&input).unwrap();
+        let frontier = nq_store::HistoryFrontier::default();
+        let measure = |work: &mut dyn FnMut()| {
+            nq_store::start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            work();
+            nq_store::stop_sql_work_count().unwrap()
+        };
+        let full_budget = measure(&mut || {
+            assert_eq!(
+                store
+                    .diagnostic_artifact_commitments_bounded(nq_store::MAX_PUBLIC_QUERY_ROWS, None)
+                    .unwrap()
+                    .len(),
+                1,
+            );
+            reopen_diagnostic_artifact(&store, &input.artifact_id).unwrap();
+        });
+        let since_budget = measure(&mut || {
+            assert_eq!(
+                store
+                    .diagnostic_artifact_ids_since(&frontier)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            reopen_diagnostic_artifact(&store, &input.artifact_id).unwrap();
+        });
+        let expected = DiagnosticArtifactHistoryVerification {
+            commitments: 1,
+            supported_available: 1,
+            ..Default::default()
+        };
+        let full_work = measure(&mut || {
+            assert_eq!(
+                validate_diagnostic_artifact_history(&store).unwrap(),
+                expected
+            );
+        });
+        let since_work = measure(&mut || {
+            assert_eq!(
+                validate_diagnostic_artifact_history_since(&store, &frontier).unwrap(),
+                expected,
+            );
+        });
+        eprintln!("artifact validation VM work: full {full_work}, scoped {since_work}");
+        assert!(
+            full_work <= full_budget && since_work <= since_budget,
+            "one exact reopening suffices: full {full_work} vs {full_budget}, scoped {since_work} vs {since_budget}",
+        );
+
+        // The byte-level store checks accept this canonical materialization.
+        // Both history paths must still run the strict typed decoder.
+        let mut broken = value;
+        broken.as_object_mut().unwrap().remove("outcome");
+        let artifact_id = input.artifact_id.clone();
+        let mut store = Store::initialize_in_memory().unwrap();
+        store
+            .import_diagnostic_artifact(&nq_store::DiagnosticArtifactImportInput {
+                canonical_bytes: canonical(&broken).unwrap(),
+                ..input
+            })
+            .unwrap();
+        let expected = reopen_diagnostic_artifact(&store, &artifact_id)
+            .unwrap_err()
+            .to_string();
+        for result in [
+            validate_diagnostic_artifact_history(&store),
+            validate_diagnostic_artifact_history_since(&store, &frontier),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]
