@@ -23080,7 +23080,10 @@ sys.stdout.write("\n")
         let rounds: usize = std::env::var("NQ_SCALING_ROUNDS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(150);
+            .unwrap_or(150)
+            // Below about 150 rounds the fixed linear work masks the quadratic
+            // term under the 1.5x bound, so the test would stop discriminating.
+            .max(150);
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("status-scaling.db");
         let (mut store, config) = holes_fixture(&path, &[8.0, 1.0, 8.0], "status-scaling");
