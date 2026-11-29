@@ -317,9 +317,28 @@ every row it relies on or changes:
   evaluation at or below the new floor, whether deleted, compacted or kept as
   an island, and every aged run with its reports, provider intakes and
   status events), inside the guarded transaction before any row changes;
+  when the plan retires nothing (every evaluation at or below the new floor
+  is an island and every aged run is protected), only the candidates newly
+  crossing the previous floors, as described below;
 - the store-level laws and stored digests of rows beyond the handle's
   validated frontier, and the declared form of every candidate after the
   change.
+
+A batch whose plan retires nothing deletes, compacts and repacks no history
+row: it advances the floors and folds the evaluations newly crossing the
+evaluation floor into the retired-lineage floors. It re-proves, by type and
+digest, exactly the candidates newly crossing the previous floors
+(evaluations, reports, provider intakes and status events beyond them, and
+the aged runs that are not existing islands) and derives the lineage floors
+from those evaluations only. Islands already below the previous floors are
+not re-proven by it: it neither changes them nor derives anything it writes
+from them, and corruption in one of them can only make the plan keep more
+rows, which is how it comes to retire nothing. A history mutation in such a
+batch fails it closed. A batch that retires anything re-proves every
+candidate, islands included, because kept rows decide which others are
+retired. In a store where every run is protected (each acquisition leaves a
+diagnostic origin), this keeps each batch's candidate validation
+proportional to the batch rather than to the retained islands.
 
 The certification relied on is a validation watermark that the handle
 verified when it opened or recorded itself, under the current retention

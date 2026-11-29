@@ -731,7 +731,10 @@ sets), an open:
 It does not re-read covered rows that no operation references. Untouched
 historical row contents are not continuously reread: a referenced row is
 re-proven before use, and whole-store latent corruption is found by explicit
-full validation, which should be scheduled periodically.
+full validation, which should be scheduled periodically. One bounded
+exception: an expiry batch that retires nothing reads the islands already
+below its floors only to find that it retires nothing, and does not re-prove
+them (see `docs/retention.md`).
 
 Every engine open (`collect`, `diagnostics execute`, `acquire-next-local`,
 `replay-local-successor`, watcher actions, and the daemon's collection engine)
@@ -1058,7 +1061,9 @@ the store's last committed expiry is younger than the quantum, it reports
 opens no engine and validates nothing. When due, it opens the engine and runs
 the unchanged expiry (scope `engine_validated_expiry`): candidate selection,
 typed validation, final boundary validation, the full foreign-key check and
-capacity refusals are unchanged, and integrity failures exit non-zero. The
+capacity refusals are unchanged, and integrity failures exit non-zero. A
+batch that retires nothing re-proves the candidates newly crossing the floors
+rather than every island already below them (see `docs/retention.md`). The
 capacity bypass remains with collection. Output is one
 `nq.admin.expire_due.v1` document with `attempt` `deferred`, `completed` or
 `refused`. Only an expiry that commits records a cutoff and advances the

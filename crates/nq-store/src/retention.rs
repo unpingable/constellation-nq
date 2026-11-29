@@ -1113,7 +1113,9 @@ impl Store {
     /// does not cover); `validate_candidates` runs inside the guarded
     /// transaction after the deletion plan is selected and before any row
     /// changes, with every candidate the plan may delete, compact or keep as
-    /// an island. When this handle verified or recorded a watermark under the
+    /// an island, or, when the plan retires nothing, with the candidates
+    /// newly crossing the previous floors. When this handle verified or
+    /// recorded a watermark under the
     /// current retention boundary, the in-lock store checks are then scoped to
     /// the rows beyond the handle's validated frontier plus those candidates,
     /// and the watermark is carried forward to the new boundary after commit.
@@ -1569,12 +1571,15 @@ impl Store {
         }
         // A batch that retires nothing (every candidate run is protected and
         // every evaluation at or below the floor is an island) deletes and
-        // rewrites no row: it only moves the floors over declared holes, so
-        // no candidate closure is relied on for a retirement and none is
-        // re-proven (NQ #27: with every run an island, re-proving them all
-        // made each such batch O(islands)). A batch that retires anything
-        // re-proves every candidate, islands included, because kept rows
-        // decide which others are retired.
+        // rewrites no history row; it moves the floors and folds the rows
+        // newly crossing them into the retired-lineage floors. It re-proves
+        // exactly those newly crossing rows. Islands already below the
+        // previous floors are neither changed nor read for anything it
+        // writes; they can only have kept more rows, never fewer (NQ #27:
+        // with every run an island, re-proving them all made each such batch
+        // O(islands)). A batch that retires anything re-proves every
+        // candidate, islands included, because kept rows decide which others
+        // are retired.
         let retires: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM expiry_evaluations WHERE disposition<>'island')
                  OR EXISTS(SELECT 1 FROM expiry_runs WHERE run_id NOT IN (SELECT run_id FROM expiry_protected))
@@ -1582,10 +1587,11 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        if let Some(validate_candidates) = validate_candidates.filter(|_| retires) {
+        if let Some(validate_candidates) = validate_candidates {
             let _candidate_timing = PhaseTiming::start("expiry.candidate_validation");
-            let candidates = expiry_candidates(&tx)?;
-            validate_candidate_digests(&tx)?;
+            let crossing = (!retires).then_some(&before);
+            let candidates = expiry_candidates(&tx, crossing)?;
+            validate_candidate_digests(&tx, crossing)?;
             validate_candidates(store, &candidates)?;
         }
         let mut next = RetentionBoundary {
@@ -1607,7 +1613,16 @@ impl Store {
         )?;
         let mut floors: Vec<LineageFloor> =
             serde_json::from_slice(&old).map_err(|e| StoreError::Integrity(e.to_string()))?;
-        let retired:Vec<LineageFloor>=tx.prepare("SELECT detector_id,detector_version,MAX(evaluation_revision) FROM evaluation_runs WHERE evaluation_sequence<=?1 GROUP BY detector_id,detector_version")?.query_map([ef],|r|Ok(LineageFloor{detector_id:r.get(0)?,detector_version:r.get(1)?,revision:r.get(2)?}))?.collect::<Result<_,_>>()?;
+        // Every evaluation at or below the previous floor was folded in by an
+        // earlier generation and the floors only grow, so a batch that
+        // retires nothing folds in only the evaluations newly crossing the
+        // floor: the rows it re-proved above.
+        let lower = if retires {
+            i64::MIN
+        } else {
+            before.evaluation_floor
+        };
+        let retired:Vec<LineageFloor>=tx.prepare("SELECT detector_id,detector_version,MAX(evaluation_revision) FROM evaluation_runs WHERE evaluation_sequence<=?1 AND evaluation_sequence>?2 GROUP BY detector_id,detector_version")?.query_map(params![ef, lower],|r|Ok(LineageFloor{detector_id:r.get(0)?,detector_version:r.get(1)?,revision:r.get(2)?}))?.collect::<Result<_,_>>()?;
         for f in retired {
             if let Some(old) = floors.iter_mut().find(|old| {
                 old.detector_id == f.detector_id && old.detector_version == f.detector_version
@@ -1677,12 +1692,7 @@ impl Store {
             "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)",
         )
         .apply(&tx, "watcher_runs", delta.as_mut())?;
-        if !retires && (deleted != 0 || anchors != 0) {
-            return Err(StoreError::Invariant(format!(
-                "an expiry batch with no retirement changed {} rows",
-                deleted.saturating_add(anchors)
-            )));
-        }
+
         if indexed {
             tx.execute_batch("DROP INDEX expiry_evaluation_runs_trigger_lookup")?;
             #[cfg(test)]
@@ -1721,11 +1731,17 @@ impl Store {
         for id in &retire_ids {
             tx.execute("INSERT INTO expiry_retired_intakes VALUES(?1)", [id])?;
         }
-        Mutation::Repack(None, "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)").apply(
-            &tx,
-            "provider_intake_attempts",
-            delta.as_mut(),
-        )?;
+        let intakes = Mutation::Repack(
+            None,
+            "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)",
+        )
+        .apply(&tx, "provider_intake_attempts", delta.as_mut())?;
+        let changed = deleted.saturating_add(anchors).saturating_add(intakes);
+        if !retires && changed != 0 {
+            return Err(StoreError::Invariant(format!(
+                "an expiry batch with no retirement changed {changed} history rows"
+            )));
+        }
         tx.execute("UPDATE retention_state SET generation=?1,evaluation_floor=?2,report_floor=?3,intake_floor=?4,status_floor=?5,cutoff=?6,lineage_floors_json=?7,delete_enabled=0 WHERE singleton=1",params![next.generation,ef,rf,inf,sf,cutoff,document.as_bytes()])?;
         drop(mutation_timing);
         let boundary_timing = PhaseTiming::start("expiry.final_boundary_validation");
@@ -1851,7 +1867,8 @@ type CandidateValidator<'a> =
 
 /// The candidates one expiry plan selected: every full evaluation at or below
 /// the new evaluation floor (deleted, compacted, or kept as an island) and
-/// every aged run with its reports, provider intakes and status events.
+/// every aged run with its reports, provider intakes and status events; for a
+/// plan that retires nothing, only those newly crossing the previous floors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExpiryCandidates {
     /// Evaluation sequences, ascending.
@@ -1866,26 +1883,86 @@ pub struct ExpiryCandidates {
     pub status_sequences: Vec<i64>,
 }
 
-fn expiry_candidates(tx: &Connection) -> Result<ExpiryCandidates, StoreError> {
+/// The predicates restricting candidates to rows newly crossing the floors
+/// of `before` (no restriction for `None`): evaluations, reports, provider
+/// intakes and status events beyond its floors, and runs that are not
+/// existing islands (a run with a status event at or below the status floor).
+struct Crossing {
+    evaluation: String,
+    run: String,
+    report: String,
+    intake: String,
+    status: String,
+}
+
+impl Crossing {
+    fn new(before: Option<&RetentionBoundary>) -> Self {
+        match before {
+            None => Self {
+                evaluation: String::new(),
+                run: String::new(),
+                report: String::new(),
+                intake: String::new(),
+                status: String::new(),
+            },
+            Some(b) => Self {
+                evaluation: format!(" AND e.evaluation_sequence>{}", b.evaluation_floor),
+                run: format!(
+                    " AND x.run_id NOT IN (SELECT s.run_id FROM status_events s WHERE s.run_id IS NOT NULL AND s.status_sequence<={})",
+                    b.status_floor
+                ),
+                report: format!(" AND a.report_sequence>{}", b.report_floor),
+                intake: format!(" AND p.intake_sequence>{}", b.intake_floor),
+                status: format!(" AND s.status_sequence>{}", b.status_floor),
+            },
+        }
+    }
+}
+
+fn expiry_candidates(
+    tx: &Connection,
+    crossing: Option<&RetentionBoundary>,
+) -> Result<ExpiryCandidates, StoreError> {
     let strings = |sql: &str| -> Result<Vec<String>, StoreError> {
         Ok(tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     };
     let numbers = |sql: &str| -> Result<Vec<i64>, StoreError> {
         Ok(tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     };
+    let only = Crossing::new(crossing);
     Ok(ExpiryCandidates {
-        evaluation_sequences: numbers("SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id ORDER BY 1")?,
-        run_ids: strings("SELECT run_id FROM expiry_runs ORDER BY run_id")?,
-        report_ids: strings("SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0 ORDER BY a.report_sequence")?,
-        intake_ids: strings("SELECT l.intake_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0 ORDER BY p.intake_sequence")?,
-        status_sequences: numbers("SELECT status_sequence FROM status_events WHERE run_id IN (SELECT run_id FROM expiry_runs) ORDER BY 1")?,
+        evaluation_sequences: numbers(&format!(
+            "SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id WHERE 1{} ORDER BY 1",
+            only.evaluation
+        ))?,
+        run_ids: strings(&format!(
+            "SELECT x.run_id FROM expiry_runs x WHERE 1{} ORDER BY x.run_id",
+            only.run
+        ))?,
+        report_ids: strings(&format!(
+            "SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0{} ORDER BY a.report_sequence",
+            only.report
+        ))?,
+        intake_ids: strings(&format!(
+            "SELECT l.intake_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0{} ORDER BY p.intake_sequence",
+            only.intake
+        ))?,
+        status_sequences: numbers(&format!(
+            "SELECT s.status_sequence FROM status_events s WHERE s.run_id IN (SELECT run_id FROM expiry_runs){} ORDER BY 1",
+            only.status
+        ))?,
     })
 }
 
 /// Stored-digest validation of exactly the candidate runs' raw submissions,
 /// admitted reports and provider-intake bytes.
-fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
-    let mut raw = tx.prepare("SELECT submission_id, raw_bytes, raw_sha256 FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_runs) AND source_expired=0")?;
+fn validate_candidate_digests(
+    tx: &Connection,
+    crossing: Option<&RetentionBoundary>,
+) -> Result<(), StoreError> {
+    let only = Crossing::new(crossing);
+    // A raw submission crosses with its run (submissions carry no floor).
+    let mut raw = tx.prepare(&format!("SELECT r.submission_id, r.raw_bytes, r.raw_sha256 FROM raw_submissions r WHERE r.run_id IN (SELECT x.run_id FROM expiry_runs x WHERE 1{}) AND r.source_expired=0", only.run))?;
     let mut rows = raw.query([])?;
     while let Some(row) = rows.next()? {
         let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -1896,7 +1973,7 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
             )));
         }
     }
-    let mut reports = tx.prepare("SELECT a.report_id, a.canonical_json, a.semantic_digest FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0")?;
+    let mut reports = tx.prepare(&format!("SELECT a.report_id, a.canonical_json, a.semantic_digest FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0{}", only.report))?;
     let mut rows = reports.query([])?;
     while let Some(row) = rows.next()? {
         let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -1909,7 +1986,7 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
             )));
         }
     }
-    let mut intakes = tx.prepare("SELECT p.intake_id, p.raw_bytes, p.raw_sha256 FROM provider_intake_attempts p JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0")?;
+    let mut intakes = tx.prepare(&format!("SELECT p.intake_id, p.raw_bytes, p.raw_sha256 FROM provider_intake_attempts p JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0{}", only.intake))?;
     let mut rows = intakes.query([])?;
     while let Some(row) = rows.next()? {
         let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);

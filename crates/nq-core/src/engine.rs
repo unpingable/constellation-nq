@@ -9450,8 +9450,10 @@ pub const EXPIRY_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from
 /// row the expiry relies on or retires: the history this handle's own
 /// certification does not cover (all of it when it has none) is validated in
 /// a read snapshot, and every candidate closure the deletion plan selects
-/// (deleted, compacted, or kept as an island) is fully typed- and
-/// digest-validated inside the guarded transaction before any row changes.
+/// (deleted, compacted, or kept as an island; for a plan that retires
+/// nothing, the candidates newly crossing the previous floors) is fully
+/// typed- and digest-validated inside the guarded transaction before any row
+/// changes.
 /// The certification relied on is one this handle verified at open or
 /// recorded itself; deletion selection never reads it. Covered rows that are
 /// not candidates are re-proven by `nq admin validate --full` and by every
@@ -22710,9 +22712,9 @@ sys.stdout.write("\n")
 
     /// NQ #27 part A: every run of the production main store is an island
     /// (a diagnostic origin protects it), and each expiry batch re-proved all
-    /// of them, so candidate validation grew with retained islands. Islands
-    /// covered by the expiring handle's semantic certification and left
-    /// unchanged are not re-proven; what the batch retires still is.
+    /// of them, so candidate validation grew with retained islands. A batch
+    /// that retires nothing re-proves only the rows newly crossing the
+    /// floors, not the islands already below them.
     #[test]
     fn expiry_candidate_validation_does_not_grow_with_certified_islands() {
         let measure = |islands: usize| -> (usize, nq_store::RetentionBoundary) {
@@ -22761,6 +22763,7 @@ sys.stdout.write("\n")
         };
         let (small, small_boundary) = measure(4);
         let (large, large_boundary) = measure(24);
+        assert!(small > 0, "the rows newly crossing the floors are re-proven");
         eprintln!(
             "expiry candidate rows: {small} with 4 islands, {large} with 24 \
              (boundaries {small_boundary:?} / {large_boundary:?})"
@@ -22769,6 +22772,63 @@ sys.stdout.write("\n")
             small, large,
             "candidate validation must not re-prove certified, unchanged islands"
         );
+    }
+
+    /// NQ #27 part A: a batch that retires nothing still re-proves the rows
+    /// newly crossing the floors, from which it derives the retired-lineage
+    /// floors. A substituted crossing evaluation refuses it.
+    #[test]
+    fn no_retirement_expiry_re_proves_rows_crossing_the_floors() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, _) = recently_expired_successor_store(directory.path(), "crossing");
+        add_ordinary_successors(&config, &watcher, "crossing", 3);
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let cutoff = Utc::now().to_rfc3339();
+        {
+            let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+            expire_ordinary_history_within(
+                maintenance.store_mut_for_test(),
+                &cutoff,
+                EXPIRY_BATCH_RUNS,
+                std::time::Duration::from_secs(3600),
+            )
+            .expect("the islands settle below the floors");
+        }
+        reopen_with_test_identity(&config)
+            .expect("acquiring engine")
+            .diagnostic_acquire_successor_local(&watcher, "crossing-next")
+            .expect("one more acquisition");
+        let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+        let floor = maintenance
+            .store
+            .retention_boundary()
+            .expect("boundary")
+            .evaluation_floor;
+        let crossing: i64 = rusqlite::Connection::open(&config.database_path)
+            .expect("probe")
+            .query_row(
+                "SELECT MAX(evaluation_sequence) FROM evaluation_runs WHERE evaluation_sequence > ?1",
+                [floor],
+                |row| row.get(0),
+            )
+            .expect("an evaluation beyond the floor");
+        mutate_bypassing_triggers(
+            &config.database_path,
+            "evaluation_runs",
+            &format!(
+                "UPDATE evaluation_runs SET detail_json=CAST('{{\"substituted\":true}}' AS BLOB) WHERE evaluation_sequence={crossing}"
+            ),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let cutoff = Utc::now().to_rfc3339();
+        let error = expire_ordinary_history_within(
+            maintenance.store_mut_for_test(),
+            &cutoff,
+            EXPIRY_BATCH_RUNS,
+            std::time::Duration::from_secs(3600),
+        )
+        .expect_err("a substituted crossing evaluation refuses the batch");
+        eprintln!("substituted crossing evaluation {crossing}: {error}");
     }
 
     /// NQ #27 part A control: a certified handle still re-proves every row
@@ -22837,6 +22897,12 @@ sys.stdout.write("\n")
         let (tampered, _, _, _) = run(Some(retired[0]));
         let error = tampered.expect_err("a substituted retired evaluation refuses the expiry");
         eprintln!("substituted retired evaluation {}: {error}", retired[0]);
+        // A kept island decides which other rows are retired, so a batch
+        // that retires anything re-proves its islands too.
+        let kept = *after.iter().max().expect("a kept island");
+        let (tampered, _, _, _) = run(Some(kept));
+        let error = tampered.expect_err("a substituted kept island refuses a retiring batch");
+        eprintln!("substituted kept island {kept}: {error}");
     }
 
     /// N1 through the owning API: `maintain_due_expiry` defers inside the
