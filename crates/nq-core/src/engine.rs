@@ -23169,6 +23169,78 @@ sys.stdout.write("\n")
     }
 
     #[test]
+    fn status_snapshot_work_beyond_the_watermark_does_not_grow_with_refusals() {
+        // cartography #150: `refusals.evaluation_id` is unindexed, and the
+        // evaluation invariants joined it once per new evaluation, so each
+        // evaluation beyond the watermark read every retained refusal. Two
+        // stores that differ only in covered refusals must pay the same for
+        // the same new history.
+        let increment = |refusals: usize| -> u64 {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = directory.path().join("status-refusals.db");
+            let (mut store, config) = holes_fixture(&path, &[8.0, 1.0, 8.0], "status-refusals");
+            store
+                .append_genesis(&nq_store::GenesisInput {
+                    genesis_id: "genesis-status-refusals".to_owned(),
+                    legacy_manifest_digest: None,
+                    created_at: timestamp(Utc::now()),
+                    detail: canonical(&json!({"source": "test"})).expect("detail"),
+                })
+                .expect("sole genesis");
+            let reliance = i64::try_from(
+                nq_profiles::host::MODULE.descriptor().freshness.reliance_seconds,
+            )
+            .expect("reliance");
+            // Stale testimony cannot be evaluated: each records a refusal.
+            for index in 0..refusals {
+                commit_real_host_detector_report_received(
+                    &mut store,
+                    &config.watchers[0],
+                    &format!("report-stale-{index:04}"),
+                    &format!("stale-{index:04}"),
+                    Utc::now() - Duration::seconds(reliance + 100),
+                    Utc::now() - Duration::seconds(1),
+                    8.0,
+                    None,
+                );
+            }
+            drop(store);
+            drop(CollectionEngine::open(&holes_engine_config(&path)).expect("engine records"));
+            let counted: i64 = rusqlite::Connection::open(&path)
+                .expect("probe")
+                .query_row("SELECT COUNT(*) FROM refusals", [], |row| row.get(0))
+                .expect("refusals");
+            assert!(
+                counted >= i64::try_from(refusals).unwrap_or(i64::MAX),
+                "each stale report recorded a refusal ({counted})"
+            );
+            let measure = || {
+                nq_store::start_sql_work_count();
+                let store = Store::open_read_only(&path).expect("read-only open");
+                assert!(engine_semantic_state(&store).is_some(), "bounded path applies");
+                status_snapshot_v3(&store).expect("bounded snapshot");
+                drop(store);
+                nq_store::stop_sql_work_count().expect("counting")
+            };
+            let before = measure();
+            let mut store = Store::open(&path).expect("writer");
+            for round in 0..40 {
+                let load = if round % 2 == 0 { 8.0 } else { 1.0 };
+                holes_collect(&mut store, &config, &format!("beyond-{round:03}"), load);
+            }
+            drop(store);
+            measure().saturating_sub(before)
+        };
+        let few = increment(0);
+        let many = increment(120);
+        eprintln!("status snapshot work for 40 new rounds: {few} with no refusals, {many} with 120");
+        assert!(
+            many * 4 <= few * 5,
+            "new history paid for covered refusals: {few} with none, {many} with 120"
+        );
+    }
+
+    #[test]
     fn bounded_status_snapshot_equals_the_complete_history_walk() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let (engine, watcher) = admitted_operator_beta_systemd_freshness_fixture(directory.path());

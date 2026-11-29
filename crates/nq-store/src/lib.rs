@@ -12218,13 +12218,31 @@ fn validate_evaluation_refusal_invariants(
     let new_findings = scope.new_rows("finding_events", "event");
     // Compact decision records retired their refusals and watermarks.
     let full = retention::full_source_condition(connection, "evaluation")?;
+    // `refusals.evaluation_id` and `finding_events.evaluation_id` are
+    // unindexed, so joining either per evaluation scans the whole table once
+    // for each affected evaluation (cartography #150: a status export
+    // validating 1,000 new evaluations read the refusals 1,000 times). Their
+    // rows naming an affected evaluation are selected once instead; the
+    // joins below see exactly those rows.
+    let associations = format!(
+        "WITH affected AS MATERIALIZED (
+             SELECT evaluation.evaluation_id FROM evaluation_runs AS evaluation
+             WHERE {evaluations}),
+         affected_refusal AS MATERIALIZED (
+             SELECT * FROM refusals
+             WHERE evaluation_id IN (SELECT evaluation_id FROM affected)),
+         affected_finding AS MATERIALIZED (
+             SELECT * FROM finding_events
+             WHERE evaluation_id IN (SELECT evaluation_id FROM affected))"
+    );
     let wrong_count: Option<(String, String, i64)> = connection
         .query_row(
             &format!(
-                "SELECT evaluation.evaluation_id, evaluation.outcome,
+                "{associations}
+             SELECT evaluation.evaluation_id, evaluation.outcome,
                     COUNT(refusal.refusal_id)
              FROM evaluation_runs AS evaluation
-             LEFT JOIN refusals AS refusal
+             LEFT JOIN affected_refusal AS refusal
                ON refusal.evaluation_id = evaluation.evaluation_id
              WHERE ({evaluations}) AND {full}
              GROUP BY evaluation.evaluation_id
@@ -12313,11 +12331,12 @@ fn validate_evaluation_refusal_invariants(
     let mismatch: Option<String> = connection
         .query_row(
             &format!(
-                "SELECT evaluation.evaluation_id
+                "{associations}
+             SELECT evaluation.evaluation_id
              FROM evaluation_runs AS evaluation
-             LEFT JOIN refusals AS refusal
+             LEFT JOIN affected_refusal AS refusal
                ON refusal.evaluation_id = evaluation.evaluation_id
-             LEFT JOIN finding_events AS finding
+             LEFT JOIN affected_finding AS finding
                ON finding.evaluation_id = evaluation.evaluation_id
              WHERE {evaluations} AND ((refusal.refusal_id IS NOT NULL AND (
                        refusal.source_kind <> 'profile'
