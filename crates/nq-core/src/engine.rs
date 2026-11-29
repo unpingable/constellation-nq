@@ -9562,11 +9562,30 @@ fn expire_ordinary_batch(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rows handed to typed expiry candidate validation since last reset
+    /// (tests only).
+    static EXPIRY_CANDIDATE_ROWS_FOR_TEST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Full typed validation of exactly the candidate closures of one expiry.
 fn validate_expiry_candidates(
     store: &Store,
     candidates: &nq_store::ExpiryCandidates,
 ) -> Result<(), EngineError> {
+    #[cfg(test)]
+    EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(|rows| {
+        rows.set(
+            rows.get()
+                + candidates.evaluation_sequences.len()
+                + candidates.run_ids.len()
+                + candidates.report_ids.len()
+                + candidates.intake_ids.len()
+                + candidates.status_sequences.len(),
+        );
+    });
     let mut remaining = candidates.evaluation_sequences.as_slice();
     if remaining.iter().any(|sequence| *sequence <= 0)
         || remaining.windows(2).any(|pair| pair[0] >= pair[1])
@@ -22687,6 +22706,137 @@ sys.stdout.write("\n")
                 engine.last_retention_attempt()
             );
         }
+    }
+
+    /// NQ #27 part A: every run of the production main store is an island
+    /// (a diagnostic origin protects it), and each expiry batch re-proved all
+    /// of them, so candidate validation grew with retained islands. Islands
+    /// covered by the expiring handle's semantic certification and left
+    /// unchanged are not re-proven; what the batch retires still is.
+    #[test]
+    fn expiry_candidate_validation_does_not_grow_with_certified_islands() {
+        let measure = |islands: usize| -> (usize, nq_store::RetentionBoundary) {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let label = format!("islands-{islands}");
+            let (config, watcher, _) = recently_expired_successor_store(directory.path(), &label);
+            add_ordinary_successors(&config, &watcher, &label, islands);
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            let cutoff = Utc::now().to_rfc3339();
+            {
+                let mut maintenance =
+                    reopen_with_test_identity(&config).expect("maintenance engine");
+                expire_ordinary_history_within(
+                    maintenance.store_mut_for_test(),
+                    &cutoff,
+                    EXPIRY_BATCH_RUNS,
+                    std::time::Duration::from_secs(3600),
+                )
+                .expect("every aged acquisition becomes an island below the floors");
+            }
+            reopen_with_test_identity(&config)
+                .expect("acquiring engine")
+                .diagnostic_acquire_successor_local(&watcher, &format!("{label}-next"))
+                .expect("one more acquisition beyond the islands");
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            let cutoff = Utc::now().to_rfc3339();
+            let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+            let before = maintenance.store.retention_boundary().expect("boundary");
+            EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(|rows| rows.set(0));
+            let result = expire_ordinary_history_within(
+                maintenance.store_mut_for_test(),
+                &cutoff,
+                EXPIRY_BATCH_RUNS,
+                std::time::Duration::from_secs(3600),
+            )
+            .expect("expiry over the retained islands");
+            let rows = EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(std::cell::Cell::get);
+            assert!(
+                result.boundary.generation > before.generation,
+                "the measured expiry commits a batch over the islands: {before:?} -> {result:?}"
+            );
+            drop(maintenance);
+            let store = Store::open_validating_fully(&config.database_path).expect("full open");
+            validate_fully_and_record(&store).expect("full validation agrees after the expiry");
+            (rows, result.boundary)
+        };
+        let (small, small_boundary) = measure(4);
+        let (large, large_boundary) = measure(24);
+        eprintln!(
+            "expiry candidate rows: {small} with 4 islands, {large} with 24 \
+             (boundaries {small_boundary:?} / {large_boundary:?})"
+        );
+        assert_eq!(
+            small, large,
+            "candidate validation must not re-prove certified, unchanged islands"
+        );
+    }
+
+    /// NQ #27 part A control: a certified handle still re-proves every row
+    /// its batch retires. A covered evaluation the batch deletes, substituted
+    /// out of band, refuses the expiry exactly as before.
+    #[test]
+    fn expiry_still_re_proves_certified_rows_it_retires() {
+        let loads = [8.0, 1.0, 8.0, 8.0, 8.0, 1.0, 1.0];
+        let run = |tamper: Option<i64>| {
+            let directory = tempfile::tempdir().expect("fixture directory");
+            let path = directory.path().join("retire.db");
+            let (mut store, _) = holes_fixture(&path, &loads, "retire");
+            store
+                .append_genesis(&nq_store::GenesisInput {
+                    genesis_id: "genesis-retire".to_owned(),
+                    legacy_manifest_digest: None,
+                    created_at: timestamp(Utc::now()),
+                    detail: canonical(&json!({"source": "test"})).expect("detail"),
+                })
+                .expect("sole genesis");
+            drop(store);
+            let mut engine =
+                CollectionEngine::open(&holes_engine_config(&path)).expect("engine certifies");
+            assert!(engine_semantic_state(&engine.store).is_some());
+            let sequences = |path: &Path| -> Vec<i64> {
+                rusqlite::Connection::open(path)
+                    .expect("probe")
+                    .prepare("SELECT evaluation_sequence FROM evaluation_runs WHERE source_expired=0 ORDER BY 1")
+                    .expect("query")
+                    .query_map([], |row| row.get(0))
+                    .expect("rows")
+                    .collect::<Result<Vec<i64>, _>>()
+                    .expect("sequences")
+            };
+            let before = sequences(&path);
+            if let Some(sequence) = tamper {
+                mutate_bypassing_triggers(
+                    &path,
+                    "evaluation_runs",
+                    &format!(
+                        "UPDATE evaluation_runs SET detail_json=CAST('{{\"substituted\":true}}' AS BLOB) WHERE evaluation_sequence={sequence}"
+                    ),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let cutoff = timestamp(Utc::now());
+            EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(|rows| rows.set(0));
+            let result = expire_ordinary_history(engine.store_mut_for_test(), &cutoff);
+            let rows = EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(std::cell::Cell::get);
+            let after = sequences(&path);
+            (result, rows, before, after)
+        };
+        let (result, rows, before, after) = run(None);
+        let result = result.expect("control expiry");
+        let retired: Vec<i64> = before
+            .iter()
+            .copied()
+            .filter(|s| !after.contains(s))
+            .collect();
+        assert!(
+            result.deleted_rows > 0 && !retired.is_empty(),
+            "fixture retires full evaluations"
+        );
+        assert!(rows > 0, "retired rows reach typed candidate validation");
+        eprintln!("retired full evaluations {retired:?}; {rows} candidate rows validated");
+        let (tampered, _, _, _) = run(Some(retired[0]));
+        let error = tampered.expect_err("a substituted retired evaluation refuses the expiry");
+        eprintln!("substituted retired evaluation {}: {error}", retired[0]);
     }
 
     /// N1 through the owning API: `maintain_due_expiry` defers inside the

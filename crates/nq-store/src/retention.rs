@@ -1567,7 +1567,22 @@ impl Store {
                 candidates_remaining: false,
             });
         }
-        if let Some(validate_candidates) = validate_candidates {
+        // A batch that retires nothing (every candidate run is protected and
+        // every evaluation at or below the floor is an island) deletes and
+        // rewrites no row: it only moves the floors over declared holes, so
+        // no candidate closure is relied on for a retirement and none is
+        // re-proven (NQ #27: with every run an island, re-proving them all
+        // made each such batch O(islands)). A batch that retires anything
+        // re-proves every candidate, islands included, because kept rows
+        // decide which others are retired.
+        let retires: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM expiry_evaluations WHERE disposition<>'island')
+                 OR EXISTS(SELECT 1 FROM expiry_runs WHERE run_id NOT IN (SELECT run_id FROM expiry_protected))
+                 OR EXISTS(SELECT 1 FROM expiry_compact_reports)",
+            [],
+            |r| r.get(0),
+        )?;
+        if let Some(validate_candidates) = validate_candidates.filter(|_| retires) {
             let _candidate_timing = PhaseTiming::start("expiry.candidate_validation");
             let candidates = expiry_candidates(&tx)?;
             validate_candidate_digests(&tx)?;
@@ -1657,11 +1672,17 @@ impl Store {
         // Anchor runs are kept unchanged (not counted as deleted or
         // compacted); re-inserting them after their neighbours' deletion
         // packs them into fewer pages.
-        Mutation::Repack(None, "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)").apply(
-            &tx,
-            "watcher_runs",
-            delta.as_mut(),
-        )?;
+        let anchors = Mutation::Repack(
+            None,
+            "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)",
+        )
+        .apply(&tx, "watcher_runs", delta.as_mut())?;
+        if !retires && (deleted != 0 || anchors != 0) {
+            return Err(StoreError::Invariant(format!(
+                "an expiry batch with no retirement changed {} rows",
+                deleted.saturating_add(anchors)
+            )));
+        }
         if indexed {
             tx.execute_batch("DROP INDEX expiry_evaluation_runs_trigger_lookup")?;
             #[cfg(test)]
