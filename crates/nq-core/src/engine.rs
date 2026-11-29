@@ -9451,8 +9451,9 @@ pub const EXPIRY_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from
 /// certification does not cover (all of it when it has none) is validated in
 /// a read snapshot, and every candidate closure the deletion plan selects
 /// (deleted, compacted, or kept as an island; for a plan that retires
-/// nothing, the candidates newly crossing the previous floors, refusing any
-/// compact evaluation above the previous floor) is fully typed- and
+/// nothing, the candidates newly crossing the previous floors; a batch that
+/// would move the floors refuses any compact evaluation above the previous
+/// floor) is fully typed- and
 /// digest-validated inside the guarded transaction before any row changes.
 /// The certification relied on is one this handle verified at open or
 /// recorded itself; deletion selection never reads it. Covered rows that are
@@ -22865,8 +22866,10 @@ sys.stdout.write("\n")
                 |row| row.get(0),
             )
             .expect("an evaluation beyond the floor");
-        // The oldest crossing evaluation is not its lineage's newest, so
-        // nothing but the expiry's own crossing proof reopens it.
+        // The oldest crossing evaluation is not its lineage's newest, so the
+        // lineage-head checks do not reopen it; its trigger run's status
+        // event still does, which is why the compact cases assert the
+        // explicit refusal's message.
         if let Some(tamper) = tamper {
             mutate_bypassing_triggers(
                 &config.database_path,

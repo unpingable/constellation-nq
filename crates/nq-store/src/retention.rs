@@ -1115,7 +1115,7 @@ impl Store {
     /// changes, with every candidate the plan may delete, compact or keep as
     /// an island, or, when the plan retires nothing, with the candidates
     /// newly crossing the previous floors (a compact evaluation above the
-    /// previous floor refuses the batch first). When this handle verified or
+    /// previous floor refuses a batch that would move the floors). When this handle verified or
     /// recorded a watermark under the
     /// current retention boundary, the in-lock store checks are then scoped to
     /// the rows beyond the handle's validated frontier plus those candidates,
