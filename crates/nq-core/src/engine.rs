@@ -22780,11 +22780,22 @@ sys.stdout.write("\n")
     /// floors. A substituted crossing evaluation refuses it.
     #[test]
     fn no_retirement_expiry_re_proves_rows_crossing_the_floors() {
-        let (control, before, after) = no_retirement_crossing_expiry("control", None);
-        let deleted = control.expect("an untampered no-retirement batch commits");
-        assert_eq!(deleted, 0, "the control batch retires nothing");
-        assert!(after.0 > before.0, "the control batch advanced the generation");
-        assert!(after.1 > before.1, "the control batch moved the evaluation floor");
+        for untriggered in [false, true] {
+            let (control, crossing, before, after) =
+                no_retirement_crossing_expiry("control", None, untriggered);
+            let deleted = control.expect("an untampered batch commits");
+            eprintln!("control (untriggered={untriggered}) deleted {deleted} rows");
+            // The sweep's evaluation lets this batch retire rows; the
+            // compact check covers every batch that moves the floors.
+            if !untriggered {
+                assert_eq!(deleted, 0, "the control batch retires nothing");
+            }
+            assert!(after.0 > before.0, "the control batch advanced the generation");
+            assert!(
+                after.1 >= crossing,
+                "the control batch moved the evaluation floor over the chosen evaluation"
+            );
+        }
         let substituted = format!(
             "detail_json=CAST('{{\"substituted\":true}}' AS BLOB)"
         );
@@ -22793,18 +22804,22 @@ sys.stdout.write("\n")
         // before its lineage is folded into the retired floors.
         let compacted = "source_expired=1, detail_json=CAST('{}' AS BLOB)".to_owned();
         let relabelled = format!("{compacted}, detector_id='bogus.detector'");
-        for (label, tamper) in [
-            ("substituted", substituted),
-            ("compacted", compacted),
-            ("relabelled", relabelled),
+        // A freshness sweep's evaluation has no trigger run, so no status
+        // event reopens it: only the explicit check stands between its
+        // compacted form and the lineage floors.
+        for (label, tamper, untriggered) in [
+            ("substituted", substituted, false),
+            ("compacted", compacted, false),
+            ("relabelled", relabelled.clone(), false),
+            ("untriggered", relabelled, true),
         ] {
-            let (result, before, after) = no_retirement_crossing_expiry(label, Some(&tamper));
+            let (result, _, before, after) =
+                no_retirement_crossing_expiry(label, Some(&tamper), untriggered);
             let error = result.expect_err("a tampered crossing evaluation refuses the batch");
             eprintln!("{label} crossing evaluation: {error}");
             if label != "substituted" {
                 // Refused by the explicit check, not only because this
-                // evaluation's run happens to reopen it: an evaluation with no
-                // trigger run has no such cover.
+                // evaluation's run happens to reopen it.
                 assert!(
                     error.to_string().contains("is a compact record above the retention floor"),
                     "{label}: {error}"
@@ -22817,14 +22832,17 @@ sys.stdout.write("\n")
         }
     }
 
-    /// Run one no-retirement expiry over a store with two evaluations beyond
-    /// the previous floor, after applying `tamper` (a SET clause) to the
-    /// older one. Returns the rows the expiry deleted (or its error) and the (generation,
+    /// Run one no-retirement expiry over a store with evaluations beyond the
+    /// previous floor, after applying `tamper` (a SET clause) to the oldest
+    /// of them, or with `untriggered` to the oldest one a freshness sweep
+    /// recorded without a trigger run. Returns the rows the expiry deleted
+    /// (or its error), the chosen evaluation's sequence, and the (generation,
     /// evaluation floor, lineage floors) before and after it.
     fn no_retirement_crossing_expiry(
         label: &str,
         tamper: Option<&str>,
-    ) -> (Result<usize, EngineError>, (i64, i64, Vec<u8>), (i64, i64, Vec<u8>)) {
+        untriggered: bool,
+    ) -> (Result<usize, EngineError>, i64, (i64, i64, Vec<u8>), (i64, i64, Vec<u8>)) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let (config, watcher, _) = recently_expired_successor_store(directory.path(), label);
         add_ordinary_successors(&config, &watcher, label, 3);
@@ -22841,10 +22859,14 @@ sys.stdout.write("\n")
             .expect("the islands settle below the floors");
         }
         for next in ["next", "newest"] {
-            reopen_with_test_identity(&config)
-                .expect("acquiring engine")
+            let mut engine = reopen_with_test_identity(&config).expect("acquiring engine");
+            engine
                 .diagnostic_acquire_successor_local(&watcher, &format!("{label}-{next}"))
                 .expect("one more acquisition");
+            if untriggered && next == "next" {
+                let swept = engine.freshness_sweep(&watcher).expect("freshness sweep");
+                assert!(swept > 0, "the sweep recorded an evaluation");
+            }
         }
         let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
         let state = || -> (i64, i64, Vec<u8>) {
@@ -22861,15 +22883,20 @@ sys.stdout.write("\n")
         let crossing: i64 = rusqlite::Connection::open(&config.database_path)
             .expect("probe")
             .query_row(
-                "SELECT MIN(evaluation_sequence) FROM evaluation_runs WHERE evaluation_sequence > ?1",
+                if untriggered {
+                    "SELECT MIN(evaluation_sequence) FROM evaluation_runs
+                     WHERE evaluation_sequence > ?1 AND trigger_run_id IS NULL"
+                } else {
+                    "SELECT MIN(evaluation_sequence) FROM evaluation_runs WHERE evaluation_sequence > ?1"
+                },
                 [before.1],
                 |row| row.get(0),
             )
             .expect("an evaluation beyond the floor");
-        // The oldest crossing evaluation is not its lineage's newest, so the
-        // lineage-head checks do not reopen it; its trigger run's status
-        // event still does, which is why the compact cases assert the
-        // explicit refusal's message.
+        // The chosen evaluation is not its lineage's newest, so the
+        // lineage-head checks do not reopen it. A triggered one is still
+        // reopened by its run's status event, which is why the compact cases
+        // assert the explicit refusal's message.
         if let Some(tamper) = tamper {
             mutate_bypassing_triggers(
                 &config.database_path,
@@ -22887,7 +22914,7 @@ sys.stdout.write("\n")
         )
         .map(|result| result.deleted_rows);
         drop(maintenance);
-        (result, before, state())
+        (result, crossing, before, state())
     }
 
     /// NQ #27 part A control: a certified handle still re-proves every row
