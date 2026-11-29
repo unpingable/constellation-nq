@@ -23208,11 +23208,15 @@ sys.stdout.write("\n")
             drop(CollectionEngine::open(&holes_engine_config(&path)).expect("engine records"));
             let counted: i64 = rusqlite::Connection::open(&path)
                 .expect("probe")
-                .query_row("SELECT COUNT(*) FROM refusals", [], |row| row.get(0))
+                .query_row(
+                    "SELECT COUNT(DISTINCT evaluation_id) FROM refusals WHERE evaluation_id IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
                 .expect("refusals");
             assert!(
                 counted >= i64::try_from(refusals).unwrap_or(i64::MAX),
-                "each stale report recorded a refusal ({counted})"
+                "each stale report's evaluation recorded a refusal ({counted})"
             );
             let measure = || {
                 nq_store::start_sql_work_count();
