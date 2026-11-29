@@ -1938,6 +1938,9 @@ struct ValidationState {
     certified: std::cell::RefCell<Option<Box<ValidationWatermark>>>,
     /// Lazily built index of covered evaluations by run.
     run_evaluations: std::cell::RefCell<Option<history_scope::RunEvaluations>>,
+    /// Lazily built index, by run, of the evaluations beyond one reference
+    /// frontier (the rowid bound it starts after, and the index).
+    run_evaluations_beyond: std::cell::RefCell<Option<(i64, history_scope::RunEvaluations)>>,
 }
 
 impl Default for ValidationState {
@@ -1953,6 +1956,7 @@ impl Default for ValidationState {
             observed_retention: None,
             certified: std::cell::RefCell::new(None),
             run_evaluations: std::cell::RefCell::new(None),
+            run_evaluations_beyond: std::cell::RefCell::new(None),
         }
     }
 }
@@ -2485,6 +2489,7 @@ impl Store {
             observed_retention: None,
             certified: std::cell::RefCell::new(certified),
             run_evaluations: std::cell::RefCell::new(None),
+            run_evaluations_beyond: std::cell::RefCell::new(None),
         })
     }
 
@@ -11755,26 +11760,64 @@ fn run_evaluations_sql(columns: &str, bound: Option<i64>) -> String {
     )
 }
 
-/// For full validation, the rowids of every evaluation by run, in append
-/// order, from one scan (`trigger_run_id` is unindexed in schema 13, so per-run
-/// lookups would each scan the table). `None` for a scoped validation.
-fn run_evaluations_in_full(
-    connection: &Connection,
-    scope: Scope<'_>,
-) -> Result<Option<std::collections::HashMap<String, Vec<i64>>>, StoreError> {
-    if !scope.is_full() {
-        return Ok(None);
+/// Evaluation rowids by triggering run, in append order, from one scan of
+/// `evaluation_runs` (`trigger_run_id` is unindexed in schema 13, so per-run
+/// lookups would each scan the table, or for a scoped validation each scan
+/// the whole range beyond its frontier: work proportional to runs beyond
+/// times evaluations beyond, cartography #150). A full validation indexes
+/// every evaluation. A scoped validation indexes only the evaluations beyond
+/// its frontier, built on first use, which answer exactly the runs newer than
+/// that frontier (see [`run_evaluation_bound`]); any other run is left to
+/// its own lookup.
+struct RunEvaluationIndex<'a> {
+    scope: Scope<'a>,
+    built: Option<std::collections::HashMap<String, Vec<i64>>>,
+}
+
+impl<'a> RunEvaluationIndex<'a> {
+    fn new(scope: Scope<'a>) -> Self {
+        Self { scope, built: None }
     }
-    let mut by_run: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
-    let mut statement = connection.prepare(
-        "SELECT trigger_run_id, rowid FROM evaluation_runs
-         WHERE trigger_run_id IS NOT NULL ORDER BY evaluation_sequence",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        by_run.entry(row.get(0)?).or_default().push(row.get(1)?);
+
+    /// The evaluations of the run at `run_rowid`, when this index answers it
+    /// exactly; `None` sends the run to the per-run lookup. Each run is taken
+    /// once.
+    fn take(
+        &mut self,
+        run_id: &str,
+        run_rowid: i64,
+        connection: &Connection,
+    ) -> Result<Option<Vec<i64>>, StoreError> {
+        let bound = if self.scope.is_full() {
+            None
+        } else {
+            match run_evaluation_bound(self.scope.frontier(), run_rowid) {
+                Some(bound) => Some(bound),
+                None => return Ok(None),
+            }
+        };
+        if self.built.is_none() {
+            let mut by_run: std::collections::HashMap<String, Vec<i64>> =
+                std::collections::HashMap::new();
+            let (hint, range) = bound.map_or_else(
+                || (String::new(), String::new()),
+                |bound| ("NOT INDEXED ".to_owned(), format!(" AND rowid > {bound}")),
+            );
+            let mut statement = connection.prepare(&format!(
+                "SELECT trigger_run_id, rowid FROM evaluation_runs {hint}\
+                 WHERE trigger_run_id IS NOT NULL{range} ORDER BY evaluation_sequence"
+            ))?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                by_run.entry(row.get(0)?).or_default().push(row.get(1)?);
+            }
+            self.built = Some(by_run);
+        }
+        Ok(self
+            .built
+            .as_mut()
+            .map(|by_run| by_run.remove(run_id).unwrap_or_default()))
     }
-    Ok(Some(by_run))
 }
 
 /// Read the given evaluation rows, in the given order.
@@ -11821,15 +11864,15 @@ fn validate_admitted_evaluation_closures(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut covered = run_evaluations_in_full(connection, scope)?;
+    let mut covered = RunEvaluationIndex::new(scope);
     for (run_id, expected_detector_identity, expected_evaluator_artifact, run_rowid) in
         admitted_runs
     {
-        let evaluations = if let Some(rowids) = covered.as_mut().map(|map| map.remove(&run_id)) {
+        let evaluations = if let Some(rowids) = covered.take(&run_id, run_rowid, connection)? {
             evaluations_by_rowid(
                 connection,
                 "evaluation_id, detector_digest, evaluator_artifact_digest",
-                &rowids.unwrap_or_default(),
+                &rowids,
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -11918,17 +11961,14 @@ fn validate_admitted_run_result_documents(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut covered = run_evaluations_in_full(connection, scope)?;
+    let mut covered = RunEvaluationIndex::new(scope);
     for (run_id, instance_id, report_id, report_status, semantic_digest, detail, run_rowid) in
         admitted_results
     {
-        let evaluations = if let Some(rowids) = covered.as_mut().map(|map| map.remove(&run_id)) {
-            evaluations_by_rowid(
-                connection,
-                "detail_json",
-                &rowids.unwrap_or_default(),
-                |row| row.get::<_, Vec<u8>>(0),
-            )?
+        let evaluations = if let Some(rowids) = covered.take(&run_id, run_rowid, connection)? {
+            evaluations_by_rowid(connection, "detail_json", &rowids, |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?
         } else {
             let mut statement = connection.prepare(&run_evaluations_sql(
                 "detail_json",

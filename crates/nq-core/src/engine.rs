@@ -23072,6 +23072,100 @@ sys.stdout.write("\n")
     }
 
     #[test]
+    fn status_snapshot_work_is_linear_in_history_beyond_the_watermark() {
+        // cartography #150: every watcher run beyond the watermark found its
+        // evaluations by scanning the whole uncovered evaluation range, so a
+        // status export cost (runs beyond) x (evaluations beyond). One scan
+        // of that range per snapshot makes each added round cost the same.
+        let rounds: usize = std::env::var("NQ_SCALING_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(150);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("status-scaling.db");
+        let (mut store, config) = holes_fixture(&path, &[8.0, 1.0, 8.0], "status-scaling");
+        store
+            .append_genesis(&nq_store::GenesisInput {
+                genesis_id: "genesis-status-scaling".to_owned(),
+                legacy_manifest_digest: None,
+                created_at: timestamp(Utc::now()),
+                detail: canonical(&json!({"source": "test"})).expect("detail"),
+            })
+            .expect("sole genesis");
+        drop(store);
+        drop(CollectionEngine::open(&holes_engine_config(&path)).expect("engine records"));
+        let certified = || {
+            Store::open(&path)
+                .expect("probe")
+                .certified_watermark()
+                .expect("watermark")
+                .frontier
+        };
+        let frontier = certified();
+        let mut appended = 0usize;
+        let mut append = |count: usize| {
+            let mut store = Store::open(&path).expect("writer");
+            for _ in 0..count {
+                let load = if appended % 2 == 0 { 8.0 } else { 1.0 };
+                holes_collect(&mut store, &config, &format!("beyond-{appended:05}"), load);
+                appended += 1;
+            }
+        };
+        let measure = || {
+            nq_store::start_sql_work_count();
+            let store = Store::open_read_only(&path).expect("read-only open");
+            assert!(
+                engine_semantic_state(&store).is_some(),
+                "bounded path applies"
+            );
+            let bounded = status_snapshot_v3(&store).expect("bounded snapshot");
+            drop(store);
+            let work = nq_store::stop_sql_work_count().expect("counting");
+            let store = Store::open_read_only(&path).expect("read-only open");
+            let complete =
+                status_snapshot_v3_from_complete_history(&store).expect("complete snapshot");
+            assert_eq!(snapshot_content(&bounded), snapshot_content(&complete));
+            work
+        };
+        let base = measure();
+        append(rounds);
+        let first = measure();
+        append(rounds);
+        let second = measure();
+        assert_eq!(
+            certified(),
+            frontier,
+            "the watermark stayed put while history grew"
+        );
+        let connection = rusqlite::Connection::open(&path).expect("probe");
+        let triggered: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM evaluation_runs WHERE trigger_run_id IS NOT NULL AND rowid > ?1",
+                [frontier.max_rowid("evaluation_runs").unwrap_or(0)],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert!(
+            triggered >= i64::try_from(2 * rounds).unwrap_or(i64::MAX),
+            "each round adds a run-triggered evaluation beyond the watermark ({triggered})"
+        );
+        let first_increment = first.saturating_sub(base).max(1);
+        let second_increment = second.saturating_sub(first);
+        eprintln!(
+            "status snapshot SQL work: {base} -> {first} -> {second} \
+             (increments {first_increment}, {second_increment} per {rounds} rounds; \
+             {triggered} triggered evaluations beyond)"
+        );
+        // Linear work repeats the first increment; work proportional to the
+        // square of the uncovered history triples it.
+        assert!(
+            second_increment * 2 <= first_increment * 3,
+            "status snapshot work grew superlinearly: increments {first_increment} then \
+             {second_increment}"
+        );
+    }
+
+    #[test]
     fn bounded_status_snapshot_equals_the_complete_history_walk() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let (engine, watcher) = admitted_operator_beta_systemd_freshness_fixture(directory.path());
