@@ -627,6 +627,15 @@ impl RunEvaluations {
         Ok(Self { bound, by_run })
     }
 
+    /// An empty index of the evaluations beyond rowid `bound`, filled by
+    /// [`Self::extend`].
+    fn starting_after(bound: i64) -> Self {
+        Self {
+            bound: Some(bound),
+            by_run: std::collections::HashMap::new(),
+        }
+    }
+
     /// Fold in the evaluations appended beyond the index's bound, through
     /// rowid `through`.
     fn extend(&mut self, connection: &Connection, through: i64) -> Result<(), StoreError> {
@@ -859,6 +868,7 @@ pub fn watermark_path(database: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct StoreIdentity {
     pub genesis_id: String,
     pub schema_version: i64,
@@ -1480,6 +1490,40 @@ impl crate::Store {
             .map_err(StoreError::from)
     }
 
+    /// Local successor acquisitions holding only `provider_invocation_started`
+    /// whose run already has a committed local diagnostic artifact, among the
+    /// fences whose obligations rows beyond `frontier` can change (every
+    /// fence without a frontier), in acquisition order. These are the
+    /// acquisitions interrupted between their artifact commit and their
+    /// completion write.
+    pub fn local_successor_acquisitions_without_completion(
+        &self,
+        frontier: Option<&HistoryFrontier>,
+    ) -> Result<Vec<String>, StoreError> {
+        let scope = frontier.map_or(Scope::FULL, Scope::after);
+        let affected = scope.affected_with(
+            "intent.acquisition_id",
+            "local_successor_acquisition_intents",
+            &[("local_successor_acquisition_events", "acquisition_id")],
+            &[format!(
+                "SELECT named.acquisition_id FROM local_successor_acquisition_intents AS named \
+                 WHERE named.run_id IN (SELECT child.run_id FROM local_diagnostic_artifact_origins \
+                 AS child WHERE {})",
+                scope.new_rows("local_diagnostic_artifact_origins", "child"),
+            )],
+        );
+        self.ids_since(&format!(
+            "SELECT intent.acquisition_id FROM local_successor_acquisition_intents AS intent \
+             WHERE {affected} \
+             AND NOT EXISTS (SELECT 1 FROM local_successor_acquisition_events AS event \
+                 WHERE event.acquisition_id = intent.acquisition_id \
+                 AND event.phase = 'provider_intake_completed') \
+             AND EXISTS (SELECT 1 FROM local_diagnostic_artifact_origins AS origin \
+                 WHERE origin.run_id = intent.run_id) \
+             ORDER BY intent.acquisition_id"
+        ))
+    }
+
     /// Diagnostic artifacts whose commitment, payload, or origin is beyond
     /// `frontier`, in commitment order.
     pub fn diagnostic_artifact_ids_since(
@@ -1598,14 +1642,11 @@ impl crate::Store {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(StoreError::from)
         };
-        if let Some(bound) = self.run_evaluation_bound(run_id)? {
-            return beyond(Some(bound));
-        }
-        let mut cache = self.validation.run_evaluations.borrow_mut();
-        // Only committed rows enter the index. Outside a transaction every
+        // Only committed rows enter an index. Outside a transaction every
         // visible row is committed; inside one, the rows beyond the handle's
         // validated frontier may be this transaction's and may still roll
-        // back, so the index covers rows only through it.
+        // back, so an index covers rows only through it and the rest are
+        // read directly.
         let through = if self.connection.is_autocommit() {
             i64::MAX
         } else {
@@ -1615,6 +1656,28 @@ impl crate::Store {
                 .and_then(|frontier| frontier.max_rowid("evaluation_runs"))
                 .unwrap_or(i64::MIN)
         };
+        if let Some(bound) = self.run_evaluation_bound(run_id)? {
+            if through <= bound {
+                return beyond(Some(bound));
+            }
+            // Every run newer than the frontier asks for the same range, so
+            // index that range by run once instead of scanning it per run:
+            // a status export validates each run beyond the watermark, and
+            // per-run scans cost runs beyond x evaluations beyond
+            // (cartography #150).
+            let mut cache = self.validation.run_evaluations_beyond.borrow_mut();
+            if cache.as_ref().is_none_or(|(start, _)| *start != bound) {
+                *cache = Some((bound, RunEvaluations::starting_after(bound)));
+            }
+            let (_, index) = cache
+                .as_mut()
+                .ok_or_else(|| StoreError::Invariant("evaluation index was not built".into()))?;
+            index.extend(&self.connection, through)?;
+            let mut rowids = index.by_run.get(run_id).cloned().unwrap_or_default();
+            rowids.extend(beyond(Some(index.bound.unwrap_or(i64::MIN)))?);
+            return Ok(rowids);
+        }
+        let mut cache = self.validation.run_evaluations.borrow_mut();
         match cache.as_mut() {
             None => *cache = Some(RunEvaluations::build(&self.connection, through)?),
             Some(index) => index.extend(&self.connection, through)?,

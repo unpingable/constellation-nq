@@ -98,8 +98,12 @@ logical size and allocated blocks.
 
 Cooperating store operations serialize through the database operation lock.
 Before an ordinary write NQ checks the current envelope and attempts a
-TRUNCATE checkpoint. A held reader can prevent it; the write is refused rather
-than allowing another transaction to accumulate an unbounded WAL. Lock wait
+TRUNCATE checkpoint. A held reader can prevent it; the write then proceeds
+only under a page ceiling lowered by the frames the WAL file already holds, so
+the WAL cannot pass its envelope allowance, and is refused when even that
+ceiling is below the current database size (see
+[Writes while a reader holds the WAL](OPERATIONS.md#writes-while-a-reader-holds-the-wal)).
+Lock wait
 and SQLite busy handling are bounded. SQLite page limits, disabled cache spill,
 and explicit checkpoints provide the implemented bound under the supported
 SQLite/filesystem assumptions. They do not impose a filesystem quota on
@@ -164,20 +168,38 @@ always attempts expiry, and a capacity refusal by the admission preflight
 allows one immediate attempt between quanta. `nq doctor` prints the quantum
 and the earliest next attempt derived from the last committed expiry
 (`expiry_schedule`).
+One-shot local successor acquisitions adopt that derived last committed
+expiry as their attempt time; see OPERATIONS.md.
 An attempt expires in batches of at most 64 aged collections beyond the
 existing islands, each batch its own guarded transaction (one generation),
-releasing the operation lock between batches so a concurrent writer waits for
-at most one batch. One batch's locked work still grows with the retained
+releasing the operation lock between batches and giving concurrent writers
+an opportunity to acquire it. One batch's locked work still grows with the retained
 window (the full foreign-key check, the floor union and the run scan, about
 405 SQLite ticks per retained collection in the S4 harness), and it has not
 been measured at the production window in a release build, so a writer's
 5-second wait bound is not yet established at that scale. Batches continue
-for up to 20 seconds; whatever remains is
-deferred, and the collection path continues it at its next collection rather
-than at the next quantum. A later batch refused by a concurrent commit is
+within the default five-second soft attempt budget, checked only between
+atomic batches so one batch may exceed it; whatever remains is
+deferred. A long-lived collection engine continues that pending work at its
+next collection rather than at the next quantum. A one-shot local successor
+process does not retain the pending-continuation state across invocations;
+its next attempt follows the derived quantum or the capacity-refusal bypass. A later batch refused by a concurrent commit is
 retried up to three times within the budget; if it stays refused, the batches
 already committed are kept and the rest is deferred. A refused first batch is
-reported and retried at the next collection.
+reported. History-change refusals retry at the next collection. If an earlier
+attempt already established a pending continuation, contention preserves that
+continuation for the next collection too, including checkpoint/WAL contention.
+A successful drained attempt clears it. Initial contention with no known pending work, capacity refusals and
+disk-full refusals retain the ordinary quantum and capacity-bypass policy;
+they do not create a new per-collection retry loop. Batch size, attempt budget
+and writer wait limits are unchanged. Persistent contention can therefore add
+another bounded maintenance attempt to each collection while work remains
+pending; continued acquisition and eventual drainage must be observed.
+
+A commit visible in the pinned validation snapshot is included in its proof.
+Expiry still refuses if the retention boundary advanced while the snapshot was
+being established, or another commit changed the validated view before the
+deletion transaction acquired its write lock.
 
 Each evaluation records the lowest admitted-report sequence its envelope names
 (`min_cited_report_sequence`, derived at insert and re-derived by validation),
@@ -209,6 +231,13 @@ Roots that keep an island, and when they release it:
 | Diagnostic origin, successor acquisition | always (consumer lifetime unknown) | — |
 | Latest report per instance, latest acknowledged checkpoint per checkpoint contract, current status target, newest evaluation of each evaluation lineage | while it is the latest | an ordinary candidate |
 | Reports named by a surviving full evaluation | while that evaluation survives | an ordinary candidate |
+
+Released-island detection starts from finding and saved-check evaluation
+references, deduplicates them, and applies the same closure, custody, native-origin
+and newest-lineage conditions. The outer candidate enumeration no longer scans
+unrelated retained evaluations; existing closure and lineage probes retain their
+own costs. The cost can still follow the retained root references; other expiry
+phases still follow the retained window, so this supplies no maintenance deadline.
 
 The notification-custody hold engages only for a notification whose outbox
 row is bound to a finding event (`finding_event_id`). No shipped path binds
@@ -316,6 +345,16 @@ fails closed, as does a live root whose closure was compacted. A stale advisory
 watermark is not authority to delete. Reclaimed pages can be reused without
 reducing the main file's physical size.
 
+The shared stdio daemon spaces pending continuation opportunities by its
+smallest configured watcher collection interval, measured from completion of
+the previous normal opportunity. Its captured finite ready cohort must also
+finish or cancel. Deferred acquisitions do not postpone eligibility. The
+normal expiry quantum and capacity bypass still override that deferral;
+independent CLI and mixed/Unix engines keep their existing behavior. This
+spacing may reduce reclamation throughput and does not bound a single batch,
+writer contention or source-observation age. Observe committed retirement and
+freshness separately.
+
 ### What an expiry validates, and what it relies on
 
 Before retiring anything, an expiry validates, by type and by stored digest,
@@ -327,9 +366,31 @@ every row it relies on or changes:
   evaluation at or below the new floor, whether deleted, compacted or kept as
   an island, and every aged run with its reports, provider intakes and
   status events), inside the guarded transaction before any row changes;
+  when the plan retires nothing (every evaluation at or below the new floor
+  is an island and every aged run is protected), only the candidates newly
+  crossing the previous floors, as described below;
 - the store-level laws and stored digests of rows beyond the handle's
   validated frontier, and the declared form of every candidate after the
   change.
+
+A batch whose plan retires nothing deletes, compacts and repacks no history
+row: it advances the floors and folds the evaluations newly crossing the
+evaluation floor into the retired-lineage floors. It re-proves, by type and
+digest, exactly the candidates newly crossing the previous floors
+(evaluations, reports, provider intakes and status events beyond them, and
+the aged runs that are not existing islands) and derives the lineage floors
+from those evaluations only. Only an expiry compacts an evaluation, and only
+at or below the floor it sets, so every batch that moves the floors, retiring
+or not, refuses a compact evaluation above the previous floor before folding
+anything (a batch that returns without moving the floors writes nothing). Islands already below the previous floors are
+not re-proven by it: it neither changes them nor derives anything it writes
+from them, and corruption in one of them can only make the plan keep more
+rows, which is how it comes to retire nothing. A history mutation in such a
+batch fails it closed. A batch that retires anything re-proves every
+candidate, islands included, because kept rows decide which others are
+retired. In a store where every run is protected (each acquisition leaves a
+diagnostic origin), this keeps each batch's candidate validation
+proportional to the batch rather than to the retained islands.
 
 The certification relied on is a validation watermark that the handle
 verified when it opened or recorded itself, under the current retention
@@ -377,6 +438,12 @@ compared` claim rests on it.
 `nq admin validate --full` always validates every row. It compares the
 previous certification only when it holds under the same retention boundary
 and otherwise reports `"prior_certification": "superseded_by_generation"`.
+The command's history checks and retention report use one read snapshot.
+An expiry or append that commits during that scan prevents publication of its
+certificate; the already validated snapshot remains the reported result and
+the newer sidecar is preserved. Full validation does not hold the operation
+guard throughout those scans. The [operations guide](OPERATIONS.md#full-validation-during-collection)
+describes publication and WAL capacity limits.
 
 Expiry is maintenance. A refused expiry (capacity, checkpoint contention, or
 history changed by a concurrent writer during validation) is logged with its

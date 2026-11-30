@@ -3,6 +3,7 @@
 use crate::history_scope::{ExpiryDelta, OpenValidation, RetentionWitness};
 use crate::{CanonicalDocument, HistoryFrontier, Scope, Store, StoreError, ValidationState};
 use rusqlite::{Connection, OptionalExtension, params};
+use crate::operation_timing::PhaseTiming;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -35,6 +36,23 @@ fn crash_phase_for_test(phase: &str, exit_code: i32) {
     if std::env::var("NQ_RETENTION_CRASH_PHASE").as_deref() == Ok(phase) {
         std::process::exit(exit_code);
     }
+}
+
+// One-shot fault injection; absent from production builds.
+#[cfg(test)]
+type ExpiryTestHook = Box<dyn FnOnce(&Connection) -> Result<(), StoreError>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPIRY_TEST_HOOK: std::cell::RefCell<Option<(&'static str, ExpiryTestHook)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn expiry_test_hook(connection: &Connection, phase: &str) -> Result<(), StoreError> {
+    let hook = EXPIRY_TEST_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(wanted, _)| *wanted == phase) { slot.take() } else { None }
+    });
+    if let Some((_, hook)) = hook { hook(connection)?; }
+    Ok(())
 }
 
 fn present(connection: &Connection) -> Result<bool, StoreError> {
@@ -527,6 +545,7 @@ fn prefix_may_advance(
     cutoff: &str,
     b: &RetentionBoundary,
 ) -> Result<bool, StoreError> {
+    let _timing = PhaseTiming::start("expiry.prefix_probe");
     Ok(connection.query_row(
         "WITH first_runs(run_id) AS (
             SELECT run_id FROM raw_submissions WHERE submission_id=(SELECT submission_id FROM admitted_reports WHERE report_sequence>?2 ORDER BY report_sequence LIMIT 1)
@@ -559,16 +578,22 @@ fn released_islands(connection: &Connection, b: &RetentionBoundary) -> Result<i6
     }
     let live = live_finding_event_sql("f");
     let newest = lineage_newest_sql("e");
+    // Only finding/saved-check roots can release an island. UNION keeps an
+    // evaluation with several roots counted once; CROSS JOIN starts with
+    // those references rather than scanning unrelated retained evaluations.
     Ok(connection.query_row(
         &format!(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM evaluation_runs e WHERE e.evaluation_sequence<=?1 AND e.source_expired=0
-               AND (EXISTS(SELECT 1 FROM finding_events f WHERE f.evaluation_id=e.evaluation_id) OR EXISTS(SELECT 1 FROM saved_check_events c WHERE c.evaluation_id=e.evaluation_id))
+            "SELECT COUNT(*) FROM (
+               SELECT evaluation_id FROM finding_events WHERE evaluation_id IS NOT NULL
+               UNION SELECT evaluation_id FROM saved_check_events WHERE evaluation_id IS NOT NULL
+             ) roots CROSS JOIN evaluation_runs e ON e.evaluation_id=roots.evaluation_id
+             WHERE e.evaluation_sequence<=?1 AND e.source_expired=0
                AND NOT EXISTS(SELECT 1 FROM finding_events f WHERE f.evaluation_id=e.evaluation_id AND {live})
                AND NOT EXISTS(SELECT 1 FROM saved_check_events c WHERE c.evaluation_id=e.evaluation_id AND c.outcome='claimed' AND NOT EXISTS(SELECT 1 FROM saved_check_events t WHERE t.evaluation_id=c.evaluation_id AND t.outcome IN ('refused','passed','failed')))
                AND NOT EXISTS(SELECT 1 FROM local_diagnostic_artifact_origins o WHERE o.evaluation_id=e.evaluation_id)
                AND NOT EXISTS(SELECT 1 FROM local_diagnostic_artifact_origins o WHERE o.run_id=e.trigger_run_id)
                AND NOT EXISTS(SELECT 1 FROM local_successor_acquisition_intents s WHERE s.run_id=e.trigger_run_id)
-               AND NOT {newest})"
+               AND NOT {newest}"
         ),
         [b.evaluation_floor],
         |r| r.get(0),
@@ -676,6 +701,7 @@ pub(crate) fn live_finding_event_sql(e: &str) -> String {
 /// disposition: island, compact, or delete), `expiry_compact_reports`, and
 /// `expiry_dead_runs` (runs whose closure retires; `anchor=1` keeps the run
 /// row because a compact report names it).
+#[derive(Debug, Eq, PartialEq)]
 struct ExpiryPlan {
     evaluation_floor: i64,
     report_floor: i64,
@@ -692,6 +718,7 @@ fn plan_expiry(
     cutoff: &str,
     before: &RetentionBoundary,
     max_candidate_runs: Option<usize>,
+    indexed: bool,
 ) -> Result<ExpiryPlan, StoreError> {
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS expiry_runs(run_id TEXT PRIMARY KEY); DELETE FROM expiry_runs;
@@ -725,7 +752,7 @@ fn plan_expiry(
         let rf: i64 = tx.query_row("SELECT MAX(?1, COALESCE((SELECT MIN(a.report_sequence)-1 FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE a.report_sequence>?1 AND r.run_id NOT IN (SELECT run_id FROM expiry_runs)),(SELECT MAX(report_sequence) FROM admitted_reports),?1))", [before.report_floor], |r| r.get(0))?;
         let inf: i64 = tx.query_row("SELECT MAX(?1, COALESCE((SELECT MIN(p.intake_sequence)-1 FROM provider_intake_attempts p LEFT JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE p.intake_sequence>?1 AND p.history_expired=0 AND (l.run_id IS NULL OR l.run_id NOT IN (SELECT run_id FROM expiry_runs))),(SELECT MAX(intake_sequence) FROM provider_intake_attempts),?1))", [before.intake_floor], |r| r.get(0))?;
         let sf: i64 = tx.query_row("SELECT MAX(?1, COALESCE((SELECT MIN(status_sequence)-1 FROM status_events WHERE status_sequence>?1 AND run_id IS NOT NULL AND run_id NOT IN (SELECT run_id FROM expiry_runs)),(SELECT MAX(status_sequence) FROM status_events WHERE run_id IS NOT NULL),?1))", [before.status_floor], |r| r.get(0))?;
-        tx.execute("DELETE FROM expiry_runs WHERE run_id IN(SELECT trigger_run_id FROM evaluation_runs WHERE evaluation_sequence>?1 UNION SELECT r.run_id FROM raw_submissions r JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE a.report_sequence>?2 UNION SELECT l.run_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE p.intake_sequence>?3 UNION SELECT run_id FROM status_events WHERE status_sequence>?4)", params![ef, rf, inf, sf])?;
+        prune_expiry_runs(tx, (ef, rf, inf, sf), indexed)?;
         let after: i64 = tx.query_row("SELECT COUNT(*) FROM expiry_runs", [], |r| r.get(0))?;
         if after == run_count {
             break (ef, rf, inf, sf);
@@ -786,6 +813,27 @@ fn plan_expiry(
         affected_evaluations,
         candidates_remaining,
     })
+}
+
+const INDEXED_EXPIRY_PRUNE_SQL: &str = "DELETE FROM expiry_runs AS x WHERE
+            EXISTS(SELECT 1 FROM evaluation_runs e INDEXED BY expiry_evaluation_runs_trigger_lookup WHERE e.trigger_run_id=x.run_id AND e.evaluation_sequence>?1)
+            OR EXISTS(SELECT 1 FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id=x.run_id AND a.report_sequence>?2)
+            OR EXISTS(SELECT 1 FROM local_watcher_provider_intakes l CROSS JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id=x.run_id AND p.intake_sequence>?3)
+            OR EXISTS(SELECT 1 FROM status_events s WHERE s.run_id=x.run_id AND s.status_sequence>?4)";
+
+fn prune_expiry_runs(
+    tx: &Connection,
+    (ef, rf, inf, sf): (i64, i64, i64, i64),
+    indexed: bool,
+) -> Result<usize, StoreError> {
+    if indexed {
+        // Probe each candidate's indexed links. Enumerating all retained
+        // rows above the floors repeats a whole-history scan per batch.
+        return Ok(tx.execute(INDEXED_EXPIRY_PRUNE_SQL, params![ef,rf,inf,sf])?);
+    }
+    // Allocation/contention fallback deliberately uses the original scan;
+    // correlated evaluation probes without the lookup would scan per run.
+    Ok(tx.execute("DELETE FROM expiry_runs WHERE run_id IN(SELECT trigger_run_id FROM evaluation_runs WHERE evaluation_sequence>?1 UNION SELECT r.run_id FROM raw_submissions r JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE a.report_sequence>?2 UNION SELECT l.run_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE p.intake_sequence>?3 UNION SELECT run_id FROM status_events WHERE status_sequence>?4)", params![ef, rf, inf, sf])?)
 }
 
 /// Operator-facing retention state (`nq doctor`): the expired-through
@@ -862,6 +910,17 @@ pub struct CapacityReport {
 impl Store {
     pub fn retention_boundary(&self) -> Result<RetentionBoundary, StoreError> {
         boundary(&self.connection)
+    }
+    /// The cutoff recorded by the last committed expiry, if any. Read-only.
+    ///
+    /// # Errors
+    /// Returns an error when the retention metadata cannot be read.
+    pub fn retention_cutoff(&self) -> Result<Option<String>, StoreError> {
+        Ok(self.connection.query_row(
+            "SELECT cutoff FROM retention_state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
     }
     /// The retention state `nq doctor` reports. Read-only.
     #[allow(clippy::too_many_lines)]
@@ -1073,7 +1132,10 @@ impl Store {
     /// does not cover); `validate_candidates` runs inside the guarded
     /// transaction after the deletion plan is selected and before any row
     /// changes, with every candidate the plan may delete, compact or keep as
-    /// an island. When this handle verified or recorded a watermark under the
+    /// an island, or, when the plan retires nothing, with the candidates
+    /// newly crossing the previous floors (a compact evaluation above the
+    /// previous floor refuses a batch that would move the floors). When this handle verified or
+    /// recorded a watermark under the
     /// current retention boundary, the in-lock store checks are then scoped to
     /// the rows beyond the handle's validated frontier plus those candidates,
     /// and the watermark is carried forward to the new boundary after commit.
@@ -1093,21 +1155,25 @@ impl Store {
             cutoff,
             None,
             None,
-            |store: &Self| validate(store).map(|()| None),
+            |store: &Self, _, _| validate(store).map(|()| None),
             validate_candidates,
         )
     }
 
     /// [`Self::expire_ordinary_before_certified`] for a caller whose
-    /// snapshot validation covers every semantic plane beyond this handle's
+    /// snapshot validation receives the exact append bounds it must certify and
+    /// covers every semantic plane beyond this handle's
     /// certification under `engine_rules` and returns the resulting
     /// certification. Before the expiry carries the handle's certification
     /// forward, that validation is promoted into it: the store-level laws of
     /// the rows beyond the certified frontier are validated in the same
-    /// snapshot and the certification is extended to the snapshot frontier
-    /// (as [`Self::record_validation_watermark`] extends an applied
-    /// watermark), so the carried watermark covers the current frontier
-    /// rather than the one this handle certified when it opened.
+    /// snapshot and the certification is extended to the snapshot frontier.
+    /// A supplied comparison watermark requires a full semantic replay, including
+    /// comparison of its same-rule semantic heads at its frontier. This handles
+    /// a foreign expiry that advanced beyond this resident handle's validation.
+    /// As with [`Self::record_validation_watermark`], the carried watermark
+    /// covers the validated frontier rather than the one this handle originally
+    /// certified when it opened.
     ///
     /// With `max_candidate_runs`, the expiry is one batch: it selects at most
     /// that many aged runs beyond the floors (oldest first) besides the
@@ -1124,14 +1190,14 @@ impl Store {
     ) -> Result<RetentionResult, E>
     where
         E: From<StoreError>,
-        F: FnOnce(&Self) -> Result<crate::SemanticCertification, E>,
+        F: FnOnce(&Self, &crate::HistoryFrontier, Option<&crate::ValidationWatermark>) -> Result<crate::SemanticCertification, E>,
         G: FnOnce(&Self, &ExpiryCandidates) -> Result<(), E>,
     {
         self.expire_ordinary_before_inner(
             cutoff,
             Some(engine_rules),
             max_candidate_runs,
-            |store: &Self| validate(store).map(Some),
+            |store: &Self, bounds, prior| validate(store, bounds, prior).map(Some),
             validate_candidates,
         )
     }
@@ -1146,7 +1212,7 @@ impl Store {
     ) -> Result<RetentionResult, E>
     where
         E: From<StoreError>,
-        F: FnOnce(&Self) -> Result<Option<crate::SemanticCertification>, E>,
+        F: FnOnce(&Self, &crate::HistoryFrontier, Option<&crate::ValidationWatermark>) -> Result<Option<crate::SemanticCertification>, E>,
         G: FnOnce(&Self, &ExpiryCandidates) -> Result<(), E>,
     {
         chrono::DateTime::parse_from_rfc3339(cutoff)
@@ -1161,28 +1227,41 @@ impl Store {
                 candidates_remaining: false,
             });
         }
-        let data_version: i64 = self
-            .connection
-            .query_row("PRAGMA data_version", [], |r| r.get(0))
-            .map_err(StoreError::from)
-            .map_err(E::from)?;
-        let (proof, promoted) = self.with_read_snapshot(|store, bounds| {
-            let semantic = validate(store)?;
+        let snapshot_timing = PhaseTiming::start("expiry.snapshot_validation");
+        let (proof @ (_, _, snapshot_version), promoted) = self.with_read_snapshot(|store, bounds| {
+            // Measure the version of the pinned read view. A writer that
+            // committed before it was pinned is covered by this validation.
+            let data_version: i64 = store
+                .connection
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(StoreError::from)
+                .map_err(E::from)?;
+            let boundary = store.retention_boundary().map_err(E::from)?;
+            // A new expiry may retire or reuse rows below the frontier
+            // observed before this snapshot. Re-anchor on the next attempt.
+            if boundary != current {
+                return Err(E::from(StoreError::Refused(
+                    crate::Refusal::HistoryChanged("during"),
+                )));
+            }
+            let comparison = match engine_rules {
+                Some(rules) => store.promotion_comparison(bounds, rules).map_err(E::from)?,
+                None => None,
+            };
+            let semantic = validate(store, bounds, comparison.as_deref())?;
             let promoted = match (semantic, engine_rules) {
                 (Some(semantic), Some(rules)) => {
-                    store.promoted_certification(bounds, semantic, rules).map_err(E::from)?
+                    store.promoted_certification(bounds, semantic, rules, comparison.as_deref()).map_err(E::from)?
                 }
                 _ => None,
             };
             Ok::<_, E>((
-                (
-                    bounds.clone(),
-                    store.retention_boundary().map_err(E::from)?,
-                    data_version,
-                ),
+                (bounds.clone(), boundary, data_version),
                 promoted.map(|watermark| (watermark, bounds.clone())),
             ))
         })?;
+        drop(snapshot_timing);
+        let promotion_timing = PhaseTiming::start("expiry.promotion");
         if let Some((watermark, bounds)) = promoted {
             // The handle has now validated, by the same rules as an open,
             // everything through the snapshot frontier: it certifies it.
@@ -1196,20 +1275,23 @@ impl Store {
                 open_frontier: Some(bounds.clone()),
                 store_validated: Some(bounds),
                 may_record,
+                provider_intakes_validated_in_snapshot: false,
                 prior,
                 prior_superseded,
                 open_retention,
                 observed_retention,
                 certified: std::cell::RefCell::new(Some(Box::new(watermark))),
                 run_evaluations: std::cell::RefCell::new(None),
+                run_evaluations_beyond: std::cell::RefCell::new(None),
             };
         }
+        drop(promotion_timing);
         let after: i64 = self
             .connection
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(StoreError::from)
             .map_err(E::from)?;
-        if after != data_version {
+        if after != snapshot_version {
             return Err(E::from(StoreError::Refused(
                 crate::Refusal::HistoryChanged("during"),
             )));
@@ -1218,14 +1300,24 @@ impl Store {
         let mut failure: Option<E> = None;
         let result = {
             let mut pending = validate_candidates;
+            let mut validated: Option<ExpiryCandidates> = None;
             let mut wrapper = |store: &Self, candidates: &ExpiryCandidates| -> Result<(), StoreError> {
+                if let Some(previous) = &validated {
+                    return if previous == candidates {
+                        Ok(())
+                    } else {
+                        Err(StoreError::Refused(crate::Refusal::HistoryChanged("after")))
+                    };
+                }
                 let Some(validate) = pending.take() else {
-                    return Ok(());
+                    return Err(StoreError::Invariant("expiry candidate validation already failed".into()));
                 };
                 validate(store, candidates).map_err(|error| {
                     failure = Some(error);
                     StoreError::Invariant("expiry candidate validation failed".into())
-                })
+                })?;
+                validated = Some(candidates.clone());
+                Ok(())
             };
             if supplied {
                 self.expire_ordinary_before_checked(cutoff, Some(&proof), Some(&mut wrapper), max_candidate_runs)
@@ -1254,27 +1346,37 @@ impl Store {
         bounds: &HistoryFrontier,
         semantic: crate::SemanticCertification,
         engine_rules: &str,
+        comparison: Option<&crate::ValidationWatermark>,
     ) -> Result<Option<crate::ValidationWatermark>, StoreError> {
         let current = witness(&self.connection)?;
-        let Some(certified) = self.carriable_watermark(&current) else {
-            return Ok(None);
-        };
-        if certified.engine_rules != engine_rules
-            || certified.frontier.tables.iter().any(|(table, frontier)| {
-                frontier.max_rowid > bounds.max_rowid(table)
-            })
-        {
-            return Ok(None);
-        }
         let Some(identity) = self.store_identity()? else {
             return Ok(None);
         };
         if identity.retention != current {
             return Ok(None);
         }
-        self.validate_history_since(&certified.frontier)?;
-        let frontier =
-            HistoryFrontier::certify(&self.connection, Some(&certified.frontier), bounds, None)?;
+        let frontier = if let Some(prior) = comparison {
+            // The callback replayed every semantic plane, comparing the current
+            // generation's semantic certificate. Independently revalidate every
+            // Store row and compare its complete certified content chains.
+            self.validate_history(Scope::FULL)?;
+            HistoryFrontier::certify(&self.connection, None, bounds, Some(prior))?
+        } else {
+            let Some(certified) = self.carriable_watermark(&current) else {
+                return Ok(None);
+            };
+            if certified.engine_rules != engine_rules
+                || certified
+                    .frontier
+                    .tables
+                    .iter()
+                    .any(|(table, frontier)| frontier.max_rowid > bounds.max_rowid(table))
+            {
+                return Ok(None);
+            }
+            self.validate_history_since(&certified.frontier)?;
+            HistoryFrontier::certify(&self.connection, Some(&certified.frontier), bounds, None)?
+        };
         Ok(Some(crate::history_scope::build_watermark(
             &identity,
             engine_rules,
@@ -1282,6 +1384,50 @@ impl Store {
             semantic,
             crate::now_utc(),
         )))
+    }
+
+    /// A resident handle may be behind a foreign expiry's frontier and unable
+    /// to adopt its certification. Preserve the current sidecar as a comparison
+    /// for a full snapshot replay rather than discarding that replay forever.
+    fn promotion_comparison(
+        &self,
+        bounds: &HistoryFrontier,
+        engine_rules: &str,
+    ) -> Result<Option<Box<crate::ValidationWatermark>>, StoreError> {
+        if !self.validation.may_record || self.validation.store_validated.is_none() {
+            return Ok(None);
+        }
+        let current = witness(&self.connection)?;
+        if self
+            .carriable_watermark(&current)
+            .is_some_and(|w| w.engine_rules == engine_rules)
+        {
+            return Ok(None);
+        }
+        let (Some(path), Some(identity)) = (self.path.as_ref(), self.store_identity()?) else {
+            return Ok(None);
+        };
+        let crate::history_scope::SidecarState::Present(prior) =
+            crate::history_scope::read_sidecar(path)
+        else {
+            return Ok(None);
+        };
+        crate::history_scope::refuse_foreign(path, &prior, Some(&identity))?;
+        if !crate::history_scope::applies(&prior, &identity) {
+            return Ok(None);
+        }
+        if prior
+            .frontier
+            .tables
+            .iter()
+            .any(|(table, frontier)| frontier.max_rowid > bounds.max_rowid(table))
+        {
+            return Err(StoreError::Refused(crate::Refusal::HistoryChanged(
+                "during",
+            )));
+        }
+        crate::history_scope::verify_watermark(&self.connection, &prior)?;
+        Ok(Some(prior))
     }
 
     /// The watermark this handle may carry across an expiry: one it verified
@@ -1302,14 +1448,56 @@ impl Store {
             .cloned()
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// An indexed attempt may need pages before reclamation releases them.
+    /// Retry once without that optimization only after a pre-commit failure
+    /// has unwound the whole transaction. The same immutable history proof
+    /// is checked again; successful typed candidate validation is memoized
+    /// above only for that exact history and candidate set.
     fn expire_ordinary_before_checked(
+        &mut self,
+        cutoff: &str,
+        proof: Option<&(HistoryFrontier, RetentionBoundary, i64)>,
+        mut validate_candidates: Option<CandidateValidator<'_>>,
+        max_candidate_runs: Option<usize>,
+    ) -> Result<RetentionResult, StoreError> {
+        let mut attempt = ExpiryAttempt::default();
+        let result = self.expire_ordinary_before_attempt(
+            cutoff, proof,
+            match validate_candidates.as_mut() { Some(v) => Some(&mut **v), None => None },
+            max_candidate_runs, proof.is_some(), &mut attempt,
+        );
+        let capacity_failure = matches!(&result,
+            Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
+                if code.code == rusqlite::ErrorCode::DiskFull)
+            || matches!(&result, Err(StoreError::Refused(crate::Refusal::Contention(_))));
+        if !attempt.lookup_started || attempt.commit_started || !capacity_failure
+            || !self.connection.is_autocommit()
+        {
+            return result;
+        }
+        let retry_timing = PhaseTiming::start("expiry.scalar_retry");
+        retry_timing.value("retry", 1);
+        #[cfg(test)]
+        expiry_test_hook(&self.connection, "before_scalar_retry")?;
+        // Re-enter through normal capacity admission, transaction acquisition,
+        // history-proof validation, planning and all final integrity checks.
+        self.expire_ordinary_before_attempt(
+            cutoff, proof, validate_candidates, max_candidate_runs, false,
+            &mut ExpiryAttempt::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn expire_ordinary_before_attempt(
         &mut self,
         cutoff: &str,
         proof: Option<&(HistoryFrontier, RetentionBoundary, i64)>,
         validate_candidates: Option<CandidateValidator<'_>>,
         max_candidate_runs: Option<usize>,
+        use_lookup: bool,
+        attempt: &mut ExpiryAttempt,
     ) -> Result<RetentionResult, StoreError> {
+        let phase_timing = PhaseTiming::start("expiry.attempt");
         chrono::DateTime::parse_from_rfc3339(cutoff)
             .map_err(|e| StoreError::Invariant(format!("invalid expiry cutoff: {e}")))?;
         self.require_current_schema()?;
@@ -1327,6 +1515,7 @@ impl Store {
         self.connection.pragma_update(None, "synchronous", "FULL")?;
         let store: &Self = self;
         let tx = store.shared_immediate_transaction()?;
+        let locked_timing = PhaseTiming::start("expiry.locked_validation");
         let current = validate_boundary_header(&tx)?;
         if !prefix_may_advance(&tx, cutoff, &current)? {
             tx.rollback()?;
@@ -1368,7 +1557,30 @@ impl Store {
             }
         }
         let before = boundary(&tx)?;
-        let plan = plan_expiry(&tx, cutoff, &before, max_candidate_runs)?;
+        drop(locked_timing);
+        // The lookup also bounds planning's candidate-link probes. Build it
+        // only after the original proof and scoped/full history validation.
+        // A failed allocation unwinds the whole transaction before the
+        // existing scalar retry; no candidate has been accepted at this point.
+        let indexed = use_lookup;
+        if indexed {
+            attempt.lookup_started = true;
+            #[cfg(test)]
+            expiry_test_hook(&tx, "before_lookup_creation")?;
+            let _lookup_timing = PhaseTiming::start("expiry.lookup_creation");
+            tx.execute_batch("CREATE INDEX expiry_evaluation_runs_trigger_lookup ON evaluation_runs(trigger_run_id)")?;
+            #[cfg(test)]
+            crash_phase_for_test("after_lookup_creation", 74);
+        }
+        let plan_timing = PhaseTiming::start("expiry.planning");
+        let plan = plan_expiry(&tx, cutoff, &before, max_candidate_runs, indexed)?;
+        plan_timing.value("generation_before", before.generation);
+        plan_timing.value("report_floor_before", before.report_floor);
+        plan_timing.value("report_floor_after", plan.report_floor);
+        plan_timing.value("affected_runs", plan.affected_runs);
+        plan_timing.value("affected_evaluations", plan.affected_evaluations);
+        plan_timing.value("candidates_remaining", i64::from(plan.candidates_remaining));
+        drop(plan_timing);
         let (ef, rf, inf, sf) = (plan.evaluation_floor, plan.report_floor, plan.intake_floor, plan.status_floor);
         let floors_moved = (ef, rf, inf, sf)
             != (
@@ -1385,9 +1597,50 @@ impl Store {
                 candidates_remaining: false,
             });
         }
+        // A batch that retires nothing (every candidate run is protected and
+        // every evaluation at or below the floor is an island) deletes and
+        // rewrites no history row; it moves the floors and folds the rows
+        // newly crossing them into the retired-lineage floors. It re-proves
+        // exactly those newly crossing rows; a compact evaluation among them
+        // refuses the batch below. Islands already below the
+        // previous floors are neither changed nor read for anything it
+        // writes; they can only have kept more rows, never fewer (NQ #27:
+        // with every run an island, re-proving them all made each such batch
+        // O(islands)). A batch that retires anything re-proves every
+        // candidate, islands included, because kept rows decide which others
+        // are retired.
+        let retires: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM expiry_evaluations WHERE disposition<>'island')
+                 OR EXISTS(SELECT 1 FROM expiry_runs WHERE run_id NOT IN (SELECT run_id FROM expiry_protected))
+                 OR EXISTS(SELECT 1 FROM expiry_compact_reports)",
+            [],
+            |r| r.get(0),
+        )?;
+        // Only an expiry compacts an evaluation, and only at or below the
+        // floor it sets, so a compact record above the previous floor was
+        // written out of band. The planned full evaluations, and so the
+        // crossing proof, do not include it, yet lineage folding would read
+        // it: refuse instead.
+        let compact_beyond: Option<i64> = tx
+            .query_row(
+                "SELECT evaluation_sequence FROM evaluation_runs
+                 WHERE evaluation_sequence>?1 AND source_expired<>0
+                 ORDER BY evaluation_sequence LIMIT 1",
+                [before.evaluation_floor],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sequence) = compact_beyond {
+            return Err(StoreError::Integrity(format!(
+                "evaluation {sequence} is a compact record above the retention floor {}",
+                before.evaluation_floor
+            )));
+        }
         if let Some(validate_candidates) = validate_candidates {
-            let candidates = expiry_candidates(&tx)?;
-            validate_candidate_digests(&tx)?;
+            let _candidate_timing = PhaseTiming::start("expiry.candidate_validation");
+            let crossing = (!retires).then_some(&before);
+            let candidates = expiry_candidates(&tx, crossing)?;
+            validate_candidate_digests(&tx, crossing)?;
             validate_candidates(store, &candidates)?;
         }
         let mut next = RetentionBoundary {
@@ -1401,6 +1654,7 @@ impl Store {
             .generation
             .checked_add(1)
             .ok_or_else(|| StoreError::Invariant("retention generation exhausted".into()))?;
+        let mutation_timing = PhaseTiming::start("expiry.mutations");
         let old: Vec<u8> = tx.query_row(
             "SELECT lineage_floors_json FROM retention_state WHERE singleton=1",
             [],
@@ -1408,7 +1662,16 @@ impl Store {
         )?;
         let mut floors: Vec<LineageFloor> =
             serde_json::from_slice(&old).map_err(|e| StoreError::Integrity(e.to_string()))?;
-        let retired:Vec<LineageFloor>=tx.prepare("SELECT detector_id,detector_version,MAX(evaluation_revision) FROM evaluation_runs WHERE evaluation_sequence<=?1 GROUP BY detector_id,detector_version")?.query_map([ef],|r|Ok(LineageFloor{detector_id:r.get(0)?,detector_version:r.get(1)?,revision:r.get(2)?}))?.collect::<Result<_,_>>()?;
+        // Every evaluation at or below the previous floor was folded in by an
+        // earlier generation and the floors only grow, so a batch that
+        // retires nothing folds in only the evaluations newly crossing the
+        // floor: the rows it re-proved above.
+        let lower = if retires {
+            i64::MIN
+        } else {
+            before.evaluation_floor
+        };
+        let retired:Vec<LineageFloor>=tx.prepare("SELECT detector_id,detector_version,MAX(evaluation_revision) FROM evaluation_runs WHERE evaluation_sequence<=?1 AND evaluation_sequence>?2 GROUP BY detector_id,detector_version")?.query_map(params![ef, lower],|r|Ok(LineageFloor{detector_id:r.get(0)?,detector_version:r.get(1)?,revision:r.get(2)?}))?.collect::<Result<_,_>>()?;
         for f in retired {
             if let Some(old) = floors.iter_mut().find(|old| {
                 old.detector_id == f.detector_id && old.detector_version == f.detector_version
@@ -1441,6 +1704,8 @@ impl Store {
         // the end of the transaction (and by the explicit foreign-key check
         // below) instead of between the two statements.
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+        // Keep the same lookup through parent deletion/repacking, then drop
+        // it before final validation/commit. Foreign keys remain enabled.
         let mut deleted = 0usize;
         // Evaluations at or below the floor that are neither islands nor
         // compact decision records retire with their watermarks and refusals.
@@ -1465,15 +1730,23 @@ impl Store {
             ("watcher_runs", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=0)")),
         ] {
             deleted += mutation.apply(&tx, table, delta.as_mut())?;
+            #[cfg(test)]
+            if indexed && deleted > 0 { expiry_test_hook(&tx, "after_mutation")?; }
         }
         // Anchor runs are kept unchanged (not counted as deleted or
         // compacted); re-inserting them after their neighbours' deletion
         // packs them into fewer pages.
-        Mutation::Repack(None, "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)").apply(
-            &tx,
-            "watcher_runs",
-            delta.as_mut(),
-        )?;
+        let anchors = Mutation::Repack(
+            None,
+            "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)",
+        )
+        .apply(&tx, "watcher_runs", delta.as_mut())?;
+
+        if indexed {
+            tx.execute_batch("DROP INDEX expiry_evaluation_runs_trigger_lookup")?;
+            #[cfg(test)]
+            crash_phase_for_test("after_lookup_drop", 75);
+        }
         let retire_ids:Vec<String>=tx.prepare("SELECT intake_id FROM provider_intake_attempts WHERE history_expired=0 AND intake_sequence<=?1 AND intake_id IN (SELECT intake_id FROM expiry_links)")?.query_map([inf],|r|r.get(0))?.collect::<Result<_,_>>()?;
         for id in &retire_ids {
             let (run,submission,report,digest):(String,Option<String>,Option<String>,Option<String>)=tx.query_row("SELECT run_id,submission_id,report_id,semantic_digest FROM expiry_links WHERE intake_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
@@ -1507,12 +1780,20 @@ impl Store {
         for id in &retire_ids {
             tx.execute("INSERT INTO expiry_retired_intakes VALUES(?1)", [id])?;
         }
-        Mutation::Repack(None, "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)").apply(
-            &tx,
-            "provider_intake_attempts",
-            delta.as_mut(),
-        )?;
+        let intakes = Mutation::Repack(
+            None,
+            "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)",
+        )
+        .apply(&tx, "provider_intake_attempts", delta.as_mut())?;
+        let changed = deleted.saturating_add(anchors).saturating_add(intakes);
+        if !retires && changed != 0 {
+            return Err(StoreError::Invariant(format!(
+                "an expiry batch with no retirement changed {changed} history rows"
+            )));
+        }
         tx.execute("UPDATE retention_state SET generation=?1,evaluation_floor=?2,report_floor=?3,intake_floor=?4,status_floor=?5,cutoff=?6,lineage_floors_json=?7,delete_enabled=0 WHERE singleton=1",params![next.generation,ef,rf,inf,sf,cutoff,document.as_bytes()])?;
+        drop(mutation_timing);
+        let boundary_timing = PhaseTiming::start("expiry.final_boundary_validation");
         // The resulting boundary is validated in full except for retired
         // commitments: with a scoped validation, only those retired by this
         // transaction are recomputed (the rest were certified unchanged).
@@ -1521,10 +1802,13 @@ impl Store {
         } else {
             validate_boundary(&tx)?;
         }
+        drop(boundary_timing);
+        let fk_timing = PhaseTiming::start("expiry.foreign_key_check");
         let violations: i64 =
             tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
                 r.get(0)
             })?;
+        drop(fk_timing);
         if violations != 0 {
             return Err(StoreError::Integrity(
                 "expiry closure has surviving foreign-key references".into(),
@@ -1532,6 +1816,7 @@ impl Store {
         }
         // Carry the certification forward inside the transaction, where the
         // surviving rows at or below each bound cannot change underneath.
+        let carry_timing = PhaseTiming::start("expiry.certificate_carry");
         let after_witness = witness(&tx)?;
         let carried = match (&carry, &delta) {
             // An inconsistent carry-forward withdraws the shortcut (the next
@@ -1552,7 +1837,16 @@ impl Store {
         };
         #[cfg(test)]
         crash_phase_for_test("inside_transaction", 72);
+        drop(carry_timing);
+        let commit_timing = PhaseTiming::start("expiry.commit");
+        attempt.commit_started = true;
+        #[cfg(test)]
+        expiry_test_hook(&tx, "commit_boundary")?;
         tx.commit()?;
+        drop(commit_timing);
+        let _after_commit_timing = PhaseTiming::start("expiry.after_commit");
+        phase_timing.value("deleted_rows", i64::try_from(deleted).unwrap_or(i64::MAX));
+        phase_timing.value("generation_after", next.generation);
         #[cfg(test)]
         crash_phase_for_test("after_commit", 73);
         let written = match (carried, self.path.clone(), self.store_identity()?) {
@@ -1579,12 +1873,14 @@ impl Store {
                     open_frontier: Some(open),
                     store_validated: Some(validated),
                     may_record,
+                    provider_intakes_validated_in_snapshot: false,
                     prior: None,
                     prior_superseded: false,
                     open_retention: Some(after_witness.clone()),
                     observed_retention: Some(after_witness.clone()),
                     certified: std::cell::RefCell::new(Some(Box::new(watermark))),
                     run_evaluations: std::cell::RefCell::new(None),
+                    run_evaluations_beyond: std::cell::RefCell::new(None),
                 };
             }
             // No certification was carried: later opens and engine paths
@@ -1610,13 +1906,20 @@ impl Store {
     }
 }
 
+#[derive(Default)]
+struct ExpiryAttempt {
+    lookup_started: bool,
+    commit_started: bool,
+}
+
 /// The in-lock validation of one expiry's candidate closures.
 type CandidateValidator<'a> =
     &'a mut dyn FnMut(&Store, &ExpiryCandidates) -> Result<(), StoreError>;
 
 /// The candidates one expiry plan selected: every full evaluation at or below
 /// the new evaluation floor (deleted, compacted, or kept as an island) and
-/// every aged run with its reports, provider intakes and status events.
+/// every aged run with its reports, provider intakes and status events; for a
+/// plan that retires nothing, only those newly crossing the previous floors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExpiryCandidates {
     /// Evaluation sequences, ascending.
@@ -1631,26 +1934,86 @@ pub struct ExpiryCandidates {
     pub status_sequences: Vec<i64>,
 }
 
-fn expiry_candidates(tx: &Connection) -> Result<ExpiryCandidates, StoreError> {
+/// The predicates restricting candidates to rows newly crossing the floors
+/// of `before` (no restriction for `None`): evaluations, reports, provider
+/// intakes and status events beyond its floors, and runs that are not
+/// existing islands (a run with a status event at or below the status floor).
+struct Crossing {
+    evaluation: String,
+    run: String,
+    report: String,
+    intake: String,
+    status: String,
+}
+
+impl Crossing {
+    fn new(before: Option<&RetentionBoundary>) -> Self {
+        match before {
+            None => Self {
+                evaluation: String::new(),
+                run: String::new(),
+                report: String::new(),
+                intake: String::new(),
+                status: String::new(),
+            },
+            Some(b) => Self {
+                evaluation: format!(" AND e.evaluation_sequence>{}", b.evaluation_floor),
+                run: format!(
+                    " AND x.run_id NOT IN (SELECT s.run_id FROM status_events s WHERE s.run_id IS NOT NULL AND s.status_sequence<={})",
+                    b.status_floor
+                ),
+                report: format!(" AND a.report_sequence>{}", b.report_floor),
+                intake: format!(" AND p.intake_sequence>{}", b.intake_floor),
+                status: format!(" AND s.status_sequence>{}", b.status_floor),
+            },
+        }
+    }
+}
+
+fn expiry_candidates(
+    tx: &Connection,
+    crossing: Option<&RetentionBoundary>,
+) -> Result<ExpiryCandidates, StoreError> {
     let strings = |sql: &str| -> Result<Vec<String>, StoreError> {
         Ok(tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     };
     let numbers = |sql: &str| -> Result<Vec<i64>, StoreError> {
         Ok(tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
     };
+    let only = Crossing::new(crossing);
     Ok(ExpiryCandidates {
-        evaluation_sequences: numbers("SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id ORDER BY 1")?,
-        run_ids: strings("SELECT run_id FROM expiry_runs ORDER BY run_id")?,
-        report_ids: strings("SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0 ORDER BY a.report_sequence")?,
-        intake_ids: strings("SELECT l.intake_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0 ORDER BY p.intake_sequence")?,
-        status_sequences: numbers("SELECT status_sequence FROM status_events WHERE run_id IN (SELECT run_id FROM expiry_runs) ORDER BY 1")?,
+        evaluation_sequences: numbers(&format!(
+            "SELECT e.evaluation_sequence FROM evaluation_runs e JOIN expiry_evaluations x ON x.evaluation_id=e.evaluation_id WHERE 1{} ORDER BY 1",
+            only.evaluation
+        ))?,
+        run_ids: strings(&format!(
+            "SELECT x.run_id FROM expiry_runs x WHERE 1{} ORDER BY x.run_id",
+            only.run
+        ))?,
+        report_ids: strings(&format!(
+            "SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0{} ORDER BY a.report_sequence",
+            only.report
+        ))?,
+        intake_ids: strings(&format!(
+            "SELECT l.intake_id FROM local_watcher_provider_intakes l JOIN provider_intake_attempts p ON p.intake_id=l.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0{} ORDER BY p.intake_sequence",
+            only.intake
+        ))?,
+        status_sequences: numbers(&format!(
+            "SELECT s.status_sequence FROM status_events s WHERE s.run_id IN (SELECT run_id FROM expiry_runs){} ORDER BY 1",
+            only.status
+        ))?,
     })
 }
 
 /// Stored-digest validation of exactly the candidate runs' raw submissions,
 /// admitted reports and provider-intake bytes.
-fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
-    let mut raw = tx.prepare("SELECT submission_id, raw_bytes, raw_sha256 FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_runs) AND source_expired=0")?;
+fn validate_candidate_digests(
+    tx: &Connection,
+    crossing: Option<&RetentionBoundary>,
+) -> Result<(), StoreError> {
+    let only = Crossing::new(crossing);
+    // A raw submission crosses with its run (submissions carry no floor).
+    let mut raw = tx.prepare(&format!("SELECT r.submission_id, r.raw_bytes, r.raw_sha256 FROM raw_submissions r WHERE r.run_id IN (SELECT x.run_id FROM expiry_runs x WHERE 1{}) AND r.source_expired=0", only.run))?;
     let mut rows = raw.query([])?;
     while let Some(row) = rows.next()? {
         let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -1661,7 +2024,7 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
             )));
         }
     }
-    let mut reports = tx.prepare("SELECT a.report_id, a.canonical_json, a.semantic_digest FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0")?;
+    let mut reports = tx.prepare(&format!("SELECT a.report_id, a.canonical_json, a.semantic_digest FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_runs) AND a.source_expired=0{}", only.report))?;
     let mut rows = reports.query([])?;
     while let Some(row) = rows.next()? {
         let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -1674,7 +2037,7 @@ fn validate_candidate_digests(tx: &Connection) -> Result<(), StoreError> {
             )));
         }
     }
-    let mut intakes = tx.prepare("SELECT p.intake_id, p.raw_bytes, p.raw_sha256 FROM provider_intake_attempts p JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0")?;
+    let mut intakes = tx.prepare(&format!("SELECT p.intake_id, p.raw_bytes, p.raw_sha256 FROM provider_intake_attempts p JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id WHERE l.run_id IN (SELECT run_id FROM expiry_runs) AND p.history_expired=0{}", only.intake))?;
     let mut rows = intakes.query([])?;
     while let Some(row) = rows.next()? {
         let (id, bytes, stored): (String, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -1807,6 +2170,206 @@ impl Mutation {
                 delta.added(table, &after);
                 Ok(changed)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn released_island_detection_depends_on_roots_not_unrelated_evaluations() {
+        fn probe(unrelated: i64, mode: &str) -> (i64, usize) {
+            let c = Connection::open_in_memory().unwrap();
+            // Production lookup keys/indexes, isolated from admission and
+            // history validation. No production records are used.
+            c.execute_batch("PRAGMA user_version=15;
+                CREATE TABLE evaluation_runs(evaluation_id TEXT PRIMARY KEY,evaluation_sequence INTEGER UNIQUE,source_expired INTEGER,trigger_run_id TEXT,detector_id TEXT,detector_version TEXT,evaluation_revision INTEGER,detail_json BLOB);
+                CREATE INDEX evaluation_runs_full_by_sequence ON evaluation_runs(evaluation_sequence) WHERE source_expired=0;
+                CREATE TABLE evaluation_watermarks(evaluation_id TEXT,instance_id TEXT,max_report_sequence INTEGER,PRIMARY KEY(evaluation_id,instance_id));
+                CREATE INDEX evaluation_watermarks_by_report ON evaluation_watermarks(instance_id,max_report_sequence);
+                CREATE TABLE finding_events(event_id TEXT PRIMARY KEY,evaluation_id TEXT,finding_id TEXT,event_revision INTEGER,event_kind TEXT,condition_state TEXT);
+                CREATE INDEX finding_events_by_evaluation ON finding_events(evaluation_id);
+                CREATE INDEX finding_events_by_finding ON finding_events(finding_id,event_revision);
+                CREATE TABLE finding_current(finding_id TEXT PRIMARY KEY,latest_event_id TEXT UNIQUE);
+                CREATE TABLE saved_check_events(evaluation_id TEXT,outcome TEXT);
+                CREATE INDEX saved_check_events_evaluation_id ON saved_check_events(evaluation_id) WHERE evaluation_id IS NOT NULL;
+                CREATE TABLE local_diagnostic_artifact_origins(evaluation_id TEXT,run_id TEXT);
+                CREATE TABLE local_successor_acquisition_intents(run_id TEXT);
+                CREATE TABLE notification_outbox(notification_id TEXT PRIMARY KEY,finding_event_id TEXT,max_attempts INTEGER);
+                CREATE TABLE notification_delivery_intents(notification_id TEXT);
+                CREATE TABLE notification_delivery_events(notification_id TEXT,outcome TEXT);
+                CREATE TABLE notification_attempts(notification_id TEXT,outcome TEXT);").unwrap();
+            let detail = br#"{"profile":"p","context":{"subject":"s","scope":{},"vantage":{}},"result":{"condition":"c"}}"#;
+            for n in 1..=unrelated {
+                c.execute("INSERT INTO evaluation_runs VALUES(?1,?2,0,NULL,'other','1',1,?3)",
+                    params![format!("unrelated-{n}"),n,detail.as_slice()]).unwrap();
+                c.execute("INSERT INTO evaluation_watermarks VALUES(?1,?2,0)",
+                    params![format!("unrelated-{n}"),format!("unrelated-instance-{n}")]).unwrap();
+            }
+            for (id,offset,revision) in [("old",1,1),("new",2,2)] {
+                c.execute("INSERT INTO evaluation_runs VALUES(?1,?2,0,'run-old','detector','1',?3,?4)",
+                    params![id,unrelated+offset,revision,detail.as_slice()]).unwrap();
+                c.execute("INSERT INTO evaluation_watermarks VALUES(?1,'instance',0)",[id]).unwrap();
+            }
+            c.execute_batch("INSERT INTO finding_events VALUES('opened','old','f',1,'opened','present'),('resolved','new','f',2,'resolved','explicitly_absent');
+                INSERT INTO finding_current VALUES('f','resolved');").unwrap();
+            match mode {
+                "none" | "saved_only" => {
+                    c.execute_batch("DELETE FROM finding_current; DELETE FROM finding_events").unwrap();
+                    if mode=="saved_only" { c.execute_batch("INSERT INTO saved_check_events VALUES('old','passed')").unwrap(); }
+                }
+                "duplicates" => {
+                    c.execute_batch("INSERT INTO saved_check_events VALUES('old','passed')").unwrap();
+                }
+                "pending" | "unknown" | "accepted" => {
+                    c.execute_batch("INSERT INTO notification_outbox VALUES('n','opened',3)").unwrap();
+                    if mode!="pending" {
+                        c.execute_batch("INSERT INTO notification_delivery_intents VALUES('n')").unwrap();
+                        c.execute("INSERT INTO notification_delivery_events VALUES('n',?1)",[mode]).unwrap();
+                    }
+                }
+                "claimed" | "completed_claim" => {
+                    c.execute_batch("INSERT INTO saved_check_events VALUES('old','claimed')").unwrap();
+                    if mode=="completed_claim" { c.execute_batch("INSERT INTO saved_check_events VALUES('old','passed')").unwrap(); }
+                }
+                "native_evaluation" => { c.execute_batch("INSERT INTO local_diagnostic_artifact_origins VALUES('old','elsewhere')").unwrap(); }
+                "native_run" => { c.execute_batch("INSERT INTO local_diagnostic_artifact_origins VALUES('elsewhere','run-old')").unwrap(); }
+                "successor" => { c.execute_batch("INSERT INTO local_successor_acquisition_intents VALUES('run-old')").unwrap(); }
+                "newest" => { c.execute_batch("DELETE FROM evaluation_watermarks WHERE evaluation_id='new'").unwrap(); }
+                "compact" => { c.execute_batch("UPDATE evaluation_runs SET source_expired=1 WHERE evaluation_id='old'").unwrap(); }
+                "two" => {
+                    for (id,offset,revision) in [("old2",3,1),("new2",4,2)] {
+                        c.execute("INSERT INTO evaluation_runs VALUES(?1,?2,0,'run-two','detector-two','1',?3,?4)",params![id,unrelated+offset,revision,detail.as_slice()]).unwrap();
+                        c.execute("INSERT INTO evaluation_watermarks VALUES(?1,'instance-two',0)",[id]).unwrap();
+                    }
+                    c.execute_batch("INSERT INTO finding_events VALUES('opened2','old2','f2',1,'opened','present'),('resolved2','new2','f2',2,'resolved','explicitly_absent'); INSERT INTO finding_current VALUES('f2','resolved2')").unwrap();
+                }
+                "closed" | "above_floor" => {}
+                _ => panic!("unexpected fixture mode"),
+            }
+            // Null references name no evaluation in either source table.
+            c.execute_batch("INSERT INTO finding_events VALUES('null-root',NULL,'null-finding',1,'resolved','explicitly_absent');
+                INSERT INTO saved_check_events VALUES(NULL,'passed')").unwrap();
+            let b = RetentionBoundary { generation:1,evaluation_floor:if mode=="above_floor" {unrelated} else {unrelated+4},..RetentionBoundary::default() };
+            let work=Arc::new(AtomicUsize::new(0));let observed=work.clone();
+            c.progress_handler(100,Some(move || {observed.fetch_add(1,Ordering::Relaxed);false}));
+            let count=released_islands(&c,&b).unwrap();
+            c.progress_handler(100,None::<fn()->bool>);
+            (count,work.load(Ordering::Relaxed))
+        }
+        let mut history_scans=Vec::new();
+        for (mode,expected) in [("none",0),("closed",1),("saved_only",1),("duplicates",1),
+            ("pending",0),("unknown",0),("accepted",1),("claimed",0),("completed_claim",1),
+            ("native_evaluation",0),("native_run",0),("successor",0),("newest",0),("compact",0),
+            ("above_floor",0),("two",2)] {
+            let (small,small_work)=probe(32,mode);let (large,large_work)=probe(4096,mode);
+            assert_eq!(small,expected,"{mode}: exact released count");
+            assert_eq!(large,expected,"{mode}: unrelated history changes no obligation");
+            println!("released mode={mode} count={large} ticks small={small_work} large={large_work}");
+            if large_work>small_work*2+8 { history_scans.push((mode,small_work,large_work)); }
+        }
+        assert!(history_scans.is_empty(),"released-root detection rescans unrelated evaluation history: {history_scans:?}");
+    }
+
+    #[test]
+    fn indexed_and_scalar_expiry_plans_keep_the_same_closure() {
+        fn tables(c: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+            ["expiry_runs","expiry_protected","expiry_evaluations","expiry_compact_reports","expiry_dead_runs"]
+                .iter().map(|table| c.prepare(&format!("SELECT * FROM {table} ORDER BY 1")).unwrap()
+                    .query_map([], |row| (0..row.as_ref().column_count()).map(|col|row.get(col)).collect::<rusqlite::Result<Vec<_>>>())
+                    .unwrap().collect::<Result<Vec<_>,_>>().unwrap()).collect()
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("plan-equality.db");
+        crate::tests::certified_crash_fixture(&path);
+        let store = Store::open(&path).unwrap();
+        let c = &store.connection;
+        let before = boundary(c).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE; CREATE INDEX expiry_evaluation_runs_trigger_lookup ON evaluation_runs(trigger_run_id)").unwrap();
+        c.execute_batch("CREATE TEMP TABLE expiry_runs(run_id TEXT PRIMARY KEY)").unwrap();
+        let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {INDEXED_EXPIRY_PRUNE_SQL}")).unwrap()
+            .query_map(params![0,0,0,0], |r|r.get(3)).unwrap().collect::<Result<_,_>>().unwrap();
+        for alias in ["e","r","a","l","p","s"] {
+            assert!(plan.iter().any(|step|step.contains(&format!("SEARCH {alias} "))),"candidate link {alias} must use its production indexed lookup: {plan:?}");
+        }
+        assert!(plan.iter().any(|step|step.contains("INDEX expiry_evaluation_runs_trigger_lookup")));
+        for cutoff in ["2026-07-17T00:00:00Z","2100-01-01T00:00:00Z"] {
+            for limit in [Some(0),Some(1),Some(2),Some(64),None] {
+                let scalar = plan_expiry(c,cutoff,&before,limit,false).unwrap();
+                let expected = tables(c);
+                let indexed = plan_expiry(c,cutoff,&before,limit,true).unwrap();
+                assert_eq!(indexed,scalar,"cutoff={cutoff} limit={limit:?}");
+                assert_eq!(tables(c),expected,"all candidate, protected, evaluation disposition, compact and dead-run rows");
+            }
+        }
+        c.execute_batch("ROLLBACK").unwrap();
+        store.validate().unwrap();
+    }
+
+    #[test]
+    fn expiry_pruning_work_depends_on_candidates_not_unrelated_tail() {
+        fn probe(tail: usize, indexed: bool, floors: (i64,i64,i64,i64)) -> (Vec<String>, usize) {
+            let c = Connection::open_in_memory().unwrap();
+            // Isolated query fixture with production link keys, not an
+            // admitted Store or a history-validation verdict.
+            c.execute_batch("CREATE TABLE expiry_runs(run_id TEXT PRIMARY KEY NOT NULL);
+                CREATE TABLE evaluation_runs(evaluation_sequence INTEGER PRIMARY KEY,trigger_run_id TEXT);
+                CREATE INDEX expiry_evaluation_runs_trigger_lookup ON evaluation_runs(trigger_run_id);
+                CREATE TABLE raw_submissions(submission_id TEXT PRIMARY KEY,run_id TEXT UNIQUE);
+                CREATE TABLE admitted_reports(report_sequence INTEGER PRIMARY KEY,submission_id TEXT UNIQUE);
+                CREATE TABLE local_watcher_provider_intakes(intake_id TEXT PRIMARY KEY,run_id TEXT UNIQUE);
+                CREATE TABLE provider_intake_attempts(intake_sequence INTEGER PRIMARY KEY,intake_id TEXT UNIQUE);
+                CREATE TABLE status_events(status_sequence INTEGER PRIMARY KEY,run_id TEXT);
+                CREATE UNIQUE INDEX status_events_run ON status_events(run_id) WHERE run_id IS NOT NULL;
+                INSERT INTO evaluation_runs VALUES(10,'below'),(11,'evaluation'),(12,NULL);
+                INSERT INTO raw_submissions VALUES('below','below'),('report','report');
+                INSERT INTO admitted_reports VALUES(10,'below'),(11,'report');
+                INSERT INTO local_watcher_provider_intakes VALUES('below','below'),('intake','intake');
+                INSERT INTO provider_intake_attempts VALUES(10,'below'),(11,'intake');
+                INSERT INTO status_events VALUES(10,'below'),(11,'status'),(12,NULL);").unwrap();
+            let candidates = ["evaluation", "report", "intake", "status", "below", "unlinked"];
+            for run in candidates {
+                c.execute("INSERT INTO expiry_runs VALUES(?1)", [run]).unwrap();
+            }
+            for n in 0..tail {
+                let id = format!("unrelated-{n}");
+                let seq = n as i64 + 20;
+                c.execute("INSERT INTO evaluation_runs VALUES(?1,?2)", params![seq,id]).unwrap();
+                c.execute("INSERT INTO raw_submissions VALUES(?1,?1)", [&id]).unwrap();
+                c.execute("INSERT INTO admitted_reports VALUES(?1,?2)", params![seq,id]).unwrap();
+                c.execute("INSERT INTO local_watcher_provider_intakes VALUES(?1,?1)", [&id]).unwrap();
+                c.execute("INSERT INTO provider_intake_attempts VALUES(?1,?2)", params![seq,id]).unwrap();
+                c.execute("INSERT INTO status_events VALUES(?1,?2)", params![seq,id]).unwrap();
+            }
+            let work = Arc::new(AtomicUsize::new(0));
+            let observed = work.clone();
+            c.progress_handler(100, Some(move || { observed.fetch_add(1, Ordering::Relaxed); false }));
+            prune_expiry_runs(&c, floors, indexed).unwrap();
+            c.progress_handler(100, None::<fn()->bool>);
+            let rows = c.prepare("SELECT run_id FROM expiry_runs ORDER BY run_id").unwrap()
+                .query_map([], |r|r.get(0)).unwrap().collect::<Result<Vec<String>,_>>().unwrap();
+            (rows,work.load(Ordering::Relaxed))
+        }
+        for floors in [(0,0,0,0),(10,10,10,10),(11,11,11,11),(100000,100000,100000,100000),
+            (0,11,11,11),(11,0,11,11),(11,11,0,11),(11,11,11,0)] {
+            let (small,small_work) = probe(32,true,floors);
+            let (large,large_work) = probe(4096,true,floors);
+            let (legacy,legacy_work) = probe(4096,false,floors);
+            assert_eq!(small,large); assert_eq!(large,legacy);
+            let (ef,rf,inf,sf) = floors;
+            let mut expected = vec!["unlinked".to_owned()];
+            for (run,floor) in [("evaluation",ef),("report",rf),("intake",inf),("status",sf)] {
+                if floor>=11 { expected.push(run.to_owned()); }
+            }
+            if [ef,rf,inf,sf].iter().all(|floor|*floor>=10) { expected.push("below".to_owned()); }
+            expected.sort();
+            assert_eq!(large,expected,"each plane uses its own strict floor; nulls do not name a candidate");
+            println!("prune floors={floors:?} small={small_work} large={large_work} scalar={legacy_work}");
+            assert!(large_work<=small_work*2+4,"candidate pruning enumerates unrelated retained history");
+            if floors==(10,10,10,10) { assert!(legacy_work>large_work*10+10,"scalar negative control must enumerate the tail"); }
         }
     }
 }

@@ -25,10 +25,11 @@ use nq_store::{
     DiagnosticArtifactByteState, DiagnosticArtifactCommitInput, DiagnosticArtifactLocalOriginInput,
     DiagnosticArtifactLookup, DiagnosticArtifactOrigin, DiagnosticArtifactSchemaSupport,
     EvaluationCommitInput, EvaluationInput, EvaluationProfileBinding, EvidenceSnapshot,
-    FindingEventInput, FindingEvidenceInput, FindingSnapshotRow, GenesisInput, ObservationInput,
-    ProfileDescriptorInput, ProviderIntakeCommit, ProviderIntakeInput, ProviderIntakePreflight,
-    RefusalInput, ReportErrorInput, ReportInput, RunInput, RunResultStatusInput, StatusEventInput,
-    Store, SubmissionDisposition, SubmissionInput,
+    FindingEventInput, FindingEvidenceInput, FindingSnapshotRow, GenesisInput,
+    LocalSuccessorDispatchResidue, ObservationInput, ProfileDescriptorInput, ProviderIntakeCommit,
+    ProviderIntakeInput, ProviderIntakePreflight, RefusalInput, ReportErrorInput, ReportInput,
+    RunInput, RunResultStatusInput, StatusEventInput, Store, SubmissionDisposition,
+    SubmissionInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1757,8 +1758,9 @@ pub struct CollectionEngine {
     /// Whether the one immediate attempt allowed by a capacity refusal was
     /// used since the last scheduled attempt.
     capacity_bypass_spent: bool,
-    /// The last attempt spent its budget with candidates remaining: the next
-    /// collection continues it without waiting for the quantum.
+    /// A bounded attempt left candidates, or history changed before expiry.
+    /// The next collection continues without waiting for the quantum. A
+    /// contention refusal preserves an already pending continuation.
     expiry_continuation: bool,
 }
 
@@ -1769,6 +1771,59 @@ pub struct CollectionEngine {
 #[must_use]
 pub fn expiry_quantum(horizon_seconds: u64) -> std::time::Duration {
     std::time::Duration::from_secs((horizon_seconds / 168).clamp(60, 3600))
+}
+
+/// Time since the start of the last expiry attempt that committed, derived
+/// as `nq doctor` derives `last_committed_at`: cutoff plus horizon. A
+/// scheduling hint only, not a clock-quality claim. `None` (the attempt is
+/// due) when no expiry committed, the cutoff does not parse, the arithmetic
+/// overflows, or the derived time lies after `now`.
+fn committed_expiry_elapsed(
+    cutoff: Option<&str>,
+    horizon_seconds: u64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<std::time::Duration> {
+    let cutoff = chrono::DateTime::parse_from_rfc3339(cutoff?)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let horizon = chrono::TimeDelta::try_seconds(i64::try_from(horizon_seconds).ok()?)?;
+    let committed = cutoff.checked_add_signed(horizon)?;
+    now.signed_duration_since(committed).to_std().ok()
+}
+
+/// Time until the scheduled expiry of a fresh local successor acquisition is
+/// due, derived from the store's last committed expiry alone (the same hint
+/// that acquisition adopts); `None` when it is due now. A scheduling hint,
+/// not a validation of the store.
+#[must_use]
+pub fn scheduled_expiry_wait(
+    cutoff: Option<&str>,
+    horizon_seconds: u64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<std::time::Duration> {
+    let quantum = expiry_quantum(horizon_seconds);
+    let elapsed = committed_expiry_elapsed(cutoff, horizon_seconds, now)?;
+    (elapsed < quantum).then(|| quantum - elapsed)
+}
+
+/// What [`CollectionEngine::maintain_due_expiry`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueExpiryMaintenance {
+    /// `Deferred`, `Completed`, or `Refused`; never deferred for ready
+    /// collections.
+    pub attempt: RetentionAttempt,
+    /// Retention generation before the attempt.
+    pub generation_before: i64,
+    /// Retention generation after the attempt; it moves only when an expiry
+    /// committed.
+    pub generation_after: i64,
+    /// Whether a fresh local successor acquisition opened now would still
+    /// find its scheduled expiry due, from the persisted cutoff alone. A
+    /// completion that committed nothing (unchanged generation) or a refusal
+    /// records no cutoff and leaves it due. A completion can commit, moving
+    /// the generation and cutoff, with zero deleted rows when only retention
+    /// floors move.
+    pub scheduled_expiry_pending: bool,
 }
 
 /// What the retention expiry attempted before a collection did. Expiry is
@@ -1786,6 +1841,9 @@ pub enum RetentionAttempt {
         /// Seconds until the next scheduled attempt.
         next_attempt_in_seconds: u64,
     },
+    /// A ready daemon acquisition took its turn before pending continuation.
+    /// The normal expiry quantum and capacity bypass still take precedence.
+    DeferredForReadyCollections,
     /// Expiry was refused without effect.
     Refused {
         /// `capacity`, `contention`, `history_changed`, or `disk_full`.
@@ -2314,6 +2372,7 @@ impl CollectionEngine {
     ///
     /// Returns a version, integrity, or database-opening error.
     pub fn open(config: &NqConfig) -> Result<Self, EngineError> {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.engine_open");
         validate_compiled_config(config)?;
         let store = Store::open_with_capacity(
             &config.database_path,
@@ -2338,8 +2397,24 @@ impl CollectionEngine {
         })
     }
 
+    /// Contention does not discharge already pending maintenance. Other
+    /// refusal classes retain their existing scheduling policy.
+    fn update_expiry_continuation(&mut self, attempt: &RetentionAttempt) {
+        self.expiry_continuation = matches!(
+            attempt,
+            RetentionAttempt::Completed(expired) if expired.candidates_remaining
+        ) || matches!(
+            attempt,
+            RetentionAttempt::Refused { class: "history_changed", .. }
+        ) || (self.expiry_continuation && matches!(
+            attempt,
+            RetentionAttempt::Refused { class: "contention", .. }
+        ));
+    }
+
     /// Whether the admission's capacity preflight would refuse the next write.
     fn capacity_preflight_refuses(&self) -> bool {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.capacity_preflight");
         #[cfg(test)]
         if let Some(forced) = CAPACITY_PREFLIGHT_REFUSES_FOR_TEST.with(std::cell::Cell::get) {
             return forced;
@@ -2451,6 +2526,123 @@ impl CollectionEngine {
     #[must_use]
     pub fn last_retention_attempt(&self) -> Option<&RetentionAttempt> {
         self.retention_attempt.as_ref()
+    }
+
+    /// Run the scheduled ordinary-history expiry exactly as a fresh local
+    /// successor acquisition would before its collection: the schedule comes
+    /// from the store's last committed expiry, and an attempt runs only when
+    /// that schedule is due. The one-use capacity bypass stays with
+    /// collection. Every expiry validation, refusal and capacity check is
+    /// the unchanged [`expire_ordinary_history`] path; integrity failures
+    /// are returned as errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same local engine/storage failures as an expiry attempted
+    /// by collection.
+    pub fn maintain_due_expiry(&mut self) -> Result<DueExpiryMaintenance, EngineError> {
+        let generation_before = self.store.retention_boundary()?.generation;
+        let attempt = self.attempt_scheduled_expiry(true, false, false)?;
+        if matches!(attempt, RetentionAttempt::DeferredForReadyCollections) {
+            return Err(EngineError::Invariant(
+                "due-expiry maintenance never defers for ready collections".into(),
+            ));
+        }
+        let generation_after = self.store.retention_boundary()?.generation;
+        let scheduled_expiry_pending = scheduled_expiry_wait(
+            self.store.retention_cutoff()?.as_deref(),
+            self.config.retention.horizon_seconds,
+            Utc::now(),
+        )
+        .is_none();
+        Ok(DueExpiryMaintenance {
+            attempt,
+            generation_before,
+            generation_after,
+            scheduled_expiry_pending,
+        })
+    }
+
+    /// The scheduled expiry step that precedes a collection. A one-shot local
+    /// successor process (`hydrate_from_store`) has no attempt memory of its
+    /// own and adopts the store's last committed expiry as its attempt time
+    /// so the existing quantum applies across processes; anything
+    /// unrecognised leaves the attempt due. Expected refusals are recorded
+    /// and returned; other failures propagate.
+    fn attempt_scheduled_expiry(
+        &mut self,
+        hydrate_from_store: bool,
+        defer_pending_expiry: bool,
+        allow_capacity_bypass: bool,
+    ) -> Result<RetentionAttempt, EngineError> {
+        let horizon = chrono::TimeDelta::try_seconds(
+            i64::try_from(self.config.retention.horizon_seconds).map_err(|_| {
+                EngineError::Invariant("retention horizon exceeds duration range".into())
+            })?,
+        )
+        .ok_or_else(|| EngineError::Invariant("retention horizon exceeds duration range".into()))?;
+        let cutoff = Utc::now().checked_sub_signed(horizon).ok_or_else(|| {
+            EngineError::Invariant("retention cutoff exceeds timestamp range".into())
+        })?;
+        // Expected expiry refusals are recorded and admission proceeds under
+        // its own capacity preflight. Pending work normally continues before
+        // collection; a daemon acquisition turn may defer only that retry.
+        // Scheduled expiry and the one-use capacity bypass still take precedence.
+        // The daemon and ordinary collection keep their first-attempt
+        // behaviour.
+        if hydrate_from_store && self.last_expiry_attempt.is_none() {
+            self.last_expiry_attempt = committed_expiry_elapsed(
+                self.store.retention_cutoff()?.as_deref(),
+                self.config.retention.horizon_seconds,
+                Utc::now(),
+            )
+            .and_then(|elapsed| std::time::Instant::now().checked_sub(elapsed));
+        }
+        let quantum = expiry_quantum(self.config.retention.horizon_seconds);
+        let elapsed = self.last_expiry_attempt.map(|at| at.elapsed());
+        let due = elapsed.is_none_or(|elapsed| elapsed >= quantum)
+            || (self.expiry_continuation && !defer_pending_expiry);
+        let capacity_bypass = allow_capacity_bypass
+            && !due
+            && !self.capacity_bypass_spent
+            && self.capacity_preflight_refuses();
+        let retention_timing = nq_store::operation_timing::PhaseTiming::start("core.retention");
+        retention_timing.value("due", i64::from(due));
+        retention_timing.value("continuation", i64::from(self.expiry_continuation));
+        retention_timing.value("capacity_bypass", i64::from(capacity_bypass));
+        let attempt = if due || capacity_bypass {
+            self.capacity_bypass_spent = capacity_bypass;
+            self.last_expiry_attempt = Some(std::time::Instant::now());
+            classify_retention_attempt(expire_ordinary_history(
+                &mut self.store,
+                &cutoff.to_rfc3339(),
+            ))?
+        } else if self.expiry_continuation && defer_pending_expiry {
+            RetentionAttempt::DeferredForReadyCollections
+        } else {
+            RetentionAttempt::Deferred {
+                next_attempt_in_seconds: quantum
+                    .saturating_sub(elapsed.unwrap_or_default())
+                    .as_secs(),
+            }
+        };
+        if due || capacity_bypass {
+            self.update_expiry_continuation(&attempt);
+        }
+        if let RetentionAttempt::Completed(expired) = &attempt
+            && expired.deleted_rows > 0
+        {
+            if engine_semantic_state(&self.store).is_some() {
+                // The expiry carried this handle's certification forward; the
+                // replay cursor follows it without re-reading history.
+                prune_replay_cursor(&self.store, &mut self.replay, &expired.boundary)?;
+            } else {
+                self.replay = validate_engine_open_history(&self.store)?;
+            }
+        }
+        self.retention_attempt = Some(attempt.clone());
+        drop(retention_timing);
+        Ok(attempt)
     }
 
     /// The running evaluator identity, or a typed refusal carrying the exact
@@ -2744,7 +2936,25 @@ impl CollectionEngine {
     /// Returns only local engine/storage failures. Expected helper, protocol,
     /// and admission outcomes are retained and returned as `CollectionOutcome`.
     pub fn collect(&mut self, watcher: &WatcherConfig) -> Result<CollectionOutcome, EngineError> {
-        self.collect_internal(watcher, false, None)
+        self.collect_internal(watcher, false, None, false)
+            .map(|execution| execution.outcome)
+    }
+
+    /// Collect a ready daemon request before resuming pending expiry work.
+    ///
+    /// This defers only continuation inside the normal expiry quantum, retaining
+    /// its pending state. Scheduled expiry and the existing capacity bypass
+    /// still run, and admission applies its own capacity check. Callers must
+    /// provide finite acquisition turns so pending maintenance resumes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same local engine/storage failures as [`Self::collect`].
+    pub fn collect_before_pending_expiry(
+        &mut self,
+        watcher: &WatcherConfig,
+    ) -> Result<CollectionOutcome, EngineError> {
+        self.collect_internal(watcher, false, None, true)
             .map(|execution| execution.outcome)
     }
 
@@ -2770,7 +2980,7 @@ impl CollectionEngine {
         &mut self,
         watcher: &WatcherConfig,
     ) -> Result<SupportedDiagnosticExecution, EngineError> {
-        let execution = self.collect_internal(watcher, true, None)?;
+        let execution = self.collect_internal(watcher, true, None, false)?;
         execution.diagnostic.ok_or_else(|| {
             EngineError::DiagnosticUnsupported(format!(
                 "collection for {} produced no admitted determinate diagnostic execution; inspect the retained collection outcome",
@@ -2797,11 +3007,15 @@ impl CollectionEngine {
                     "local successor acquisition differs from exact watcher binding".into(),
                 ));
             }
-            validate_local_successor_terminal_phases(
-                &self
-                    .store
-                    .local_successor_acquisition_phases(acquisition_id)?,
-            )?;
+            if let LocalSuccessorOutcome::CommittedWithoutCompletion(artifact) =
+                classify_local_successor_acquisition(&self.store, acquisition_id)?
+            {
+                record_recovered_local_successor_completion(
+                    &self.store,
+                    acquisition_id,
+                    &artifact,
+                )?;
+            }
             let artifact = self
                 .store
                 .diagnostic_artifact_id_for_run(&existing.run_id)?
@@ -2817,12 +3031,19 @@ impl CollectionEngine {
             )?;
             return reopen_diagnostic_artifact(&self.store, &artifact);
         }
-        let execution = self.collect_internal(watcher, true, Some(acquisition_id))?;
+        let execution = self.collect_internal(watcher, true, Some(acquisition_id), false)?;
         let artifact = execution.diagnostic_artifact_id.ok_or_else(|| {
             EngineError::Invariant(
                 "local successor completed without a qualified diagnostic artifact".into(),
             )
         })?;
+        #[cfg(test)]
+        if INTERRUPT_BEFORE_SUCCESSOR_COMPLETION_FOR_TEST.with(|interrupt| interrupt.replace(false))
+        {
+            return Err(EngineError::Invariant(
+                "test: interrupted before the local successor completion write".into(),
+            ));
+        }
         self.store
             .complete_local_successor_acquisition(acquisition_id, &artifact)?;
         reopen_diagnostic_artifact(&self.store, &artifact)
@@ -2850,11 +3071,9 @@ impl CollectionEngine {
                 "local successor replay differs from exact watcher binding".into(),
             ));
         }
-        validate_local_successor_terminal_phases(
-            &self
-                .store
-                .local_successor_acquisition_phases(acquisition_id)?,
-        )?;
+        // A committed artifact whose completion was not recorded is a known
+        // outcome; the writable open of this engine records it.
+        classify_local_successor_acquisition(&self.store, acquisition_id)?;
         let artifact = self
             .store
             .diagnostic_artifact_id_for_run(&existing.run_id)?
@@ -2875,69 +3094,28 @@ impl CollectionEngine {
         watcher: &WatcherConfig,
         emit_diagnostic: bool,
         local_successor_acquisition_id: Option<&str>,
+        defer_pending_expiry: bool,
     ) -> Result<CollectionExecution, EngineError> {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.collection");
         validate_compiled_watcher(watcher)?;
+        let guard_timing = nq_store::operation_timing::PhaseTiming::start("core.instance_guard");
         let _guard =
             InstanceGuard::acquire(&self.config.database_path, &watcher.instance_id, "collect")?;
+        drop(guard_timing);
         // Fail closed before any persistence: a collection stamps evaluator
         // identity onto its finding events, so refuse up front when it is
         // unavailable rather than commit an admitted report and only then refuse
         // at evaluation, leaving a durable report behind.
         self.require_evaluator_identity()?;
-        let horizon = chrono::TimeDelta::try_seconds(
-            i64::try_from(self.config.retention.horizon_seconds).map_err(|_| {
-                EngineError::Invariant("retention horizon exceeds duration range".into())
-            })?,
-        )
-        .ok_or_else(|| EngineError::Invariant("retention horizon exceeds duration range".into()))?;
-        let cutoff = Utc::now().checked_sub_signed(horizon).ok_or_else(|| {
-            EngineError::Invariant("retention cutoff exceeds timestamp range".into())
-        })?;
-        // Expiry is maintenance and never costs the collection: a refusal is
-        // recorded and admission proceeds under its own capacity preflight.
-        // It runs at most once per quantum, plus one immediate attempt when
-        // the capacity preflight would refuse the admission.
-        let quantum = expiry_quantum(self.config.retention.horizon_seconds);
-        let elapsed = self.last_expiry_attempt.map(|at| at.elapsed());
-        let due = self.expiry_continuation || elapsed.is_none_or(|elapsed| elapsed >= quantum);
-        let capacity_bypass =
-            !due && !self.capacity_bypass_spent && self.capacity_preflight_refuses();
-        let attempt = if due || capacity_bypass {
-            self.capacity_bypass_spent = capacity_bypass;
-            self.last_expiry_attempt = Some(std::time::Instant::now());
-            classify_retention_attempt(expire_ordinary_history(
-                &mut self.store,
-                &cutoff.to_rfc3339(),
-            ))?
-        } else {
-            RetentionAttempt::Deferred {
-                next_attempt_in_seconds: quantum
-                    .saturating_sub(elapsed.unwrap_or_default())
-                    .as_secs(),
-            }
-        };
-        if due || capacity_bypass {
-            self.expiry_continuation = matches!(
-                &attempt,
-                RetentionAttempt::Completed(expired) if expired.candidates_remaining
-            ) || matches!(
-                &attempt,
-                RetentionAttempt::Refused { class: "history_changed", .. }
-            );
-        }
-        if let RetentionAttempt::Completed(expired) = &attempt
-            && expired.deleted_rows > 0
-        {
-            if engine_semantic_state(&self.store).is_some() {
-                // The expiry carried this handle's certification forward; the
-                // replay cursor follows it without re-reading history.
-                prune_replay_cursor(&self.store, &mut self.replay, &expired.boundary)?;
-            } else {
-                self.replay = validate_engine_open_history(&self.store)?;
-            }
-        }
-        self.retention_attempt = Some(attempt);
+        self.attempt_scheduled_expiry(
+            local_successor_acquisition_id.is_some(),
+            defer_pending_expiry,
+            true,
+        )?;
+        let binding_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.binding_reconcile");
         self.reconcile_pending_binding(watcher)?;
+        drop(binding_timing);
         let profile = resolve(watcher)?;
         let diagnostic_node_id = emit_diagnostic
             .then(|| self.store.sole_genesis_id())
@@ -3594,6 +3772,7 @@ impl CollectionEngine {
     /// Returns when the profile is unavailable, admitted evidence cannot be
     /// reconstructed, or the evaluation cannot be committed atomically.
     pub fn freshness_sweep(&mut self, watcher: &WatcherConfig) -> Result<usize, EngineError> {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.freshness_sweep");
         validate_compiled_watcher(watcher)?;
         let _guard = InstanceGuard::acquire(
             &self.config.database_path,
@@ -4016,6 +4195,7 @@ impl CollectionEngine {
         binding_digest: Option<&str>,
         launch: VerifiedLaunch,
     ) -> RunCapture {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.helper");
         let deadline = StdDuration::from_millis(watcher.schedule.deadline_ms);
         match watcher.carrier {
             Carrier::Stdio => {
@@ -4261,6 +4441,7 @@ impl CollectionEngine {
         profile: &'static dyn ProfileModule,
         trigger_run_id: Option<&str>,
     ) -> Result<Vec<EvaluationEnvelopeV2>, EngineError> {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.evaluate_instance");
         let evaluator_artifact_digest = self
             .require_evaluator_identity()?
             .artifact_digest()
@@ -4272,10 +4453,17 @@ impl CollectionEngine {
         // so the evaluations build on exactly the history just validated.
         self.store
             .commit_evaluations_validated(|store, view, bounds| {
+                let snapshot_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_snapshot");
                 let snapshot =
                     view.evidence_snapshot(std::slice::from_ref(&watcher.instance_id))?;
+                drop(snapshot_timing);
+                let replay_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_replay");
                 advance_engine_cursor(store, replay, bounds)?;
+                drop(replay_timing);
+                let findings_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_findings");
                 let current_findings = view.finding_snapshots()?;
+                drop(findings_timing);
+                let prepare_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_prepare");
                 let prepared = prepare_instance_evaluations(
                     watcher,
                     profile,
@@ -4285,6 +4473,7 @@ impl CollectionEngine {
                     &evaluator_artifact_digest,
                     EvaluationReportSelection::AllMatching,
                 )?;
+                drop(prepare_timing);
                 Ok(prepared
                     .into_iter()
                     .map(|prepared| (prepared.commit, prepared.envelope))
@@ -4334,6 +4523,13 @@ pub fn reopen_diagnostic_artifact(
             )));
         }
     };
+    decode_verified_diagnostic_artifact(artifact_id, &document)
+}
+
+fn decode_verified_diagnostic_artifact(
+    artifact_id: &Sha256Digest,
+    document: &CanonicalDocument,
+) -> Result<SupportedDiagnosticExecution, EngineError> {
     let artifact = SupportedDiagnosticExecution::decode_canonical(document.as_bytes())
         .map_err(|error| EngineError::Invariant(error.to_string()))?;
     if artifact.artifact_id().as_digest() != artifact_id {
@@ -4605,10 +4801,6 @@ pub fn validate_diagnostic_artifact_history(
     }
 }
 
-/// Validate one committed diagnostic artifact: byte verification, and for a
-/// supported local v2 artifact its exact run, provider-intake, evaluation,
-/// and status correspondence. Counts it into `verification`.
-#[allow(clippy::too_many_lines)]
 fn validate_diagnostic_artifact_commitment(
     store: &Store,
     commitment: &nq_store::DiagnosticArtifactCommitment,
@@ -4624,12 +4816,25 @@ fn validate_diagnostic_artifact_commitment(
             commitment.artifact_id
         )));
     };
-    match (access.schema_support, access.byte_state) {
+    validate_diagnostic_artifact_access(store, &access, verification)
+}
+
+/// Count one byte-verified access and prove its supported contract and any
+/// required local run, provider-intake, evaluation, and status correspondence.
+#[allow(clippy::too_many_lines)]
+fn validate_diagnostic_artifact_access(
+    store: &Store,
+    access: &nq_store::DiagnosticArtifactAccess,
+    verification: &mut DiagnosticArtifactHistoryVerification,
+) -> Result<(), EngineError> {
+    let commitment = &access.commitment;
+    match (&access.schema_support, &access.byte_state) {
         (
             DiagnosticArtifactSchemaSupport::Supported,
-            DiagnosticArtifactByteState::VerifiedAvailable { .. },
+            DiagnosticArtifactByteState::VerifiedAvailable { canonical_bytes },
         ) => {
-            let artifact = reopen_diagnostic_artifact(store, &commitment.artifact_id)?;
+            let artifact =
+                decode_verified_diagnostic_artifact(&commitment.artifact_id, canonical_bytes)?;
             if let DiagnosticArtifactOrigin::Local {
                 run_id,
                 evaluation_id,
@@ -4818,7 +5023,7 @@ fn validate_diagnostic_artifact_closure(
             "diagnostic artifact {artifact_id} is not committed"
         )));
     };
-    validate_diagnostic_artifact_commitment(store, &access.commitment, verification)
+    validate_diagnostic_artifact_access(store, &access, verification)
 }
 
 struct LocalV2HistoryContext {
@@ -5105,9 +5310,7 @@ fn validate_local_v2_provider_correspondence(
                 artifact.artifact_id.0
             )));
         }
-        validate_local_successor_terminal_phases(
-            &store.local_successor_acquisition_phases(&successor.acquisition_id)?,
-        )?;
+        classify_local_successor_acquisition(store, &successor.acquisition_id)?;
         semantic_identity(
             "nq.deliberate_successor_single_admitted_report",
             "1",
@@ -5872,6 +6075,7 @@ fn prepare_instance_evaluations(
     evaluator_artifact_digest: &str,
     selection: EvaluationReportSelection<'_>,
 ) -> Result<Vec<PreparedEvaluation>, EngineError> {
+    let _timing = nq_store::operation_timing::PhaseTiming::start("core.prepare_evaluations");
     let profile_version = watcher.profile.version.to_string();
     let profile_digest = profile
         .descriptor()
@@ -5879,6 +6083,7 @@ fn prepare_instance_evaluations(
         .map_err(|error| EngineError::Canonical(error.to_string()))?;
     let profile_semantic = profile_semantic_id(profile.descriptor())
         .map_err(|error| EngineError::Canonical(error.to_string()))?;
+    let context_timing = nq_store::operation_timing::PhaseTiming::start("core.context_and_selection");
     let matching_rows =
         evaluation_context_rows(&snapshot.reports, watcher, profile_digest.as_str())?;
     let selected_rows = match selection {
@@ -5897,10 +6102,13 @@ fn prepare_instance_evaluations(
             vec![(*selected).clone()]
         }
     };
+    drop(context_timing);
+    let reconstruction_timing = nq_store::operation_timing::PhaseTiming::start("core.profile_validation");
     let reports = selected_rows
         .iter()
-        .map(|row| reconstruct_admitted(row, profile))
+        .map(|row| reconstruct_admitted_cached(row, profile, profile_digest.as_str()))
         .collect::<Result<Vec<_>, _>>()?;
+    drop(reconstruction_timing);
     let latest = matching_rows.iter().max_by_key(|row| row.report_sequence);
     let evaluation_watermark = nq_store::EvaluationWatermark {
         instance_id: watcher.instance_id.clone(),
@@ -5924,7 +6132,9 @@ fn prepare_instance_evaluations(
             reports: &reports,
             threshold_policy: watcher.threshold_policy.as_ref(),
         };
+        let detector_timing = nq_store::operation_timing::PhaseTiming::start("core.detector");
         let mut result = detector.evaluate(&detector_input);
+        drop(detector_timing);
         // Evidence timestamps are persisted at the schema's millisecond
         // precision. Seal the canonical evaluation from that same durable
         // value so a helper's finer clock precision cannot create a result
@@ -6278,8 +6488,190 @@ fn local_successor_selection_digest(watcher: &WatcherConfig) -> Result<String, E
     .to_owned())
 }
 
-/// Shared read-only classification for archive and rollover consumers. Unknown
-/// phase shapes are not historical success and must remain a refusal boundary.
+/// How a local successor fence ended, as far as retained history proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalSuccessorOutcome {
+    /// `provider_invocation_started` then `provider_intake_completed`.
+    Completed,
+    /// Only `provider_invocation_started`, but the acquisition's artifact
+    /// transaction committed (NQ #14): the run's artifact and the fence's
+    /// exact intake/run link are retained, so the completion event is fully
+    /// determined and the outcome is known success. It is not yet recorded.
+    CommittedWithoutCompletion(Sha256Digest),
+}
+
+/// Classify one fence. Every shape other than the two above (no committed
+/// artifact for a started fence, or an unknown phase sequence) remains the
+/// existing refusal.
+fn classify_local_successor_acquisition(
+    store: &Store,
+    acquisition_id: &str,
+) -> Result<LocalSuccessorOutcome, EngineError> {
+    if validate_local_successor_terminal_phases(
+        &store.local_successor_acquisition_phases(acquisition_id)?,
+    )
+    .is_ok()
+    {
+        return Ok(LocalSuccessorOutcome::Completed);
+    }
+    if let Some(artifact) = store.local_successor_artifact_without_completion(acquisition_id)? {
+        return Ok(LocalSuccessorOutcome::CommittedWithoutCompletion(artifact));
+    }
+    if let Some(failure) = store.local_successor_recorded_failure(acquisition_id)? {
+        return Err(EngineError::Invariant(recorded_failure_refusal(&failure)));
+    }
+    let abandoned = store
+        .local_successor_dispatch_residue(acquisition_id)?
+        .is_some_and(LocalSuccessorDispatchResidue::is_empty);
+    Err(EngineError::Invariant(if abandoned {
+        "local successor acquisition is incomplete or outcome-unknown: no run, intake or \
+         artifact is retained for it; unless a process still holds this acquisition it \
+         was abandoned, and it is never dispatched again"
+            .into()
+    } else {
+        "local successor acquisition is incomplete or outcome-unknown".into()
+    }))
+}
+
+/// The refusal for a fence whose run recorded a non-success outcome without a
+/// diagnostic artifact (NQ #29): a finished collection, named by its retained
+/// evidence, that no acquire or replay can turn into an artifact.
+fn recorded_failure_refusal(failure: &nq_store::LocalSuccessorRecordedFailure) -> String {
+    format!(
+        "local successor acquisition finished without a diagnostic artifact: its run {} \
+         recorded the non-success outcome {} (instance status {}/{}, event {}); a finished \
+         acquisition is never dispatched again and has nothing to replay",
+        failure.run_id,
+        failure.acquisition_outcome,
+        failure.state,
+        failure.code,
+        failure.status_event_id
+    )
+}
+
+/// How retained history settles one local successor fence, for consumers
+/// that read a sealed, quiescent, fully checkpointed snapshot and cannot
+/// write (rollover inspection). On a live store, or on a copy whose
+/// write-ahead log was not applied, an acquisition still between its fence
+/// and its intake transaction would read as abandoned; the inspector refuses
+/// such inputs before classifying.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalSuccessorTerminalState {
+    /// `provider_invocation_started` then `provider_intake_completed`.
+    Completed,
+    /// The artifact committed but the completion was never recorded (NQ #14);
+    /// a writable engine open records it, a sealed snapshot cannot.
+    CompletedUnrecorded(Sha256Digest),
+    /// Only `provider_invocation_started`, and no retained row names the
+    /// fence's run or intake: the process died or was refused between the
+    /// fence transaction and the intake transaction. The provider's capture
+    /// was never retained, and an existing acquisition never re-invokes the
+    /// provider, so no completion can follow. Nothing in history depends on
+    /// it.
+    AbandonedBeforeIntake,
+    /// Only `provider_invocation_started`, but the run committed with a
+    /// non-success acquisition outcome, exactly one agreeing instance status
+    /// and the fence's exact intake/run link, and no diagnostic artifact
+    /// exists for it (NQ #29). The collection finished with a recorded
+    /// failure: nothing can complete the fence, an existing acquisition is
+    /// never dispatched again, and the failure and its provenance stay as
+    /// retained. Sound on a live store too: a run, its status and its
+    /// artifact commit in one transaction, and an admitted run (outcome
+    /// `response`, no refusal) never matches, so no in-flight acquisition
+    /// can read as failed.
+    FailedRecorded(nq_store::LocalSuccessorRecordedFailure),
+    /// Every other shape: a started fence with partial or contradictory
+    /// residue, or an unknown phase sequence. This remains the refusal
+    /// boundary.
+    Unknown,
+}
+
+/// Classify one fence for a read-only consumer of a sealed, quiescent,
+/// checkpointed snapshot. Only `Unknown` is unresolved work; the other three
+/// states are settled history.
+#[doc(hidden)]
+pub fn classify_local_successor_terminal_state(
+    store: &Store,
+    acquisition_id: &str,
+) -> Result<LocalSuccessorTerminalState, EngineError> {
+    let phases = store.local_successor_acquisition_phases(acquisition_id)?;
+    if validate_local_successor_terminal_phases(&phases).is_ok() {
+        return Ok(LocalSuccessorTerminalState::Completed);
+    }
+    if let Some(artifact) = store.local_successor_artifact_without_completion(acquisition_id)? {
+        return Ok(LocalSuccessorTerminalState::CompletedUnrecorded(artifact));
+    }
+    if phases != ["provider_invocation_started"] {
+        return Ok(LocalSuccessorTerminalState::Unknown);
+    }
+    if store
+        .local_successor_dispatch_residue(acquisition_id)?
+        .is_some_and(LocalSuccessorDispatchResidue::is_empty)
+    {
+        return Ok(LocalSuccessorTerminalState::AbandonedBeforeIntake);
+    }
+    if let Some(failure) = store.local_successor_recorded_failure(acquisition_id)? {
+        return Ok(LocalSuccessorTerminalState::FailedRecorded(failure));
+    }
+    Ok(LocalSuccessorTerminalState::Unknown)
+}
+
+/// Record the completion an interrupted acquisition would have written,
+/// through the same idempotent store write, and say so on stderr.
+fn record_recovered_local_successor_completion(
+    store: &Store,
+    acquisition_id: &str,
+    artifact: &Sha256Digest,
+) -> Result<(), EngineError> {
+    // `false`: the acquisition's own completion landed first; nothing to say.
+    if store.complete_local_successor_acquisition(acquisition_id, artifact)? {
+        eprintln!(
+            "nq: warning: local successor acquisition {acquisition_id} committed artifact \
+             {artifact} but its completion was not recorded; recorded provider_intake_completed \
+             from the committed artifact"
+        );
+    }
+    Ok(())
+}
+
+/// Record the completion of every acquisition among the fences this open
+/// re-checks (every fence when it validated in full) whose artifact
+/// committed without one. Returns `false` when a refusal (contention or
+/// capacity) kept a completion from being recorded; the caller then leaves
+/// the watermark in place so the next open retries. Every validation that
+/// records a watermark runs this first, so a certified frontier never covers
+/// an unrecorded completion that later bounded opens would not revisit.
+fn recover_local_successor_completions(store: &Store) -> Result<bool, EngineError> {
+    let frontier = engine_core_frontier(store);
+    let mut recorded_all = true;
+    for acquisition_id in
+        store.local_successor_acquisitions_without_completion(frontier.as_ref())?
+    {
+        let LocalSuccessorOutcome::CommittedWithoutCompletion(artifact) =
+            classify_local_successor_acquisition(store, &acquisition_id)?
+        else {
+            continue;
+        };
+        match record_recovered_local_successor_completion(store, &acquisition_id, &artifact) {
+            Ok(()) => {}
+            Err(EngineError::Store(error)) if error.is_refusal() => {
+                eprintln!(
+                    "nq: warning: could not record the completion of local successor acquisition \
+                     {acquisition_id} ({error}); the next engine open retries"
+                );
+                recorded_all = false;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(recorded_all)
+}
+
+/// Shared read-only classification of phases alone, for archive and rollover
+/// consumers. Unknown phase shapes are not historical success and must remain
+/// a refusal boundary. A fence whose artifact committed without a recorded
+/// completion stays refused here until an engine open records it.
 #[doc(hidden)]
 pub fn validate_local_successor_terminal_phases(phases: &[String]) -> Result<(), EngineError> {
     if phases == ["provider_invocation_started", "provider_intake_completed"] {
@@ -7879,6 +8271,8 @@ fn reconstruct_admitted(
     row: &nq_store::AdmittedReportRow,
     profile: &'static dyn ProfileModule,
 ) -> Result<DetectorReport, EngineError> {
+    #[cfg(test)]
+    RECONSTRUCTIONS.with(|count| count.set(count.get() + 1));
     let report: nq_protocol::EvidenceReport = serde_json::from_slice(&row.canonical_json)
         .map_err(|error| EngineError::Invariant(format!("stored report cannot decode: {error}")))?;
     let digest = Sha256Digest::parse(row.semantic_digest.clone())
@@ -7928,6 +8322,93 @@ fn reconstruct_admitted(
         report_sequence,
         report: validated,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of full admitted-report reconstructions on this thread.
+    static RECONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reconstruct an admitted report for detector input, reusing an exact prior
+/// result for an unchanged immutable row.
+///
+/// `reconstruct_admitted` is a pure function of the stored row and the compiled
+/// profile (its validation context is the row's own `received_at`; no clock is
+/// read). The memo returns a prior result only when every stored field of the
+/// row, including the full canonical bytes, is byte-equal to the row that
+/// produced it under the same compiled profile digest, so changed or tampered
+/// rows are always revalidated with the exact original refusal. Refusals are
+/// never memoized. The process-local memo is limited by an estimated row weight
+/// (not an exact allocation or RSS bound: it counts the row's variable fields and
+/// a fixed per-entry allowance, not the validated report). A row heavier than
+/// the limit is never
+/// stored, and the memo is cleared when full. A poisoned lock falls back to
+/// full reconstruction.
+fn reconstruct_admitted_cached(
+    row: &nq_store::AdmittedReportRow,
+    profile: &'static dyn ProfileModule,
+    profile_digest: &str,
+) -> Result<DetectorReport, EngineError> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Entry = (nq_store::AdmittedReportRow, DetectorReport);
+    struct Memo {
+        entries: HashMap<(String, String), Entry>,
+        bytes: usize,
+    }
+    const MAX_BYTES: usize = 512 << 20;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+    let weight = |row: &nq_store::AdmittedReportRow| {
+        [
+            &row.report_id,
+            &row.instance_id,
+            &row.profile_id,
+            &row.profile_version,
+            &row.profile_digest,
+            &row.observed_at,
+            &row.received_at,
+            &row.report_status,
+            &row.semantic_digest,
+        ]
+        .iter()
+        .fold(
+            row.canonical_json
+                .len()
+                .saturating_mul(3)
+                .saturating_add(512),
+            |sum, field| sum.saturating_add(field.len().saturating_mul(2)),
+        )
+    };
+    let memo = MEMO.get_or_init(|| {
+        Mutex::new(Memo {
+            entries: HashMap::new(),
+            bytes: 0,
+        })
+    });
+    let key = (profile_digest.to_owned(), row.report_id.clone());
+    if let Ok(guard) = memo.lock()
+        && let Some((cached_row, report)) = guard.entries.get(&key)
+        && cached_row == row
+    {
+        return Ok(report.clone());
+    }
+    let report = reconstruct_admitted(row, profile)?;
+    if let Ok(mut guard) = memo.lock() {
+        let size = weight(row);
+        if size > MAX_BYTES {
+            return Ok(report);
+        }
+        if guard.bytes.saturating_add(size) > MAX_BYTES {
+            guard.entries.clear();
+            guard.bytes = 0;
+        }
+        if let Some((old, _)) = guard.entries.insert(key, (row.clone(), report.clone())) {
+            guard.bytes = guard.bytes.saturating_sub(weight(&old));
+        }
+        guard.bytes = guard.bytes.saturating_add(size);
+    }
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -8491,7 +8972,7 @@ pub fn engine_validation_rules() -> &'static str {
         }
         catalog.sort();
         format!(
-            "nq-core/{}/engine-rules.1/catalog:{}",
+            "nq-core/{}/engine-rules.2/catalog:{}",
             env!("CARGO_PKG_VERSION"),
             nq_protocol::sha256_bytes(catalog.join("\n").as_bytes()).as_str()
         )
@@ -8581,6 +9062,9 @@ fn validate_engine_open_history(store: &Store) -> Result<Option<ReplayCursor>, E
             nq_store::SemanticCertification::NotEstablished
         }
     };
+    if !recover_local_successor_completions(store)? {
+        return Ok(cursor);
+    }
     match store.record_validation_watermark(certification, engine_validation_rules()) {
         Ok(_) => Ok(cursor),
         Err(nq_store::StoreError::WatermarkWrite(message)) => {
@@ -8694,9 +9178,23 @@ fn validate_semantic_planes_in_full_with(
     store: &Store,
     evaluation: &mut Option<HistoryHeads>,
 ) -> Result<nq_store::SemanticState, EngineError> {
+    validate_semantic_planes_in_full_through(
+        store,
+        evaluation,
+        certified_replay_bound(store)?,
+        store.prior_watermark(),
+    )
+}
+
+fn validate_semantic_planes_in_full_through(
+    store: &Store,
+    evaluation: &mut Option<HistoryHeads>,
+    through: i64,
+    comparison: Option<&nq_store::ValidationWatermark>,
+) -> Result<nq_store::SemanticState, EngineError> {
     // The evaluation history is replayed once, first; status and rejected
     // custody then read their runs' evaluations without replaying it again.
-    let (_, heads) = replay_evaluation_history_in_full(store)?;
+    let (_, heads) = replay_evaluation_history_in_full_through(store, through, comparison)?;
     *evaluation = Some(heads.clone());
     validate_admitted_report_history(store)?;
     validate_watcher_run_history(store)?;
@@ -8734,12 +9232,51 @@ pub fn validate_fully_and_record(
     let state = validate_semantic_planes_in_full(store)?;
     validate_provider_intake_history(store)?;
     let verification = validate_diagnostic_artifact_history(store)?;
+    if store.admits_writes() && !recover_local_successor_completions(store)? {
+        eprintln!(
+            "nq: warning: full validation passed but is not recorded while a recovered \
+             local successor completion is unrecorded; run it again"
+        );
+        return Ok((verification, None));
+    }
     // `None` when the handle cannot record (read-only, or no sole genesis).
     let watermark = store.record_validation_watermark(
         nq_store::SemanticCertification::Established(state),
         engine_validation_rules(),
     )?;
     Ok((verification, watermark))
+}
+
+/// Validate the complete history in one read snapshot, allowing governed WAL
+/// writers to proceed during the scan. Record only if the same database and
+/// retention generation remain unchanged after successor recovery.
+///
+/// # Errors
+///
+/// As [`validate_fully_and_record`], or if the database path is replaced.
+pub fn validate_full_snapshot_and_record(
+    path: &std::path::Path,
+) -> Result<nq_store::FullValidation<DiagnosticArtifactHistoryVerification>, EngineError> {
+    Store::validate_full_snapshot(
+        path,
+        engine_validation_rules(),
+        |store| {
+            let state = validate_semantic_planes_in_full(store)?;
+            validate_provider_intake_history(store)?;
+            let verification = validate_diagnostic_artifact_history(store)?;
+            Ok((verification, nq_store::SemanticCertification::Established(state)))
+        },
+        |store| {
+            let recovered = recover_local_successor_completions(store)?;
+            if !recovered {
+                eprintln!(
+                    "nq: warning: full validation passed but is not recorded while a recovered \
+                     local successor completion is unrecorded; run it again"
+                );
+            }
+            Ok(recovered)
+        },
+    )
 }
 
 /// Every semantic plane other than provider intake and diagnostic artifacts,
@@ -8762,6 +9299,22 @@ fn validate_semantic_planes_since_with(
     state: &nq_store::SemanticState,
     evaluation: &mut Option<HistoryHeads>,
 ) -> Result<nq_store::SemanticState, EngineError> {
+    validate_semantic_planes_since_through(
+        store,
+        frontier,
+        state,
+        evaluation,
+        store.open_frontier(),
+    )
+}
+
+fn validate_semantic_planes_since_through(
+    store: &Store,
+    frontier: &nq_store::HistoryFrontier,
+    state: &nq_store::SemanticState,
+    evaluation: &mut Option<HistoryHeads>,
+    through: Option<&nq_store::HistoryFrontier>,
+) -> Result<nq_store::SemanticState, EngineError> {
     store.validate_admitted_report_associations_since(frontier)?;
     for report_id in store.admitted_report_ids_since(frontier)? {
         validate_admitted_report_record(store, &report_id)?;
@@ -8772,14 +9325,15 @@ fn validate_semantic_planes_since_with(
         store,
         frontier,
         state,
-        certified_replay_bound(store)?,
+        match through {
+            Some(bounds) => bounds.evaluation_sequence,
+            None => store.latest_evaluation_sequence()?,
+        },
     )?;
     *evaluation = Some(heads.clone());
     // Status events read their runs' evaluations, which were replayed only
-    // through the open frontier; later events are validated by the next open.
-    let status_through = store
-        .open_frontier()
-        .and_then(|open| open.max_rowid("status_events"));
+    // through the selected frontier; later events belong to the next validation.
+    let status_through = through.and_then(|bounds| bounds.max_rowid("status_events"));
     validate_run_and_status_history_since(store, frontier, status_through)?;
     for row in store.rejected_custody_since(frontier)? {
         rejected_custody_from_row(store, row, EvaluationHistory::AlreadyValidated)?;
@@ -8891,29 +9445,31 @@ fn replay_heads(state: &nq_store::SemanticState) -> Result<HistoryHeads, EngineE
     Ok(heads)
 }
 
-/// Candidate runs (collections) one expiry batch selects beyond the
-/// existing islands. Each batch is its own guarded transaction and the
-/// operation lock is released between batches, so another writer waits at
-/// most one batch (the other writers' bounded wait is 5 s). At the measured
-/// in-lock cost of about 27 ms per candidate in a debug build, 64 candidates
-/// hold the lock about 1.7 s; the production hourly batch of about 660
-/// collections becomes 11 batches.
+/// Candidate runs selected by one expiry batch beyond the existing islands.
+/// Each batch has its own guarded transaction. The operation lock is released
+/// between batches, giving other writers an opportunity to acquire it. Final
+/// boundary validation and the full foreign-key check also grow with retained
+/// history, so the candidate cap gives no per-batch lock-hold latency bound.
 pub const EXPIRY_BATCH_RUNS: usize = 64;
 
 /// Consecutive refused batches retried within one attempt.
 const EXPIRY_BATCH_RETRIES: u32 = 3;
 
-/// Wall-clock budget of one expiry attempt: batches continue while
-/// candidates remain and the budget is not spent; the rest is deferred to
-/// the next attempt, which the collection path then makes at its next
-/// collection instead of waiting for the next quantum.
-pub const EXPIRY_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// Default soft wall-clock budget for startup and ordinary collection expiry.
+/// Batches continue while candidates remain and the budget is not spent; the
+/// rest stays pending for the next opportunity instead of the next quantum.
+/// The budget is checked between atomic batches, so one batch may overrun it.
+/// Explicit [`expire_ordinary_history_within`] callers choose their own budget.
+pub const EXPIRY_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Retire ordinary history only after typed semantic validation of every
 /// row the expiry relies on or retires: the history this handle's own
 /// certification does not cover (all of it when it has none) is validated in
 /// a read snapshot, and every candidate closure the deletion plan selects
-/// (deleted, compacted, or kept as an island) is fully typed- and
+/// (deleted, compacted, or kept as an island; for a plan that retires
+/// nothing, the candidates newly crossing the previous floors; a batch that
+/// would move the floors refuses any compact evaluation above the previous
+/// floor) is fully typed- and
 /// digest-validated inside the guarded transaction before any row changes.
 /// The certification relied on is one this handle verified at open or
 /// recorded itself; deletion selection never reads it. Covered rows that are
@@ -8940,6 +9496,7 @@ pub fn expire_ordinary_history_within(
     batch_runs: usize,
     budget: std::time::Duration,
 ) -> Result<nq_store::RetentionResult, EngineError> {
+    let timing = nq_store::operation_timing::PhaseTiming::start("core.expiry_attempt");
     let started = std::time::Instant::now();
     let mut total: Option<nq_store::RetentionResult> = None;
     let mut refused = 0;
@@ -8961,6 +9518,7 @@ pub fn expire_ordinary_history_within(
                     && started.elapsed() < budget =>
             {
                 refused += 1;
+                timing.value("refused_retries", i64::from(refused));
                 continue;
             }
             Err(EngineError::Store(error)) if error.is_refusal() && total.is_some() => {
@@ -8995,16 +9553,27 @@ fn expire_ordinary_batch(
         cutoff,
         engine_validation_rules(),
         Some(batch_runs),
-        |snapshot| {
+        |snapshot, bounds, comparison| {
             #[cfg(test)]
             concurrent_writer_for_test(snapshot);
             validate_core_history_since_open(snapshot)?;
             // The same validation an engine open performs beyond its
             // certification; the store promotes it into the certification
             // before carrying it across the expiry.
-            let state = match engine_semantic_state(snapshot) {
-                Some((frontier, state)) => validate_semantic_planes_since(snapshot, &frontier, &state)?,
-                None => validate_semantic_planes_in_full(snapshot)?,
+            let state = match (comparison, engine_semantic_state(snapshot)) {
+                (None, Some((frontier, state))) => validate_semantic_planes_since_through(
+                    snapshot,
+                    &frontier,
+                    &state,
+                    &mut None,
+                    Some(bounds),
+                )?,
+                _ => validate_semantic_planes_in_full_through(
+                    snapshot,
+                    &mut None,
+                    bounds.evaluation_sequence,
+                    comparison.or_else(|| snapshot.prior_watermark()),
+                )?,
             };
             Ok(nq_store::SemanticCertification::Established(state))
         },
@@ -9012,13 +9581,71 @@ fn expire_ordinary_batch(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rows handed to typed expiry candidate validation since last reset
+    /// (tests only).
+    static EXPIRY_CANDIDATE_ROWS_FOR_TEST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Full typed validation of exactly the candidate closures of one expiry.
 fn validate_expiry_candidates(
     store: &Store,
     candidates: &nq_store::ExpiryCandidates,
 ) -> Result<(), EngineError> {
-    for sequence in &candidates.evaluation_sequences {
-        validate_single_evaluation(store, *sequence)?;
+    #[cfg(test)]
+    EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(|rows| {
+        rows.set(
+            rows.get()
+                + candidates.evaluation_sequences.len()
+                + candidates.run_ids.len()
+                + candidates.report_ids.len()
+                + candidates.intake_ids.len()
+                + candidates.status_sequences.len(),
+        );
+    });
+    let mut remaining = candidates.evaluation_sequences.as_slice();
+    if remaining.iter().any(|sequence| *sequence <= 0)
+        || remaining.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(EngineError::Invariant(
+            "expiry candidate evaluations must be positive and strictly ascending".into(),
+        ));
+    }
+    while let Some(&first) = remaining.first() {
+        // Share association scans only across consecutive candidates. Gaps
+        // must not cause unrelated history to enter this validation closure.
+        let count = remaining
+            .iter()
+            .take(nq_store::MAX_PUBLIC_QUERY_ROWS as usize)
+            .enumerate()
+            .take_while(|(offset, sequence)| {
+                first.checked_add(*offset as i64) == Some(**sequence)
+            })
+            .count();
+        let (page, rest) = remaining.split_at(count);
+        let rows = store.evaluation_refusal_history_bounded(
+            count as u32,
+            Some(first - 1),
+            page[count - 1],
+        )?;
+        if rows.len() != count {
+            return Err(EngineError::Invariant(format!(
+                "expiry candidate evaluations {first}..={} do not reopen exactly",
+                page[count - 1]
+            )));
+        }
+        for (row, sequence) in rows.into_iter().zip(page) {
+            if row.evaluation_sequence != *sequence {
+                return Err(EngineError::Invariant(format!(
+                    "expiry candidate evaluation {sequence} reopened as {}",
+                    row.evaluation_sequence
+                )));
+            }
+            validate_single_evaluation_row(store, row)?;
+        }
+        remaining = rest;
     }
     for report_id in &candidates.report_ids {
         validate_admitted_report_record(store, report_id)?;
@@ -9052,6 +9679,15 @@ fn validate_expiry_candidates(
         validate_status_event_record(store, row, EvaluationHistory::AlreadyValidated)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot: the next local successor acquisition stops after its
+    /// artifact commit and before its completion write, as a kill there
+    /// would (tests only).
+    static INTERRUPT_BEFORE_SUCCESSOR_COMPLETION_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -9090,6 +9726,23 @@ fn concurrent_writer_for_test(snapshot: &Store) {
                 [&id],
             )
             .expect("concurrent status projection");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Concurrent-writer fixture: while armed, every status capture attempt
+    /// on this thread commits a status event through a second connection
+    /// after selecting its evaluations, as a busy daemon would (tests only).
+    static STATUS_CAPTURE_CONCURRENT_WRITER_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn status_capture_concurrent_writer_for_test(store: &Store) {
+    if STATUS_CAPTURE_CONCURRENT_WRITER_FOR_TEST.with(std::cell::Cell::get) {
+        EXPIRY_CONCURRENT_WRITER_FOR_TEST.with(|armed| armed.set(true));
+        concurrent_writer_for_test(store);
     }
 }
 
@@ -9692,12 +10345,18 @@ type LatestEvaluations = BTreeMap<Vec<u8>, (i64, i64, EvaluationEnvelopeV2)>;
 /// Returns when status history, evaluation history, a canonical carrier, or a
 /// projection/linkage invariant cannot be proved exactly.
 pub fn status_snapshot_v3(store: &Store) -> Result<StatusSnapshotV3, EngineError> {
-    match engine_semantic_state(store) {
+    // One SQLite read transaction: the certification check, status rows,
+    // evaluation bound, history validation and projections all read one
+    // committed state, so status commits that land during the capture
+    // cannot invalidate it; they belong to the next snapshot.
+    // Status derives its own bounds from the tables it reads. The same
+    // transaction can verify an exact legacy source before migration.
+    store.with_read_transaction(|store| match engine_semantic_state(store) {
         Some((frontier, state)) => status_snapshot_v3_with(store, |status_through, through| {
             latest_evaluations_since(store, &frontier, &state, status_through, through)
         }),
         None => status_snapshot_v3_from_complete_history(store),
-    }
+    })
 }
 
 /// [`status_snapshot_v3`] over the complete immutable history, whatever the
@@ -9819,9 +10478,11 @@ fn reopen_certified_evaluation_head(
 }
 
 /// Capture one stable status/evaluation snapshot: status rows are read before
-/// the evaluation bound, and the capture is retried while status history
-/// moves. `select_latest` validates what the snapshot reads and returns each
-/// lineage's newest evaluation through the bound; it receives the status
+/// the evaluation bound. The caller holds one read transaction
+/// ([`Store::with_read_snapshot`]), so status history cannot move during the
+/// capture; that is still checked. `select_latest` validates what the
+/// snapshot reads and returns each lineage's newest evaluation through the
+/// bound; it receives the status
 /// sequence read before the status rows and the evaluation bound.
 fn status_snapshot_v3_with<F>(
     store: &Store,
@@ -9830,27 +10491,20 @@ fn status_snapshot_v3_with<F>(
 where
     F: FnMut(i64, i64) -> Result<LatestEvaluations, EngineError>,
 {
-    const SNAPSHOT_ATTEMPTS: usize = 8;
-    let mut captured = None;
-    for _ in 0..SNAPSHOT_ATTEMPTS {
-        let status_before = store.latest_status_sequence()?;
-        // Collection commits evaluations before its admitted status row.
-        // Reading current status before the evaluation bound prevents a
-        // component from embedding an evaluation beyond that declared bound.
-        let status_rows = store.status_snapshots()?;
-        let through = store.latest_evaluation_sequence()?;
-        let latest = select_latest(status_before, through)?;
-        let status_after = store.latest_status_sequence()?;
-        if status_before == status_after {
-            captured = Some((status_rows, through, latest));
-            break;
-        }
-    }
-    let Some((status_rows, through, latest)) = captured else {
+    let status_before = store.latest_status_sequence()?;
+    // Collection commits evaluations before its admitted status row.
+    // Reading current status before the evaluation bound prevents a
+    // component from embedding an evaluation beyond that declared bound.
+    let status_rows = store.status_snapshots()?;
+    let through = store.latest_evaluation_sequence()?;
+    let latest = select_latest(status_before, through)?;
+    #[cfg(test)]
+    status_capture_concurrent_writer_for_test(store);
+    if store.latest_status_sequence()? != status_before {
         return Err(EngineError::Invariant(
-            "could not capture one stable status/evaluation snapshot after 8 attempts".into(),
+            "status history moved inside one status/evaluation read snapshot".into(),
         ));
-    };
+    }
     // Every evaluation a captured status row reads precedes the bound, and
     // `select_latest` validated the history through it.
     let mut components = status_rows
@@ -10215,6 +10869,16 @@ fn validate_single_evaluation(
             row.evaluation_sequence
         )));
     }
+    validate_single_evaluation_row(store, row)
+}
+
+// Keep the exact typed and prior-finding transition checks shared by island
+// reads and paged expiry candidates; a page is not a contiguous replay seed.
+fn validate_single_evaluation_row(
+    store: &Store,
+    row: nq_store::EvaluationRefusalHistoryRow,
+) -> Result<(nq_store::EvaluationRefusalHistoryRow, EvaluationEnvelopeV2, Vec<u8>), EngineError> {
+    let sequence = row.evaluation_sequence;
     let envelope = validate_evaluation_refusal_row(store, &row, true)?;
     let lineage = evaluation_lineage_key(&envelope)?;
     let mut findings = BTreeMap::new();
@@ -10285,11 +10949,13 @@ where
 /// evaluation sequence must equal the ones it recorded. A substituted
 /// evaluation head (which the bounded status snapshot would otherwise
 /// trust) or finding head is refused here.
-fn replay_evaluation_history_in_full(store: &Store) -> Result<(usize, HistoryHeads), EngineError> {
+fn replay_evaluation_history_in_full_through(
+    store: &Store,
+    bound: i64,
+    comparison: Option<&nq_store::ValidationWatermark>,
+) -> Result<(usize, HistoryHeads), EngineError> {
     store.validate_evaluation_history_invariants()?;
-    let bound = certified_replay_bound(store)?;
-    let prior = store
-        .prior_watermark()
+    let prior = comparison
         .filter(|watermark| watermark.engine_rules == engine_validation_rules())
         .and_then(|watermark| {
             watermark
@@ -10302,7 +10968,11 @@ fn replay_evaluation_history_in_full(store: &Store) -> Result<(usize, HistoryHea
     // a lineage whose newest evaluation is an island keeps it as its head.
     let mut islands = Vec::new();
     visit_island_evaluations(store, |row, _, lineage| {
-        islands.push((lineage.to_vec(), row.evaluation_revision, row.evaluation_sequence));
+        islands.push((
+            lineage.to_vec(),
+            row.evaluation_revision,
+            row.evaluation_sequence,
+        ));
         Ok(())
     })?;
     let mut reopened = 0usize;
@@ -13902,6 +14572,150 @@ sys.stdout.write("\n")
         assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Deferred { .. })));
     }
 
+    #[test]
+    fn ready_collection_preserves_pending_expiry_and_normal_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+            root.path(),
+            "expiry-ready-collection",
+            b"ready-collection",
+        )
+        .expect("this regression requires an executable admitted-helper fixture");
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        engine.expiry_continuation = true;
+        let attempted_at = engine.last_expiry_attempt;
+        let bypass_spent = engine.capacity_bypass_spent;
+        let boundary = engine.store.retention_boundary().unwrap();
+        assert!(
+            engine
+                .collect_before_pending_expiry(&watcher)
+                .unwrap()
+                .is_success()
+        );
+        assert_eq!(
+            engine.last_retention_attempt(),
+            Some(&RetentionAttempt::DeferredForReadyCollections)
+        );
+        assert!(engine.expiry_continuation);
+        assert_eq!(engine.last_expiry_attempt, attempted_at);
+        assert_eq!(engine.capacity_bypass_spent, bypass_spent);
+        assert_eq!(engine.store.retention_boundary().unwrap(), boundary);
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        assert!(matches!(
+            engine.last_retention_attempt(),
+            Some(RetentionAttempt::Completed(_))
+        ));
+        assert!(
+            !engine.expiry_continuation,
+            "ordinary collection still retries pending work"
+        );
+
+        engine.expiry_continuation = true;
+        engine.last_expiry_attempt = None;
+        assert!(
+            engine
+                .collect_before_pending_expiry(&watcher)
+                .unwrap()
+                .is_success()
+        );
+        assert!(
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "the initial scheduled attempt is never deferred"
+        );
+        engine.expiry_continuation = true;
+        engine.last_expiry_attempt = Some(
+            std::time::Instant::now()
+                .checked_sub(
+                    expiry_quantum(engine.config.retention.horizon_seconds)
+                        + std::time::Duration::from_secs(1),
+                )
+                .unwrap(),
+        );
+        assert!(
+            engine
+                .collect_before_pending_expiry(&watcher)
+                .unwrap()
+                .is_success()
+        );
+        assert!(
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "an elapsed normal quantum takes precedence over the cohort"
+        );
+
+        struct ClearCapacityOverride;
+        impl Drop for ClearCapacityOverride {
+            fn drop(&mut self) {
+                CAPACITY_PREFLIGHT_REFUSES_FOR_TEST.with(|forced| forced.set(None));
+            }
+        }
+        let _clear = ClearCapacityOverride;
+        engine.expiry_continuation = true;
+        CAPACITY_PREFLIGHT_REFUSES_FOR_TEST.with(|forced| forced.set(Some(true)));
+        assert!(engine.collect_before_pending_expiry(&watcher).is_ok());
+        assert!(
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "the existing capacity bypass takes precedence over the cohort"
+        );
+        assert!(engine.capacity_bypass_spent);
+        let attempted_at = engine.last_expiry_attempt;
+        engine.expiry_continuation = true;
+        assert!(engine.collect_before_pending_expiry(&watcher).is_ok());
+        assert_eq!(
+            engine.last_retention_attempt(),
+            Some(&RetentionAttempt::DeferredForReadyCollections)
+        );
+        assert!(
+            engine.capacity_bypass_spent,
+            "deferral must not replenish the bypass"
+        );
+        assert!(engine.expiry_continuation);
+        assert_eq!(engine.last_expiry_attempt, attempted_at);
+    }
+
+    #[test]
+    fn pending_expiry_survives_contention_and_retries_inside_the_quantum() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+            root.path(), "expiry-pending-contention", b"pending-contention",
+        ).expect("this regression requires an executable admitted-helper fixture");
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Deferred { .. })));
+        // A previous bounded attempt established that work remains. A
+        // classified writer refusal says nothing about completion of it.
+        engine.expiry_continuation = true;
+        let contention = classify_retention_attempt(Err(EngineError::Store(
+            nq_store::StoreError::Refused(nq_store::Refusal::Contention("concurrent writer owns operation guard".into())),
+        ))).unwrap();
+        engine.update_expiry_continuation(&contention);
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Completed(_))),
+            "known pending maintenance is retried before the hour elapses");
+        assert!(!engine.expiry_continuation, "the successful drained pass clears it");
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Deferred { .. })));
+        // Unknown work does not acquire a new per-collection retry policy.
+        engine.update_expiry_continuation(&contention);
+        assert!(engine.collect(&watcher).unwrap().is_success());
+        assert!(matches!(engine.last_retention_attempt(), Some(RetentionAttempt::Deferred { .. })));
+        for class in ["capacity", "disk_full"] {
+            engine.expiry_continuation = true;
+            engine.update_expiry_continuation(&RetentionAttempt::Refused {
+                class, detail: "fixture refusal".into(),
+            });
+            assert!(!engine.expiry_continuation, "{class} keeps its existing bounded policy");
+        }
+    }
+
     /// File-level bytes in use after one expiry of `retired` aged
     /// collections at `load` (8.0 keeps a finding open, 1.0 has none), with
     /// three young collections at the same load (`incremental`: also expire
@@ -14610,6 +15424,35 @@ sys.stdout.write("\n")
         config
     }
 
+    #[test]
+    fn full_snapshot_validation_matches_full_semantics_and_refuses_substitution() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("full-snapshot-core.db");
+        let (mut store, _) = holes_fixture(&path, &[8.0, 1.0, 8.0], "full-snapshot");
+        store.append_genesis(&nq_store::GenesisInput {
+            genesis_id: "genesis-full-snapshot".into(), legacy_manifest_digest: None,
+            created_at: timestamp(Utc::now()),
+            detail: canonical(&json!({"source": "test"})).unwrap(),
+        }).unwrap();
+        drop(store);
+        let full = Store::open_validating_fully(&path).unwrap();
+        let (_, expected) = validate_fully_and_record(&full).unwrap();
+        let expected = expected.unwrap();
+        drop(full);
+        let actual = validate_full_snapshot_and_record(&path).unwrap();
+        let actual = actual.watermark.unwrap();
+        assert_eq!(actual.frontier, expected.frontier);
+        assert_eq!(actual.semantic, expected.semantic);
+        let mut substituted = actual;
+        substituted.semantic.as_mut().unwrap().evaluation_heads.clear();
+        substituted.commitment_digest = substituted.computed_commitment();
+        let config = holes_engine_config(&path);
+        write_watermark_file(&config, &substituted);
+        let error = validate_full_snapshot_and_record(&path).err().expect("full semantic comparison refuses");
+        assert!(error.to_string().contains("certified semantic state"), "{error}");
+        assert_eq!(read_watermark_file(&config), substituted);
+    }
+
     /// NQ #27 D4: a generation transition committed by an engine carries its
     /// certification forward (no full pass), with declared protected holes
     /// present (an open finding, unknown custody). The next open is
@@ -14662,6 +15505,315 @@ sys.stdout.write("\n")
         let full = Store::open_validating_fully(&path).expect("full open");
         assert_eq!(full.prior_certification(), "compared");
         validate_fully_and_record(&full).expect("full validation agrees with the carried certification");
+    }
+
+    /// A resident handle must certify semantic heads through the same snapshot
+    /// frontier that expiry promotes, including evaluations appended after open.
+    #[test]
+    fn long_lived_expiry_promotes_current_semantic_heads() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let path = directory.path().join("semantic-promotion.db");
+        let (mut store, config) = holes_fixture(&path, &[1.0, 1.0], "promotion");
+        store
+            .append_genesis(&nq_store::GenesisInput {
+                genesis_id: "genesis-promotion".to_owned(),
+                legacy_manifest_digest: None,
+                created_at: timestamp(Utc::now()),
+                detail: canonical(&json!({"source": "test"})).unwrap(),
+            })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let cutoff = timestamp(Utc::now());
+        holes_collect(&mut store, &config, "promotion-survives", 8.0);
+        drop(store);
+        let engine_config = holes_engine_config(&path);
+        let mut engine = CollectionEngine::open(&engine_config).unwrap();
+        let opened = engine.store.open_frontier().unwrap().evaluation_sequence;
+        {
+            let mut other = Store::open(&path).unwrap();
+            holes_collect(&mut other, &config, "promotion-appended", 1.0);
+        }
+        let latest = engine.store.latest_evaluation_sequence().unwrap();
+        assert!(latest > opened);
+        let result = expire_ordinary_history(engine.store_mut_for_test(), &cutoff).unwrap();
+        assert!(result.deleted_rows > 0);
+        let (frontier, state) = engine_semantic_state(&engine.store).unwrap();
+        assert_eq!(frontier.evaluation_sequence, latest);
+        assert_eq!(
+            state
+                .evaluation_heads
+                .iter()
+                .map(|h| h.evaluation_sequence)
+                .max(),
+            Some(latest)
+        );
+        drop(engine);
+        let full = Store::open_validating_fully(&path).unwrap();
+        validate_fully_and_record(&full).expect("full replay agrees with promoted semantic heads");
+    }
+
+    #[test]
+    fn retention_promotion_rule_upgrade_replays_heads_and_preserves_row_commitments() {
+        assert!(engine_validation_rules().contains("/engine-rules.2/"));
+        for changed_row in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("promotion-rule-upgrade.db");
+            let (mut store, _) = holes_fixture(&path, &[1.0, 8.0, 1.0], "rule-upgrade");
+            store
+                .append_genesis(&nq_store::GenesisInput {
+                    genesis_id: "genesis-rule-upgrade".into(),
+                    legacy_manifest_digest: None,
+                    created_at: timestamp(Utc::now()),
+                    detail: canonical(&json!({"source": "test"})).unwrap(),
+                })
+                .unwrap();
+            drop(store);
+            let config = holes_engine_config(&path);
+            full_validation_and_watermark(&config);
+            let mut prior = read_watermark_file(&config);
+            prior.engine_rules =
+                engine_validation_rules().replace("/engine-rules.2/", "/engine-rules.1/");
+            let head = &mut prior.semantic.as_mut().unwrap().evaluation_heads[0];
+            head.evaluation_sequence = 1;
+            head.evaluation_revision = 1;
+            prior.commitment_digest = prior.computed_commitment();
+            write_watermark_file(&config, &prior);
+            if changed_row {
+                mutate_bypassing_triggers(
+                    &path,
+                    "status_events",
+                    "UPDATE status_events SET observed_at='2000-01-01T00:00:00.000Z' WHERE status_sequence=(SELECT MIN(status_sequence) FROM status_events)",
+                );
+                let full = Store::open_validating_fully(&path).unwrap();
+                let error = validate_fully_and_record(&full).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("changed at or below the frontier certified"),
+                    "a rule migration must still refuse changed certified rows: {error}"
+                );
+                assert_eq!(read_watermark_file(&config), prior);
+            } else {
+                let full = Store::open_validating_fully(&path).unwrap();
+                assert_eq!(full.prior_certification(), "compared");
+                validate_fully_and_record(&full).expect("new rules recompute old semantic heads");
+                let current = read_watermark_file(&config);
+                assert_eq!(current.engine_rules, engine_validation_rules());
+                assert_eq!(
+                    current.semantic.as_ref().unwrap().evaluation_heads[0].evaluation_sequence,
+                    3
+                );
+                assert_eq!(
+                    current.frontier, prior.frontier,
+                    "all certified row commitments retained"
+                );
+                drop(full);
+                let mut substituted = current;
+                substituted.semantic.as_mut().unwrap().evaluation_heads[0].evaluation_sequence = 1;
+                substituted.commitment_digest = substituted.computed_commitment();
+                write_watermark_file(&config, &substituted);
+                let full = Store::open_validating_fully(&path).unwrap();
+                let error = validate_fully_and_record(&full).unwrap_err();
+                assert!(
+                    error.to_string().contains("certified semantic state"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_expiry_full_replay_establishes_resident_certification() {
+        for (retire_resident_prefix, substitution) in [
+            (false, "none"),
+            (false, "row"),
+            (false, "semantic"),
+            (true, "none"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("foreign-recertification.db");
+            let (mut store, config) = holes_fixture(&path, &[1.0, 1.0], "foreign-recertification");
+            store
+                .append_genesis(&nq_store::GenesisInput {
+                    genesis_id: "genesis-foreign-recertification".into(),
+                    legacy_manifest_digest: None,
+                    created_at: timestamp(Utc::now()),
+                    detail: canonical(&json!({"source": "test"})).unwrap(),
+                })
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let first_cutoff = timestamp(Utc::now());
+            if !retire_resident_prefix {
+                holes_collect(&mut store, &config, "resident-survives", 1.0);
+            }
+            drop(store);
+            let engine_config = holes_engine_config(&path);
+            let mut resident = CollectionEngine::open(&engine_config).unwrap();
+            {
+                let mut other = CollectionEngine::open(&engine_config).unwrap();
+                holes_collect(other.store_mut_for_test(), &config, "foreign-new-a", 8.0);
+                holes_collect(other.store_mut_for_test(), &config, "foreign-new-b", 1.0);
+                let cutoff = if retire_resident_prefix {
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                    timestamp(Utc::now())
+                } else {
+                    first_cutoff
+                };
+                expire_ordinary_history(other.store_mut_for_test(), &cutoff).unwrap();
+                holes_collect(other.store_mut_for_test(), &config, "foreign-new-c", 1.0);
+            }
+            assert!(
+                engine_semantic_state(&resident.store).is_none(),
+                "foreign frontier exceeds resident validation"
+            );
+            let before = resident.store.retention_boundary().unwrap();
+            if substitution == "row" {
+                mutate_bypassing_triggers(
+                    &path,
+                    "status_events",
+                    "UPDATE status_events SET observed_at='2000-01-01T00:00:00.000Z' WHERE status_sequence=(SELECT MIN(status_sequence) FROM status_events)",
+                );
+            } else if substitution == "semantic" {
+                let mut prior = read_watermark_file(&engine_config);
+                prior.semantic.as_mut().unwrap().evaluation_heads[0].evaluation_revision += 1;
+                prior.commitment_digest = prior.computed_commitment();
+                write_watermark_file(&engine_config, &prior);
+            }
+            let prior_bytes = fs::read(nq_store::watermark_path(&path)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let attempt =
+                expire_ordinary_history(resident.store_mut_for_test(), &timestamp(Utc::now()));
+            if substitution != "none" {
+                let error = attempt.unwrap_err();
+                let expected = if substitution == "row" {
+                    "changed at or below the frontier certified"
+                } else {
+                    "certified semantic state"
+                };
+                assert!(
+                    error.to_string().contains(expected),
+                    "{substitution}: {error}"
+                );
+                assert_eq!(resident.store.retention_boundary().unwrap(), before);
+                assert_eq!(
+                    fs::read(nq_store::watermark_path(&path)).unwrap(),
+                    prior_bytes
+                );
+                continue;
+            }
+            let first = attempt.unwrap();
+            assert!(first.deleted_rows > 0);
+            assert!(
+                engine_semantic_state(&resident.store).is_some(),
+                "full snapshot replay must establish a reusable resident certificate"
+            );
+            drop(resident);
+            let full = Store::open_validating_fully(&path).unwrap();
+            validate_fully_and_record(&full).unwrap();
+        }
+    }
+
+    /// Characterize the daemon's separately resident writers: each can
+    /// invalidate the other's locally validated frontier again after recovery.
+    #[test]
+    fn alternating_residents_repeat_foreign_expiry_recertification() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("alternating-residents.db");
+        let (mut store, config) = holes_fixture(&path, &[1.0, 1.0], "alternating");
+        store.append_genesis(&nq_store::GenesisInput {
+            genesis_id: "genesis-alternating".into(),
+            legacy_manifest_digest: None,
+            created_at: timestamp(Utc::now()),
+            detail: canonical(&json!({"source": "test"})).unwrap(),
+        }).unwrap();
+        drop(store);
+        let engine_config = holes_engine_config(&path);
+        let mut left = CollectionEngine::open(&engine_config).unwrap();
+        let mut right = CollectionEngine::open(&engine_config).unwrap();
+        for turn in 0..3 {
+            holes_collect(left.store_mut_for_test(), &config, &format!("turn-{turn}"), 1.0);
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let expired = expire_ordinary_history(left.store_mut_for_test(), &timestamp(Utc::now())).unwrap();
+            assert!(expired.deleted_rows > 0);
+            assert!(engine_semantic_state(&left.store).is_some());
+            assert!(engine_semantic_state(&right.store).is_none(), "other resident must replay again on turn {turn}");
+            std::mem::swap(&mut left, &mut right);
+        }
+        drop(left);
+        drop(right);
+        let full = Store::open_validating_fully(&path).unwrap();
+        validate_fully_and_record(&full).unwrap();
+    }
+
+    #[test]
+    fn expiry_candidate_evaluations_share_association_scans() {
+        for (retained, count) in [(64, 4), (256, 4), (256, 16)] {
+            let directory = tempfile::tempdir().unwrap();
+            let loads: Vec<f64> = (0..retained).map(|i| if i % 2 == 0 { 8.0 } else { 1.0 }).collect();
+            let (store, _) = holes_fixture(&directory.path().join("candidate-pages.db"), &loads, "pages");
+            nq_store::start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            for sequence in 1..=count {
+                validate_single_evaluation(&store, sequence).unwrap();
+            }
+            let scalar = nq_store::stop_sql_work_count().unwrap();
+            nq_store::start_sql_work_count();
+            let candidates = nq_store::ExpiryCandidates {
+                evaluation_sequences: (1..=count).collect(),
+                ..Default::default()
+            };
+            validate_expiry_candidates(&store, &candidates).unwrap();
+            let batched = nq_store::stop_sql_work_count().unwrap();
+            eprintln!("candidate SQL work: retained={retained} candidates={count} scalar={scalar} batched={batched}");
+            if count == 16 {
+                assert!(batched * 4 < scalar * 3,
+                    "candidate validation must not repeat association scans for each adjacent evaluation");
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_candidate_pages_keep_exact_closure_and_refusals() {
+        for mutation in ["none", "middle-detail", "association", "transition"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("candidate-closure.db");
+            let (store, _) = holes_fixture(&path, &[8.0, 1.0, 8.0], "closure");
+            let original_kind: String = rusqlite::Connection::open(&path).unwrap().query_row(
+                "SELECT event_kind FROM finding_events WHERE evaluation_id=(SELECT evaluation_id FROM evaluation_runs WHERE evaluation_sequence=3)",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(original_kind, "reopened");
+            match mutation {
+                "middle-detail" => mutate_bypassing_triggers(&path, "evaluation_runs",
+                    "UPDATE evaluation_runs SET detail_json=CAST('{}' AS BLOB) WHERE evaluation_sequence=2"),
+                "association" => mutate_bypassing_triggers(&path, "finding_events",
+                    "UPDATE finding_events SET evaluation_id=(SELECT evaluation_id FROM evaluation_runs WHERE evaluation_sequence=1) WHERE evaluation_id=(SELECT evaluation_id FROM evaluation_runs WHERE evaluation_sequence=3)"),
+                "transition" => mutate_bypassing_triggers(&path, "finding_events",
+                    "UPDATE finding_events SET event_kind='opened' WHERE evaluation_id=(SELECT evaluation_id FROM evaluation_runs WHERE evaluation_sequence=3)"),
+                _ => {}
+            }
+            let check = |sequences: Vec<i64>| validate_expiry_candidates(&store,
+                &nq_store::ExpiryCandidates { evaluation_sequences: sequences, ..Default::default() });
+            match mutation {
+                "none" => {
+                    check(vec![]).unwrap();
+                    check(vec![1, 2, 3]).unwrap();
+                    check(vec![1, 3]).unwrap();
+                    for invalid in [vec![4], vec![1, 2, 3, 4], vec![0], vec![2, 1], vec![1, 1]] {
+                        assert!(check(invalid.clone()).is_err(), "invalid closure {invalid:?}");
+                    }
+                }
+                "middle-detail" => {
+                    check(vec![1, 3]).expect("sparse candidates do not validate unrelated rows");
+                    assert!(check(vec![1, 2, 3]).is_err());
+                }
+                _ => {
+                    let error = check(vec![1, 2, 3]).expect_err("must refuse changed candidate");
+                    eprintln!("candidate {mutation} refusal: {error}");
+                    assert!(check(vec![1, 3]).is_err(), "sparse closure must refuse {mutation}");
+                }
+            }
+        }
     }
 
     /// Released islands are reclaimed even when no new row has aged.
@@ -16391,8 +17543,30 @@ sys.stdout.write("\n")
         genesis_id: &str,
         evaluator_label: &[u8],
     ) -> Option<(CollectionEngine, WatcherConfig, PathBuf)> {
-        let (config, watcher, mode) = host_diagnostic_fixture(root);
-        let mut store = Store::initialize(&config.database_path).expect("initialize store");
+        admitted_host_diagnostic_fixture_with_horizon(root, genesis_id, evaluator_label, None)
+    }
+
+    /// [`admitted_host_diagnostic_fixture`] admitted under an explicit
+    /// retention horizon from initialization (the persisted operating
+    /// envelope then matches every later open of the same config).
+    fn admitted_host_diagnostic_fixture_with_horizon(
+        root: &Path,
+        genesis_id: &str,
+        evaluator_label: &[u8],
+        horizon_seconds: Option<u64>,
+    ) -> Option<(CollectionEngine, WatcherConfig, PathBuf)> {
+        let (mut config, watcher, mode) = host_diagnostic_fixture(root);
+        if let Some(horizon_seconds) = horizon_seconds {
+            config.retention.horizon_seconds = horizon_seconds;
+        }
+        let mut store = Store::initialize_with_capacity(
+            &config.database_path,
+            config.retention.horizon_seconds,
+            config.retention.byte_ceiling,
+            config.retention.reserve_bytes,
+            config.retention.auxiliary_bytes,
+        )
+        .expect("initialize store with its admitted fixture policy");
         append_profile_descriptor(&mut store, resolve(&watcher).expect("host profile"))
             .expect("profile descriptor");
         store
@@ -17333,6 +18507,144 @@ sys.stdout.write("\n")
         assert_eq!(event.evidence[0].report_id, matching.report_id);
     }
 
+    fn reconstruction_fixture_row(
+        fixture: &SemanticLineageFixture,
+        report_id: &str,
+    ) -> nq_store::AdmittedReportRow {
+        let watcher = fixture.watcher();
+        let report = nq_protocol::EvidenceReport {
+            schema: nq_protocol::EVIDENCE_REPORT_SCHEMA.to_owned(),
+            profile: ProfileBinding {
+                id: ProfileId::new(fixture.profile.descriptor().profile.id.clone())
+                    .expect("profile id"),
+                version: ProfileVersion::new(
+                    fixture.profile.descriptor().profile.version.to_string(),
+                )
+                .expect("profile version"),
+                digest: Sha256Digest::parse(fixture.profile_digest.clone())
+                    .expect("profile digest"),
+            },
+            binding: SubjectBinding {
+                subject: SubjectId::new(watcher.subject.clone()).expect("subject"),
+                scope: ScopeBinding {
+                    kind: ScopeKind::new(watcher.scope.kind.clone()).expect("scope kind"),
+                    value: watcher.scope.value.clone(),
+                },
+                vantage: VantageBinding {
+                    kind: VantageKind::new(watcher.vantage.kind.clone()).expect("vantage kind"),
+                    value: watcher.vantage.value.clone(),
+                },
+            },
+            observed_at: fixture.observed_at,
+            status: nq_protocol::ReportStatus::Failed,
+            coverage: ["host_identity", "uptime", "load"]
+                .into_iter()
+                .map(|kind| nq_protocol::CoverageDeclaration {
+                    kind: nq_protocol::CoverageKind::new(kind).expect("coverage kind"),
+                    subject: None,
+                    state: nq_protocol::CoverageState::Unavailable,
+                    detail: None,
+                })
+                .collect(),
+            observations: Vec::new(),
+            errors: vec![nq_protocol::ReportError {
+                code: nq_protocol::ErrorCode::new("backend_failed").expect("error code"),
+                severity: nq_protocol::ErrorSeverity::Error,
+                message: "backend failed".to_owned(),
+                subject: None,
+                observation_ordinal: None,
+                retriable: true,
+            }],
+            used_capabilities: Vec::new(),
+            backend: nq_protocol::BackendProvenance {
+                implementation: nq_protocol::BackendIdentity {
+                    name: nq_protocol::ImplementationName::new("memo-row-fixture")
+                        .expect("implementation name"),
+                    version: Some("1".to_owned()),
+                    digest: None,
+                },
+                tools: Vec::new(),
+            },
+            next_checkpoint: None,
+        };
+        nq_protocol::validate_report(&report).expect("protocol-valid memo row");
+        nq_store::AdmittedReportRow {
+            report_sequence: 1,
+            report_id: report_id.to_owned(),
+            instance_id: watcher.instance_id.clone(),
+            profile_id: fixture.profile.descriptor().profile.id.clone(),
+            profile_version: fixture.profile_version.clone(),
+            profile_digest: fixture.profile_digest.clone(),
+            observed_at: timestamp(fixture.observed_at),
+            received_at: timestamp(fixture.observed_at),
+            report_status: "failed".to_owned(),
+            canonical_json: nq_protocol::canonical_json_bytes(&report).expect("canonical report"),
+            semantic_digest: nq_protocol::semantic_digest(&report)
+                .expect("report digest")
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn unchanged_admitted_rows_reuse_the_exact_prior_reconstruction() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(&fixture, &format!("report:memo-{}", Uuid::new_v4()));
+        let direct = reconstruct_admitted(&row, fixture.profile).expect("fixture row reconstructs");
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let first = reconstruct_admitted_cached(&row, fixture.profile, &fixture.profile_digest)
+            .expect("first reconstruction");
+        let second =
+            reconstruct_admitted_cached(&row.clone(), fixture.profile, &fixture.profile_digest)
+                .expect("repeat reconstruction");
+        assert_eq!(first, direct);
+        assert_eq!(second, direct);
+        assert_eq!(
+            RECONSTRUCTIONS.with(std::cell::Cell::get) - before,
+            1,
+            "an unchanged immutable admitted row is validated once per process"
+        );
+    }
+
+    #[test]
+    fn changed_or_tampered_admitted_rows_are_revalidated_with_the_exact_refusal() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(&fixture, &format!("report:memo-{}", Uuid::new_v4()));
+        reconstruct_admitted_cached(&row, fixture.profile, &fixture.profile_digest)
+            .expect("valid row");
+
+        let mut tampered = row.clone();
+        tampered.canonical_json = b"{\"not\":\"a report\"}".to_vec();
+        let expected = reconstruct_admitted(&tampered, fixture.profile)
+            .expect_err("tampered bytes refuse")
+            .to_string();
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let actual =
+            reconstruct_admitted_cached(&tampered, fixture.profile, &fixture.profile_digest)
+                .expect_err("a prior result never masks changed stored bytes")
+                .to_string();
+        assert_eq!(actual, expected);
+        assert_eq!(RECONSTRUCTIONS.with(std::cell::Cell::get) - before, 1);
+
+        let mut moved = row.clone();
+        moved.received_at = timestamp(fixture.observed_at + Duration::seconds(1));
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let _ = reconstruct_admitted_cached(&moved, fixture.profile, &fixture.profile_digest);
+        assert_eq!(
+            RECONSTRUCTIONS.with(std::cell::Cell::get) - before,
+            1,
+            "any changed stored field is revalidated"
+        );
+
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let other_profile = format!("sha256:{}", "0".repeat(64));
+        let _ = reconstruct_admitted_cached(&row, fixture.profile, &other_profile);
+        assert_eq!(
+            RECONSTRUCTIONS.with(std::cell::Cell::get) - before,
+            1,
+            "a different compiled profile identity is revalidated"
+        );
+    }
+
     #[test]
     fn identical_semantic_reports_keep_exact_detector_evidence_identity() {
         let config = NqConfig::from_toml(&host_example_text()).expect("valid host example");
@@ -17857,6 +19169,94 @@ sys.stdout.write("\n")
                 .expect("reopened refusal bytes"),
             original
         );
+    }
+
+    #[test]
+    fn diagnostic_history_reuses_verified_artifact_reads() {
+        let bytes = include_bytes!(
+            "../../../diagnostic-contract-v2/fixtures/valid/completed_bounded_clock.json"
+        );
+        let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let input = nq_store::DiagnosticArtifactImportInput {
+            import_id: "import:diagnostic-history-work".into(),
+            artifact_id: Sha256Digest::parse(value["artifact_id"].as_str().unwrap()).unwrap(),
+            contract_schema: DIAGNOSTIC_EXECUTION_V2_SCHEMA.into(),
+            canonical_bytes: canonical(&value).unwrap(),
+            imported_at: "2026-07-28T12:01:00.000Z".into(),
+        };
+        let mut store = Store::initialize_in_memory().unwrap();
+        store.import_diagnostic_artifact(&input).unwrap();
+        let frontier = nq_store::HistoryFrontier::default();
+        let measure = |work: &mut dyn FnMut()| {
+            nq_store::start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            work();
+            nq_store::stop_sql_work_count().unwrap()
+        };
+        let full_budget = measure(&mut || {
+            assert_eq!(
+                store
+                    .diagnostic_artifact_commitments_bounded(nq_store::MAX_PUBLIC_QUERY_ROWS, None)
+                    .unwrap()
+                    .len(),
+                1,
+            );
+            reopen_diagnostic_artifact(&store, &input.artifact_id).unwrap();
+        });
+        let since_budget = measure(&mut || {
+            assert_eq!(
+                store
+                    .diagnostic_artifact_ids_since(&frontier)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            reopen_diagnostic_artifact(&store, &input.artifact_id).unwrap();
+        });
+        let expected = DiagnosticArtifactHistoryVerification {
+            commitments: 1,
+            supported_available: 1,
+            ..Default::default()
+        };
+        let full_work = measure(&mut || {
+            assert_eq!(
+                validate_diagnostic_artifact_history(&store).unwrap(),
+                expected
+            );
+        });
+        let since_work = measure(&mut || {
+            assert_eq!(
+                validate_diagnostic_artifact_history_since(&store, &frontier).unwrap(),
+                expected,
+            );
+        });
+        eprintln!("artifact validation VM work: full {full_work}, scoped {since_work}");
+        assert!(
+            full_work <= full_budget && since_work <= since_budget,
+            "one exact reopening suffices: full {full_work} vs {full_budget}, scoped {since_work} vs {since_budget}",
+        );
+
+        // The byte-level store checks accept this canonical materialization.
+        // Both history paths must still run the strict typed decoder.
+        let mut broken = value;
+        broken.as_object_mut().unwrap().remove("outcome");
+        let artifact_id = input.artifact_id.clone();
+        let mut store = Store::initialize_in_memory().unwrap();
+        store
+            .import_diagnostic_artifact(&nq_store::DiagnosticArtifactImportInput {
+                canonical_bytes: canonical(&broken).unwrap(),
+                ..input
+            })
+            .unwrap();
+        let expected = reopen_diagnostic_artifact(&store, &artifact_id)
+            .unwrap_err()
+            .to_string();
+        for result in [
+            validate_diagnostic_artifact_history(&store),
+            validate_diagnostic_artifact_history_since(&store, &frontier),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]
@@ -20546,6 +21946,523 @@ sys.stdout.write("\n")
         );
     }
 
+    fn successor_phases(config: &NqConfig, acquisition_id: &str) -> Vec<String> {
+        Store::open_read_only(&config.database_path)
+            .expect("read-only open")
+            .local_successor_acquisition_phases(acquisition_id)
+            .expect("phases")
+    }
+
+    fn successor_completion_event(config: &NqConfig, acquisition_id: &str) -> Vec<Vec<u8>> {
+        rusqlite::Connection::open_with_flags(
+            &config.database_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("raw reader")
+        .prepare(
+            "SELECT event_json FROM local_successor_acquisition_events \
+             WHERE acquisition_id = ?1 AND phase = 'provider_intake_completed'",
+        )
+        .expect("event query")
+        .query_map([acquisition_id], |row| row.get(0))
+        .expect("events")
+        .collect::<Result<_, _>>()
+        .expect("event rows")
+    }
+
+    /// NQ #14: a kill between the artifact commit and the completion write
+    /// leaves a committed artifact under a fence holding only
+    /// `provider_invocation_started`. The store still opens, read-only
+    /// qualification and export accept it without writing, and the next
+    /// writable engine open records the exact completion event the
+    /// interrupted acquisition would have written, once.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn committed_artifact_under_pending_fence_is_recovered_on_reopen() {
+        for with_watermark in [true, false] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let Some((mut engine, watcher, _mode)) = admitted_host_diagnostic_fixture(
+                directory.path(),
+                "interrupted-successor-genesis",
+                b"watermark-evaluator",
+            ) else {
+                return;
+            };
+            engine
+                .diagnostic_execute(&watcher)
+                .expect("initial diagnostic");
+            engine
+                .diagnostic_acquire_successor_local(&watcher, "completed-before")
+                .expect("ordinary successor");
+            let acquisition_id = "interrupted-successor";
+            INTERRUPT_BEFORE_SUCCESSOR_COMPLETION_FOR_TEST.with(|interrupt| interrupt.set(true));
+            let error = engine
+                .diagnostic_acquire_successor_local(&watcher, acquisition_id)
+                .expect_err("interrupted before the completion write");
+            assert!(error.to_string().contains("interrupted"), "{error}");
+            let fence = engine
+                .store
+                .local_successor_acquisition(acquisition_id)
+                .expect("fence read")
+                .expect("fence");
+            let artifact = engine
+                .store
+                .diagnostic_artifact_id_for_run(&fence.run_id)
+                .expect("artifact read")
+                .expect("the artifact transaction committed");
+            let config = engine.config.clone();
+            drop(engine);
+            assert_eq!(
+                successor_phases(&config, acquisition_id),
+                ["provider_invocation_started"]
+            );
+            if !with_watermark {
+                fs::remove_file(nq_store::watermark_path(&config.database_path))
+                    .expect("remove watermark");
+            }
+
+            // Read-only consumers (qualify, export) accept the committed
+            // outcome and write nothing.
+            let reader = Store::open_read_only(&config.database_path).expect("read-only open");
+            assert_eq!(
+                classify_local_successor_terminal_state(&reader, acquisition_id).expect("classify"),
+                LocalSuccessorTerminalState::CompletedUnrecorded(artifact.clone())
+            );
+            validate_semantic_history_since_open(&reader).expect("history validates");
+            validate_referenced_diagnostic_artifact(&reader, &artifact)
+                .expect("artifact closure validates");
+            qualify_diagnostic_admission(&reader, &artifact).expect("qualifies");
+            let retained = reopen_diagnostic_artifact(&reader, &artifact)
+                .expect("export reopens")
+                .canonical_bytes()
+                .expect("artifact bytes");
+            drop(reader);
+            assert_eq!(
+                successor_phases(&config, acquisition_id),
+                ["provider_invocation_started"]
+            );
+
+            // The next writable engine open records the completion.
+            let mut engine = reopen_with_test_identity(&config).expect("store opens");
+            assert_eq!(
+                successor_phases(&config, acquisition_id),
+                ["provider_invocation_started", "provider_intake_completed"]
+            );
+            assert_eq!(
+                successor_completion_event(&config, acquisition_id),
+                [canonical(&json!({
+                    "schema": "nq.local_successor_acquisition_event.v1",
+                    "acquisition_id": acquisition_id,
+                    "phase": "provider_intake_completed",
+                    "artifact_id": artifact,
+                }))
+                .expect("expected event")
+                .as_bytes()
+                .to_vec()]
+            );
+            let replay = engine
+                .diagnostic_replay_local_successor(&watcher, acquisition_id)
+                .expect("replay of the recovered acquisition");
+            assert_eq!(replay.canonical_bytes().expect("replay bytes"), retained);
+            let intakes = engine
+                .store
+                .provider_intakes_bounded(100, None)
+                .expect("intakes")
+                .len();
+            let again = engine
+                .diagnostic_acquire_successor_local(&watcher, acquisition_id)
+                .expect("same id reopens the retained artifact");
+            assert_eq!(again.canonical_bytes().expect("bytes"), retained);
+            assert_eq!(
+                engine
+                    .store
+                    .provider_intakes_bounded(100, None)
+                    .expect("intakes")
+                    .len(),
+                intakes,
+                "recovery never dispatches a second provider attempt"
+            );
+            assert!(
+                !engine
+                    .store
+                    .complete_local_successor_acquisition(acquisition_id, &artifact)
+                    .expect("idempotent completion"),
+                "an existing completion is reported as already present"
+            );
+            drop(engine);
+            drop(reopen_with_test_identity(&config).expect("reopen is idempotent"));
+            assert_eq!(successor_completion_event(&config, acquisition_id).len(), 1);
+            full_validation_and_watermark(&config);
+        }
+    }
+
+    /// `nq admin validate --full` on a store holding an interrupted
+    /// acquisition records the completion itself before certifying, so a
+    /// watermark never covers a fence that later opens would not revisit.
+    #[test]
+    fn full_validation_records_an_interrupted_successor_completion() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let Some((mut engine, watcher, _mode)) = admitted_host_diagnostic_fixture(
+            directory.path(),
+            "interrupted-full-genesis",
+            b"watermark-evaluator",
+        ) else {
+            return;
+        };
+        engine
+            .diagnostic_execute(&watcher)
+            .expect("initial diagnostic");
+        let acquisition_id = "interrupted-before-full-validation";
+        INTERRUPT_BEFORE_SUCCESSOR_COMPLETION_FOR_TEST.with(|interrupt| interrupt.set(true));
+        engine
+            .diagnostic_acquire_successor_local(&watcher, acquisition_id)
+            .expect_err("interrupted before the completion write");
+        let config = engine.config.clone();
+        drop(engine);
+        assert_eq!(
+            successor_phases(&config, acquisition_id),
+            ["provider_invocation_started"]
+        );
+        let first = validate_full_snapshot_and_record(&config.database_path)
+            .expect("snapshot validates and recovers completion");
+        assert!(first.watermark.is_none(), "recovery writes invalidate the pre-recovery proof");
+        assert_eq!(successor_phases(&config, acquisition_id),
+            ["provider_invocation_started", "provider_intake_completed"]);
+        assert!(validate_full_snapshot_and_record(&config.database_path)
+            .expect("the next stable snapshot includes completion").watermark.is_some());
+        full_validation_and_watermark(&config);
+        let phases = successor_phases(&config, acquisition_id);
+        assert_eq!(
+            phases,
+            ["provider_invocation_started", "provider_intake_completed"]
+        );
+        // Rollover and archive classify phases alone; they now accept it.
+        validate_local_successor_terminal_phases(&phases).expect("terminal for rollover");
+        drop(reopen_with_test_identity(&config).expect("certified store opens"));
+        assert_eq!(successor_completion_event(&config, acquisition_id).len(), 1);
+    }
+
+    /// A fence holding only `provider_invocation_started` with no committed
+    /// artifact for its run is still an unknown outcome: the store opens as
+    /// before, nothing is recorded, and acquisition and replay refuse.
+    #[test]
+    fn pending_fence_without_committed_artifact_still_refuses() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let Some((mut engine, watcher, _mode)) = admitted_host_diagnostic_fixture(
+            directory.path(),
+            "pending-successor-genesis",
+            b"watermark-evaluator",
+        ) else {
+            return;
+        };
+        engine
+            .diagnostic_execute(&watcher)
+            .expect("initial diagnostic");
+        let pending_id = "pending-without-artifact";
+        let semantic = canonical(&watcher).expect("watcher").digest().to_owned();
+        engine
+            .store
+            .commit_local_successor_dispatch(&nq_store::LocalSuccessorAcquisitionIntentInput {
+                acquisition_id: pending_id.into(),
+                watcher_instance_id: watcher.instance_id.clone(),
+                watcher_semantic_digest: semantic.clone(),
+                selection_digest: local_successor_selection_digest(&watcher).expect("selection"),
+                run_id: "pending-run".into(),
+                intake_id: "pending-intake".into(),
+                intent: canonical(&json!({
+                    "schema": "nq.local_successor_acquisition_intent.v1",
+                    "acquisition_id": pending_id,
+                }))
+                .expect("intent"),
+            })
+            .expect("pending fence");
+        let config = engine.config.clone();
+        drop(engine);
+        for with_watermark in [true, false] {
+            if !with_watermark {
+                fs::remove_file(nq_store::watermark_path(&config.database_path)).ok();
+            }
+            let engine = reopen_with_test_identity(&config).expect("store opens");
+            assert_eq!(
+                successor_phases(&config, pending_id),
+                ["provider_invocation_started"]
+            );
+            let error = engine
+                .diagnostic_replay_local_successor(&watcher, pending_id)
+                .expect_err("pending replay refuses");
+            assert!(
+                error
+                    .to_string()
+                    .contains("local successor acquisition is incomplete or outcome-unknown"),
+                "{error}"
+            );
+            drop(engine);
+            let mut engine = reopen_with_test_identity(&config).expect("store opens");
+            let error = engine
+                .diagnostic_acquire_successor_local(&watcher, pending_id)
+                .expect_err("pending acquisition refuses");
+            assert!(
+                error
+                    .to_string()
+                    .contains("local successor acquisition is incomplete or outcome-unknown"),
+                "{error}"
+            );
+            assert!(successor_completion_event(&config, pending_id).is_empty());
+        }
+        assert_sealed_reader_settles_fences(&config, &watcher, &semantic, pending_id);
+    }
+
+    /// A sealed-snapshot reader settles a started-only fence without residue
+    /// as abandoned, and a started-only fence whose run left residue as
+    /// unknown; the refusal text differs accordingly.
+    fn assert_sealed_reader_settles_fences(
+        config: &NqConfig,
+        watcher: &WatcherConfig,
+        semantic: &str,
+        pending_id: &str,
+    ) {
+        let reader = Store::open_read_only(&config.database_path).expect("read-only open");
+        assert_eq!(
+            classify_local_successor_terminal_state(&reader, pending_id).expect("classify"),
+            LocalSuccessorTerminalState::AbandonedBeforeIntake
+        );
+        let error = classify_local_successor_acquisition(&reader, pending_id)
+            .expect_err("abandoned fence refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("no run, intake or artifact is retained for it"),
+            "{error}"
+        );
+        drop(reader);
+
+        // A fence whose run left residue (here: the initial diagnostic's
+        // committed run, with an intake the fence never linked) is unknown,
+        // not abandoned, and keeps the plain refusal.
+        let run_with_residue: String = rusqlite::Connection::open_with_flags(
+            &config.database_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("raw reader")
+        .query_row(
+            "SELECT run_id FROM local_diagnostic_artifact_origins ORDER BY completed_at LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("initial diagnostic run");
+        let residue_id = "pending-with-residue";
+        let mut engine = reopen_with_test_identity(config).expect("store opens");
+        engine
+            .store
+            .commit_local_successor_dispatch(&nq_store::LocalSuccessorAcquisitionIntentInput {
+                acquisition_id: residue_id.into(),
+                watcher_instance_id: watcher.instance_id.clone(),
+                watcher_semantic_digest: semantic.to_owned(),
+                selection_digest: local_successor_selection_digest(watcher).expect("selection"),
+                run_id: run_with_residue,
+                intake_id: "residue-intake".into(),
+                intent: canonical(&json!({
+                    "schema": "nq.local_successor_acquisition_intent.v1",
+                    "acquisition_id": residue_id,
+                }))
+                .expect("intent"),
+            })
+            .expect("residue fence");
+        assert_eq!(
+            classify_local_successor_terminal_state(&engine.store, residue_id).expect("classify"),
+            LocalSuccessorTerminalState::Unknown
+        );
+        let error = classify_local_successor_acquisition(&engine.store, residue_id)
+            .expect_err("unknown fence refuses");
+        assert!(
+            error
+                .to_string()
+                .ends_with("local successor acquisition is incomplete or outcome-unknown"),
+            "{error}"
+        );
+    }
+
+    /// NQ #28 acceptance, component level: a collection must not be refused
+    /// merely because readers hold snapshots on the store. Monitor #22's
+    /// `mem-host` input was starved because every concurrent reader (status
+    /// export, saved checks, the attention evaluator) made the pre-write
+    /// TRUNCATE checkpoint refuse. Here two readers hold snapshots for three
+    /// collections, which still commit and are admitted, and the snapshots
+    /// stay isolated. What this does not show: behaviour near the WAL
+    /// envelope (where the bounded ceiling refuses by design), writer
+    /// contention, or the real `nq.host_io` helper; the store's
+    /// `held_reader_*` tests cover the ceiling, and the deploy record's
+    /// 150 s held-reader probe on the ops store covers the live profile.
+    #[test]
+    fn collection_commits_while_a_reader_holds_a_snapshot() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let Some((mut engine, watcher, _mode)) = admitted_host_diagnostic_fixture(
+            directory.path(),
+            "contention-genesis",
+            b"watermark-evaluator",
+        ) else {
+            return;
+        };
+        let first = engine.collect(&watcher).expect("idle collection");
+        assert!(first.run_id.is_some());
+        let open_reader = || {
+            let reader = rusqlite::Connection::open_with_flags(
+                &engine.config.database_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .expect("raw reader");
+            reader
+                .execute_batch("BEGIN; SELECT COUNT(*) FROM watcher_runs;")
+                .expect("hold a read snapshot");
+            reader
+        };
+        let reader = open_reader();
+        let second = open_reader();
+        let runs_before: i64 = reader
+            .query_row("SELECT COUNT(*) FROM watcher_runs", [], |row| row.get(0))
+            .expect("snapshot count");
+        for _ in 0..3 {
+            let outcome = engine
+                .collect(&watcher)
+                .expect("a held reader does not refuse a bounded write");
+            assert!(
+                matches!(outcome.result, CollectionResult::Admitted { .. }),
+                "{outcome:?}"
+            );
+        }
+        // The reader's snapshot is unchanged (SQLite isolation), and a fresh
+        // read sees every collection.
+        let runs_held: i64 = reader
+            .query_row("SELECT COUNT(*) FROM watcher_runs", [], |row| row.get(0))
+            .expect("snapshot count");
+        assert_eq!(runs_held, runs_before);
+        second
+            .execute_batch("COMMIT")
+            .expect("release second snapshot");
+        reader.execute_batch("COMMIT").expect("release snapshot");
+        let runs_after: i64 = reader
+            .query_row("SELECT COUNT(*) FROM watcher_runs", [], |row| row.get(0))
+            .expect("fresh count");
+        assert_eq!(runs_after, runs_before + 3);
+    }
+
+    /// NQ #29: a fence whose run committed a non-success outcome (here a
+    /// provider EOF) without a diagnostic artifact is finished history with
+    /// a known failure, not pending work. Acquire and replay refuse it by
+    /// naming the recorded outcome; a fence that does not link the run's
+    /// exact intake is still unknown.
+    #[test]
+    fn fence_whose_run_recorded_a_failure_is_finished_history() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let Some((mut engine, watcher, mode)) = admitted_host_diagnostic_fixture(
+            directory.path(),
+            "recorded-failure-genesis",
+            b"watermark-evaluator",
+        ) else {
+            return;
+        };
+        fs::write(&mode, "no_response\n").expect("select provider EOF");
+        let semantic = canonical(&watcher).expect("watcher").digest().to_owned();
+        let failed_collection = |engine: &mut CollectionEngine| -> (String, String) {
+            let outcome = engine.collect(&watcher).expect("collection persists");
+            let run_id = outcome
+                .run_id
+                .clone()
+                .expect("an acquisition failure retains its run");
+            assert!(
+                engine
+                    .store
+                    .diagnostic_artifact_id_for_run(&run_id)
+                    .expect("artifact read")
+                    .is_none(),
+                "an ordinary collection commits no diagnostic artifact"
+            );
+            let intake_id: String = rusqlite::Connection::open_with_flags(
+                &engine.config.database_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .expect("raw reader")
+            .query_row(
+                "SELECT intake_id FROM local_watcher_provider_intakes WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )
+            .expect("intake link");
+            (run_id, intake_id)
+        };
+        let fence = |engine: &mut CollectionEngine, id: &str, run_id: &str, intake_id: &str| {
+            engine
+                .store
+                .commit_local_successor_dispatch(&nq_store::LocalSuccessorAcquisitionIntentInput {
+                    acquisition_id: id.into(),
+                    watcher_instance_id: watcher.instance_id.clone(),
+                    watcher_semantic_digest: semantic.clone(),
+                    selection_digest: local_successor_selection_digest(&watcher)
+                        .expect("selection"),
+                    run_id: run_id.into(),
+                    intake_id: intake_id.into(),
+                    intent: canonical(&json!({
+                        "schema": "nq.local_successor_acquisition_intent.v1",
+                        "acquisition_id": id,
+                    }))
+                    .expect("intent"),
+                })
+                .expect("fence");
+        };
+
+        let (run_id, intake_id) = failed_collection(&mut engine);
+        let failed_id = "failed-without-artifact";
+        fence(&mut engine, failed_id, &run_id, &intake_id);
+        let LocalSuccessorTerminalState::FailedRecorded(failure) =
+            classify_local_successor_terminal_state(&engine.store, failed_id).expect("classify")
+        else {
+            panic!("a recorded failure is finished history");
+        };
+        assert_eq!(failure.run_id, run_id);
+        assert_ne!(failure.acquisition_outcome, "response");
+        assert_eq!(
+            (failure.state.as_str(), failure.code.as_str()),
+            ("failed", "collection_failed")
+        );
+        for error in [
+            engine
+                .diagnostic_replay_local_successor(&watcher, failed_id)
+                .expect_err("nothing to replay"),
+            engine
+                .diagnostic_acquire_successor_local(&watcher, failed_id)
+                .expect_err("never dispatched again"),
+        ] {
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!(
+                    "recorded the non-success outcome {}",
+                    failure.acquisition_outcome
+                )),
+                "{text}"
+            );
+            assert!(text.contains(&failure.status_event_id), "{text}");
+        }
+        assert!(successor_completion_event(&engine.config, failed_id).is_empty());
+
+        // The same shape without the fence's exact intake link is not a
+        // settled failure: the evidence does not agree with the fence.
+        let (other_run, _other_intake) = failed_collection(&mut engine);
+        let mislinked_id = "failed-mislinked-intake";
+        fence(&mut engine, mislinked_id, &other_run, "mislinked-intake");
+        assert_eq!(
+            classify_local_successor_terminal_state(&engine.store, mislinked_id).expect("classify"),
+            LocalSuccessorTerminalState::Unknown
+        );
+        let error = classify_local_successor_acquisition(&engine.store, mislinked_id)
+            .expect_err("unknown fence refuses");
+        assert!(
+            error
+                .to_string()
+                .ends_with("local successor acquisition is incomplete or outcome-unknown"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn local_successor_replays_exactly_and_refuses_pending_or_changed_watcher() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -20621,6 +22538,735 @@ sys.stdout.write("\n")
             engine
                 .diagnostic_acquire_successor_local(&watcher, pending_id)
                 .is_err()
+        );
+    }
+
+    /// A store admitted with a one-second retention horizon (quantum 60 s)
+    /// whose most recent committed expiry was made moments ago by a local
+    /// successor acquisition. Returns the config and the boundary after it.
+    fn recently_expired_successor_store(
+        root: &Path,
+        genesis: &str,
+    ) -> (NqConfig, WatcherConfig, nq_store::RetentionBoundary) {
+        let (mut engine, watcher, _mode) = admitted_host_diagnostic_fixture_with_horizon(
+            root,
+            genesis,
+            b"watermark-evaluator",
+            Some(1),
+        )
+        .expect("this regression requires an executable admitted-helper fixture");
+        engine
+            .diagnostic_execute(&watcher)
+            .expect("initial diagnostic");
+        engine
+            .diagnostic_acquire_successor_local(&watcher, &format!("{genesis}-0"))
+            .expect("first successor");
+        let before = engine.store.retention_boundary().expect("boundary");
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        engine.last_expiry_attempt = None;
+        engine
+            .diagnostic_acquire_successor_local(&watcher, &format!("{genesis}-1"))
+            .expect("expiring successor");
+        let after = engine.store.retention_boundary().expect("boundary");
+        assert!(
+            matches!(
+                engine.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ) && after.generation > before.generation,
+            "fixture precondition: an expiry committed: {:?}",
+            engine.last_retention_attempt()
+        );
+        // Age the newest run past the one-second horizon, so an attempt made
+        // now has a real candidate and commits.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        (engine.config.clone(), watcher, after)
+    }
+
+    /// Bug: a one-shot `acquire-next-local` process opens a fresh engine
+    /// (`last_expiry_attempt: None`) and so repeated expiry on every
+    /// acquisition, ignoring the store's committed expiry quantum that
+    /// `nq doctor` derives (cutoff + horizon). Within that quantum a fresh
+    /// local successor acquisition must defer expiry and leave the boundary.
+    #[test]
+    fn successor_expiry_quantum_fresh_local_successor_engine_honours_the_committed_expiry_quantum()
+    {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "successor-quantum");
+        let mut fresh = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        let acquired = fresh.diagnostic_acquire_successor_local(&watcher, "successor-quantum-next");
+        assert!(
+            matches!(
+                fresh.last_retention_attempt(),
+                Some(RetentionAttempt::Deferred { .. })
+            ),
+            "a fresh acquisition inside the committed quantum must not repeat expiry: {:?}",
+            fresh.last_retention_attempt()
+        );
+        assert_eq!(fresh.store.retention_boundary().expect("boundary"), expired);
+        acquired.expect("acquisition completes without an expiry attempt");
+    }
+
+    /// Control: with no committed expiry (cutoff absent) a fresh local
+    /// successor acquisition still attempts expiry.
+    #[test]
+    fn successor_expiry_quantum_fresh_local_successor_engine_attempts_expiry_when_none_committed() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (mut engine, watcher, _mode) = admitted_host_diagnostic_fixture(
+            directory.path(),
+            "successor-quantum-absent",
+            b"watermark-evaluator",
+        )
+        .expect("this regression requires an executable admitted-helper fixture");
+        engine
+            .diagnostic_execute(&watcher)
+            .expect("initial diagnostic");
+        assert!(
+            engine
+                .store
+                .retention_report()
+                .expect("report")
+                .cutoff
+                .is_none(),
+            "fixture precondition: no committed expiry"
+        );
+        let config = engine.config.clone();
+        drop(engine);
+        let mut fresh = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        fresh
+            .diagnostic_acquire_successor_local(&watcher, "successor-quantum-absent-next")
+            .expect("acquisition");
+        assert!(
+            matches!(
+                fresh.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "{:?}",
+            fresh.last_retention_attempt()
+        );
+    }
+
+    /// Control: once the committed expiry is older than the quantum (60 s at
+    /// a one-second horizon), a fresh local successor attempts and commits.
+    #[test]
+    fn successor_expiry_quantum_fresh_local_successor_engine_attempts_expiry_after_quantum() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "successor-quantum-due");
+        std::thread::sleep(std::time::Duration::from_secs(61));
+        let mut fresh = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        fresh
+            .diagnostic_acquire_successor_local(&watcher, "successor-quantum-due-next")
+            .expect("acquisition");
+        assert!(
+            matches!(
+                fresh.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "{:?}",
+            fresh.last_retention_attempt()
+        );
+        assert!(
+            fresh
+                .store
+                .retention_boundary()
+                .expect("boundary")
+                .generation
+                > expired.generation
+        );
+    }
+
+    /// Control: inside the committed quantum, the existing one-use capacity
+    /// bypass still forces an expiry attempt, which commits.
+    #[test]
+    fn successor_expiry_quantum_fresh_local_successor_capacity_refusal_still_attempts_expiry() {
+        struct ClearCapacityOverride;
+        impl Drop for ClearCapacityOverride {
+            fn drop(&mut self) {
+                CAPACITY_PREFLIGHT_REFUSES_FOR_TEST.with(|forced| forced.set(None));
+            }
+        }
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "successor-quantum-capacity");
+        let mut fresh = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        let _clear = ClearCapacityOverride;
+        CAPACITY_PREFLIGHT_REFUSES_FOR_TEST.with(|forced| forced.set(Some(true)));
+        let _ =
+            fresh.diagnostic_acquire_successor_local(&watcher, "successor-quantum-capacity-next");
+        assert!(
+            matches!(
+                fresh.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "{:?}",
+            fresh.last_retention_attempt()
+        );
+        assert!(
+            fresh
+                .store
+                .retention_boundary()
+                .expect("boundary")
+                .generation
+                > expired.generation
+        );
+    }
+
+    /// Scope control: ordinary collection on a fresh engine keeps its existing
+    /// first-attempt behaviour even inside the committed quantum.
+    #[test]
+    fn successor_expiry_quantum_fresh_engine_ordinary_collection_still_attempts_expiry_inside_quantum()
+     {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "successor-quantum-ordinary");
+        let mut fresh = reopen_with_test_identity(&config).expect("fresh engine");
+        assert!(fresh.collect(&watcher).expect("collect").is_success());
+        assert!(
+            matches!(
+                fresh.last_retention_attempt(),
+                Some(RetentionAttempt::Completed(_))
+            ),
+            "{:?}",
+            fresh.last_retention_attempt()
+        );
+        assert!(
+            fresh
+                .store
+                .retention_boundary()
+                .expect("boundary")
+                .generation
+                > expired.generation
+        );
+    }
+
+    /// Hand-derived inputs for the store-derived schedule hint: only a
+    /// parsable, non-future, in-range cutoff plus horizon yields an elapsed time.
+    #[test]
+    fn successor_expiry_quantum_committed_expiry_elapsed_is_due_unless_recognised() {
+        let at = |text: &str| {
+            chrono::DateTime::parse_from_rfc3339(text)
+                .expect("fixture time")
+                .with_timezone(&chrono::Utc)
+        };
+        let cutoff = Some("2026-10-22T19:00:00.000000000+00:00");
+        assert_eq!(
+            committed_expiry_elapsed(cutoff, 604_800, at("2026-10-29T19:00:30Z")),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            committed_expiry_elapsed(cutoff, 604_800, at("2026-10-29T19:00:00Z")),
+            Some(std::time::Duration::ZERO)
+        );
+        // Derived commit after `now`: never trusted.
+        assert_eq!(
+            committed_expiry_elapsed(cutoff, 604_800, at("2026-10-29T18:59:59Z")),
+            None
+        );
+        // No committed expiry, or an unrecognised cutoff.
+        assert_eq!(
+            committed_expiry_elapsed(None, 604_800, at("2026-10-29T19:00:30Z")),
+            None
+        );
+        assert_eq!(
+            committed_expiry_elapsed(Some("not-a-time"), 604_800, at("2026-10-29T19:00:30Z")),
+            None
+        );
+        // Horizon beyond i64 seconds, beyond TimeDelta, and a sum beyond the
+        // representable date range.
+        assert_eq!(
+            committed_expiry_elapsed(cutoff, u64::MAX, at("2026-10-29T19:00:30Z")),
+            None
+        );
+        assert_eq!(
+            committed_expiry_elapsed(cutoff, i64::MAX as u64, at("2026-10-29T19:00:30Z")),
+            None
+        );
+        assert_eq!(
+            committed_expiry_elapsed(
+                cutoff,
+                (i64::MAX / 1_000) as u64,
+                at("2026-10-29T19:00:30Z")
+            ),
+            None
+        );
+    }
+
+    /// Successor acquisitions inside the committed quantum (each defers its
+    /// expiry), so the next due expiry has an aged ordinary prefix beyond the
+    /// retained newest successor.
+    fn add_ordinary_successors(
+        config: &NqConfig,
+        watcher: &WatcherConfig,
+        label: &str,
+        count: usize,
+    ) {
+        let mut engine = reopen_with_test_identity(config).expect("fresh engine");
+        for index in 0..count {
+            engine
+                .diagnostic_acquire_successor_local(watcher, &format!("{label}-extra-{index}"))
+                .expect("successor inside the quantum");
+            assert!(
+                matches!(
+                    engine.last_retention_attempt(),
+                    Some(RetentionAttempt::Deferred { .. })
+                ),
+                "{:?}",
+                engine.last_retention_attempt()
+            );
+        }
+    }
+
+    /// NQ #27 part A: every run of the production main store is an island
+    /// (a diagnostic origin protects it), and each expiry batch re-proved all
+    /// of them, so candidate validation grew with retained islands. A batch
+    /// that retires nothing re-proves only the rows newly crossing the
+    /// floors, not the islands already below them.
+    #[test]
+    fn expiry_candidate_validation_does_not_grow_with_certified_islands() {
+        let measure = |islands: usize| -> (usize, nq_store::RetentionBoundary) {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let label = format!("islands-{islands}");
+            let (config, watcher, _) = recently_expired_successor_store(directory.path(), &label);
+            add_ordinary_successors(&config, &watcher, &label, islands);
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            let cutoff = Utc::now().to_rfc3339();
+            {
+                let mut maintenance =
+                    reopen_with_test_identity(&config).expect("maintenance engine");
+                expire_ordinary_history_within(
+                    maintenance.store_mut_for_test(),
+                    &cutoff,
+                    EXPIRY_BATCH_RUNS,
+                    std::time::Duration::from_secs(3600),
+                )
+                .expect("every aged acquisition becomes an island below the floors");
+            }
+            reopen_with_test_identity(&config)
+                .expect("acquiring engine")
+                .diagnostic_acquire_successor_local(&watcher, &format!("{label}-next"))
+                .expect("one more acquisition beyond the islands");
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            let cutoff = Utc::now().to_rfc3339();
+            let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+            let before = maintenance.store.retention_boundary().expect("boundary");
+            EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(|rows| rows.set(0));
+            let result = expire_ordinary_history_within(
+                maintenance.store_mut_for_test(),
+                &cutoff,
+                EXPIRY_BATCH_RUNS,
+                std::time::Duration::from_secs(3600),
+            )
+            .expect("expiry over the retained islands");
+            let rows = EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(std::cell::Cell::get);
+            assert!(
+                result.boundary.generation > before.generation,
+                "the measured expiry commits a batch over the islands: {before:?} -> {result:?}"
+            );
+            drop(maintenance);
+            let store = Store::open_validating_fully(&config.database_path).expect("full open");
+            validate_fully_and_record(&store).expect("full validation agrees after the expiry");
+            (rows, result.boundary)
+        };
+        let (small, small_boundary) = measure(4);
+        let (large, large_boundary) = measure(24);
+        assert!(small > 0, "the rows newly crossing the floors are re-proven");
+        eprintln!(
+            "expiry candidate rows: {small} with 4 islands, {large} with 24 \
+             (boundaries {small_boundary:?} / {large_boundary:?})"
+        );
+        assert_eq!(
+            small, large,
+            "candidate validation must not re-prove certified, unchanged islands"
+        );
+    }
+
+    /// NQ #27 part A: a batch that retires nothing still re-proves the rows
+    /// newly crossing the floors, from which it derives the retired-lineage
+    /// floors. A substituted crossing evaluation refuses it.
+    #[test]
+    fn no_retirement_expiry_re_proves_rows_crossing_the_floors() {
+        for untriggered in [false, true] {
+            let (control, crossing, before, after) =
+                no_retirement_crossing_expiry("control", None, untriggered);
+            let deleted = control.expect("an untampered batch commits");
+            eprintln!("control (untriggered={untriggered}) deleted {deleted} rows");
+            // The sweep's evaluation lets this batch retire rows; the
+            // compact check covers every batch that moves the floors.
+            if !untriggered {
+                assert_eq!(deleted, 0, "the control batch retires nothing");
+            }
+            assert!(after.0 > before.0, "the control batch advanced the generation");
+            assert!(
+                after.1 >= crossing,
+                "the control batch moved the evaluation floor over the chosen evaluation"
+            );
+        }
+        let substituted = format!(
+            "detail_json=CAST('{{\"substituted\":true}}' AS BLOB)"
+        );
+        // A crossing row rewritten into the compact form is outside the
+        // planned full evaluations, so only an explicit check catches it
+        // before its lineage is folded into the retired floors.
+        let compacted = "source_expired=1, detail_json=CAST('{}' AS BLOB)".to_owned();
+        let relabelled = format!("{compacted}, detector_id='bogus.detector'");
+        // A freshness sweep's evaluation has no trigger run, so no status
+        // event reopens it: only the explicit check stands between its
+        // compacted form and the lineage floors.
+        for (label, tamper, untriggered) in [
+            ("substituted", substituted, false),
+            ("compacted", compacted, false),
+            ("relabelled", relabelled.clone(), false),
+            ("untriggered", relabelled, true),
+        ] {
+            let (result, _, before, after) =
+                no_retirement_crossing_expiry(label, Some(&tamper), untriggered);
+            let error = result.expect_err("a tampered crossing evaluation refuses the batch");
+            eprintln!("{label} crossing evaluation: {error}");
+            if label != "substituted" {
+                // Refused by the explicit check, not only because this
+                // evaluation's run happens to reopen it.
+                assert!(
+                    error.to_string().contains("is a compact record above the retention floor"),
+                    "{label}: {error}"
+                );
+            }
+            assert_eq!(
+                before, after,
+                "a refused batch leaves the generation, floors and lineage floors unchanged"
+            );
+        }
+    }
+
+    /// Run one no-retirement expiry over a store with evaluations beyond the
+    /// previous floor, after applying `tamper` (a SET clause) to the oldest
+    /// of them, or with `untriggered` to the oldest one a freshness sweep
+    /// recorded without a trigger run. Returns the rows the expiry deleted
+    /// (or its error), the chosen evaluation's sequence, and the (generation,
+    /// evaluation floor, lineage floors) before and after it.
+    fn no_retirement_crossing_expiry(
+        label: &str,
+        tamper: Option<&str>,
+        untriggered: bool,
+    ) -> (Result<usize, EngineError>, i64, (i64, i64, Vec<u8>), (i64, i64, Vec<u8>)) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, _) = recently_expired_successor_store(directory.path(), label);
+        add_ordinary_successors(&config, &watcher, label, 3);
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let cutoff = Utc::now().to_rfc3339();
+        {
+            let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+            expire_ordinary_history_within(
+                maintenance.store_mut_for_test(),
+                &cutoff,
+                EXPIRY_BATCH_RUNS,
+                std::time::Duration::from_secs(3600),
+            )
+            .expect("the islands settle below the floors");
+        }
+        for next in ["next", "newest"] {
+            let mut engine = reopen_with_test_identity(&config).expect("acquiring engine");
+            engine
+                .diagnostic_acquire_successor_local(&watcher, &format!("{label}-{next}"))
+                .expect("one more acquisition");
+            if untriggered && next == "next" {
+                let swept = engine.freshness_sweep(&watcher).expect("freshness sweep");
+                assert!(swept > 0, "the sweep recorded an evaluation");
+            }
+        }
+        let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+        let state = || -> (i64, i64, Vec<u8>) {
+            rusqlite::Connection::open(&config.database_path)
+                .expect("probe")
+                .query_row(
+                    "SELECT generation, evaluation_floor, lineage_floors_json FROM retention_state WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("retention state")
+        };
+        let before = state();
+        let crossing: i64 = rusqlite::Connection::open(&config.database_path)
+            .expect("probe")
+            .query_row(
+                if untriggered {
+                    "SELECT MIN(evaluation_sequence) FROM evaluation_runs
+                     WHERE evaluation_sequence > ?1 AND trigger_run_id IS NULL"
+                } else {
+                    "SELECT MIN(evaluation_sequence) FROM evaluation_runs WHERE evaluation_sequence > ?1"
+                },
+                [before.1],
+                |row| row.get(0),
+            )
+            .expect("an evaluation beyond the floor");
+        // The chosen evaluation is not its lineage's newest, so the
+        // lineage-head checks do not reopen it. A triggered one is still
+        // reopened by its run's status event, which is why the compact cases
+        // assert the explicit refusal's message.
+        if let Some(tamper) = tamper {
+            mutate_bypassing_triggers(
+                &config.database_path,
+                "evaluation_runs",
+                &format!("UPDATE evaluation_runs SET {tamper} WHERE evaluation_sequence={crossing}"),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let cutoff = Utc::now().to_rfc3339();
+        let result = expire_ordinary_history_within(
+            maintenance.store_mut_for_test(),
+            &cutoff,
+            EXPIRY_BATCH_RUNS,
+            std::time::Duration::from_secs(3600),
+        )
+        .map(|result| result.deleted_rows);
+        drop(maintenance);
+        (result, crossing, before, state())
+    }
+
+    /// NQ #27 part A control: a certified handle still re-proves every row
+    /// its batch retires. A covered evaluation the batch deletes, substituted
+    /// out of band, refuses the expiry exactly as before.
+    #[test]
+    fn expiry_still_re_proves_certified_rows_it_retires() {
+        let loads = [8.0, 1.0, 8.0, 8.0, 8.0, 1.0, 1.0];
+        let run = |tamper: Option<i64>| {
+            let directory = tempfile::tempdir().expect("fixture directory");
+            let path = directory.path().join("retire.db");
+            let (mut store, _) = holes_fixture(&path, &loads, "retire");
+            store
+                .append_genesis(&nq_store::GenesisInput {
+                    genesis_id: "genesis-retire".to_owned(),
+                    legacy_manifest_digest: None,
+                    created_at: timestamp(Utc::now()),
+                    detail: canonical(&json!({"source": "test"})).expect("detail"),
+                })
+                .expect("sole genesis");
+            drop(store);
+            let mut engine =
+                CollectionEngine::open(&holes_engine_config(&path)).expect("engine certifies");
+            assert!(engine_semantic_state(&engine.store).is_some());
+            let sequences = |path: &Path| -> Vec<i64> {
+                rusqlite::Connection::open(path)
+                    .expect("probe")
+                    .prepare("SELECT evaluation_sequence FROM evaluation_runs WHERE source_expired=0 ORDER BY 1")
+                    .expect("query")
+                    .query_map([], |row| row.get(0))
+                    .expect("rows")
+                    .collect::<Result<Vec<i64>, _>>()
+                    .expect("sequences")
+            };
+            let before = sequences(&path);
+            if let Some(sequence) = tamper {
+                mutate_bypassing_triggers(
+                    &path,
+                    "evaluation_runs",
+                    &format!(
+                        "UPDATE evaluation_runs SET detail_json=CAST('{{\"substituted\":true}}' AS BLOB) WHERE evaluation_sequence={sequence}"
+                    ),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let cutoff = timestamp(Utc::now());
+            EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(|rows| rows.set(0));
+            let result = expire_ordinary_history(engine.store_mut_for_test(), &cutoff);
+            let rows = EXPIRY_CANDIDATE_ROWS_FOR_TEST.with(std::cell::Cell::get);
+            let after = sequences(&path);
+            (result, rows, before, after)
+        };
+        let (result, rows, before, after) = run(None);
+        let result = result.expect("control expiry");
+        let retired: Vec<i64> = before
+            .iter()
+            .copied()
+            .filter(|s| !after.contains(s))
+            .collect();
+        assert!(
+            result.deleted_rows > 0 && !retired.is_empty(),
+            "fixture retires full evaluations"
+        );
+        assert!(rows > 0, "retired rows reach typed candidate validation");
+        eprintln!("retired full evaluations {retired:?}; {rows} candidate rows validated");
+        let (tampered, _, _, _) = run(Some(retired[0]));
+        let error = tampered.expect_err("a substituted retired evaluation refuses the expiry");
+        eprintln!("substituted retired evaluation {}: {error}", retired[0]);
+        // A kept island decides which other rows are retired, so a batch
+        // that retires anything re-proves its islands too.
+        let kept = *after.iter().max().expect("a kept island");
+        let (tampered, _, _, _) = run(Some(kept));
+        let error = tampered.expect_err("a substituted kept island refuses a retiring batch");
+        eprintln!("substituted kept island {kept}: {error}");
+    }
+
+    /// N1 through the owning API: `maintain_due_expiry` defers inside the
+    /// committed quantum, commits once due, and a separately opened one-shot
+    /// acquisition then defers and reuses the carried certification.
+    #[test]
+    fn preseal_maintain_due_expiry_commits_and_the_next_fresh_acquire_defers() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "preseal-maintain");
+        add_ordinary_successors(&config, &watcher, "preseal-maintain", 3);
+        {
+            let mut early = reopen_with_test_identity(&config).expect("maintenance engine");
+            let report = early.maintain_due_expiry().expect("maintenance");
+            assert!(
+                matches!(report.attempt, RetentionAttempt::Deferred { .. }),
+                "{report:?}"
+            );
+            assert_eq!(report.generation_before, report.generation_after);
+            assert!(!report.scheduled_expiry_pending);
+            assert_eq!(early.store.retention_boundary().expect("boundary"), expired);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(61));
+        let committed = {
+            let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+            let report = maintenance.maintain_due_expiry().expect("maintenance");
+            assert!(
+                matches!(report.attempt, RetentionAttempt::Completed(_))
+                    && report.generation_after > report.generation_before,
+                "fixture precondition: an aged ordinary prefix commits: {report:?}"
+            );
+            assert!(!report.scheduled_expiry_pending);
+            maintenance.store.retention_boundary().expect("boundary")
+        };
+        let mut acquire = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        assert!(
+            engine_semantic_state(&acquire.store).is_some(),
+            "a process opened after the commit reuses the carried certification"
+        );
+        let acquired =
+            acquire.diagnostic_acquire_successor_local(&watcher, "preseal-maintain-next");
+        assert!(
+            matches!(
+                acquire.last_retention_attempt(),
+                Some(RetentionAttempt::Deferred { .. })
+            ),
+            "{:?}",
+            acquire.last_retention_attempt()
+        );
+        assert_eq!(
+            acquire.store.retention_boundary().expect("boundary"),
+            committed
+        );
+        acquired.expect("acquisition completes without an expiry attempt");
+    }
+
+    /// Pre-seal maintenance assumption, on the real engine and store: an
+    /// expiry committed by one process (the routine `nq admin expire-due`
+    /// runs) persists the schedule hint, so a later, separately opened
+    /// one-shot acquisition defers its own scheduled expiry and reuses the
+    /// carried certification instead of replaying history. The test never
+    /// writes a cutoff: the store records one only inside the committing
+    /// expiry transaction.
+    #[test]
+    fn preseal_expiry_committed_by_another_process_lets_the_next_fresh_acquire_defer() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "preseal-hint");
+        add_ordinary_successors(&config, &watcher, "preseal-hint", 3);
+        // Past the quantum: without maintenance the next fresh acquisition
+        // would be due (the existing `..._attempts_expiry_after_quantum`
+        // control).
+        std::thread::sleep(std::time::Duration::from_secs(61));
+        let committed = {
+            let mut maintenance =
+                reopen_with_test_identity(&config).expect("separate maintenance engine");
+            let cutoff = (Utc::now() - chrono::TimeDelta::seconds(1)).to_rfc3339();
+            let result = expire_ordinary_history(maintenance.store_mut_for_test(), &cutoff)
+                .expect("due expiry");
+            let boundary = maintenance.store.retention_boundary().expect("boundary");
+            assert!(
+                boundary.generation > expired.generation,
+                "fixture precondition: an aged ordinary prefix commits: {result:?}"
+            );
+            boundary
+        };
+        let mut acquire = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        assert!(
+            engine_semantic_state(&acquire.store).is_some(),
+            "a process opened after the commit reuses the carried certification"
+        );
+        let acquired = acquire.diagnostic_acquire_successor_local(&watcher, "preseal-hint-next");
+        assert!(
+            matches!(
+                acquire.last_retention_attempt(),
+                Some(RetentionAttempt::Deferred { .. })
+            ),
+            "the acquisition after committed maintenance must not repeat expiry: {:?}",
+            acquire.last_retention_attempt()
+        );
+        assert_eq!(
+            acquire.store.retention_boundary().expect("boundary"),
+            committed
+        );
+        acquired.expect("acquisition completes without an expiry attempt");
+    }
+
+    /// A budget-limited attempt that commits one batch and leaves candidates
+    /// still records its cutoff, so the next fresh acquisition defers; the
+    /// remainder waits for the next quantum (existing one-shot semantics).
+    #[test]
+    fn preseal_partial_expiry_still_persists_the_schedule_hint() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, watcher, expired) =
+            recently_expired_successor_store(directory.path(), "preseal-partial");
+        add_ordinary_successors(&config, &watcher, "preseal-partial", 3);
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let cutoff = (Utc::now() - chrono::TimeDelta::seconds(1)).to_rfc3339();
+        let result = {
+            let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+            expire_ordinary_history_within(
+                maintenance.store_mut_for_test(),
+                &cutoff,
+                1,
+                std::time::Duration::ZERO,
+            )
+            .expect("one committed batch")
+        };
+        assert!(
+            result.boundary.generation > expired.generation && result.candidates_remaining,
+            "fixture precondition: one committed batch with candidates left: {result:?}"
+        );
+        let mut acquire = reopen_with_test_identity(&config).expect("fresh one-shot engine");
+        assert_eq!(
+            acquire.store.retention_cutoff().expect("cutoff").as_deref(),
+            Some(cutoff.as_str())
+        );
+        let acquired = acquire.diagnostic_acquire_successor_local(&watcher, "preseal-partial-next");
+        assert!(
+            matches!(
+                acquire.last_retention_attempt(),
+                Some(RetentionAttempt::Deferred { .. })
+            ),
+            "{:?}",
+            acquire.last_retention_attempt()
+        );
+        acquired.expect("acquisition");
+    }
+
+    /// A zero-delete completion writes nothing: neither the cutoff nor the
+    /// boundary moves, so it cannot satisfy a later acquisition's schedule.
+    #[test]
+    fn preseal_zero_delete_expiry_leaves_the_schedule_hint_unchanged() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (config, _watcher, expired) =
+            recently_expired_successor_store(directory.path(), "preseal-noop");
+        let mut maintenance = reopen_with_test_identity(&config).expect("maintenance engine");
+        let prior = maintenance
+            .store
+            .retention_cutoff()
+            .expect("cutoff")
+            .expect("fixture precondition: a committed cutoff");
+        let result = expire_ordinary_history(maintenance.store_mut_for_test(), &prior)
+            .expect("repeat of the committed cutoff");
+        assert_eq!(result.deleted_rows, 0, "{result:?}");
+        assert_eq!(
+            maintenance.store.retention_cutoff().expect("cutoff"),
+            Some(prior)
+        );
+        assert_eq!(
+            maintenance.store.retention_boundary().expect("boundary"),
+            expired
         );
     }
 
@@ -21122,6 +23768,179 @@ sys.stdout.write("\n")
     }
 
     #[test]
+    fn status_snapshot_work_is_linear_in_history_beyond_the_watermark() {
+        // cartography #150: every watcher run beyond the watermark found its
+        // evaluations by scanning the whole uncovered evaluation range, so a
+        // status export cost (runs beyond) x (evaluations beyond). One scan
+        // of that range per snapshot makes each added round cost the same.
+        let rounds: usize = std::env::var("NQ_SCALING_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(150)
+            // Below about 150 rounds the fixed linear work masks the quadratic
+            // term under the 1.5x bound, so the test would stop discriminating.
+            .max(150);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("status-scaling.db");
+        let (mut store, config) = holes_fixture(&path, &[8.0, 1.0, 8.0], "status-scaling");
+        store
+            .append_genesis(&nq_store::GenesisInput {
+                genesis_id: "genesis-status-scaling".to_owned(),
+                legacy_manifest_digest: None,
+                created_at: timestamp(Utc::now()),
+                detail: canonical(&json!({"source": "test"})).expect("detail"),
+            })
+            .expect("sole genesis");
+        drop(store);
+        drop(CollectionEngine::open(&holes_engine_config(&path)).expect("engine records"));
+        let certified = || {
+            Store::open(&path)
+                .expect("probe")
+                .certified_watermark()
+                .expect("watermark")
+                .frontier
+        };
+        let frontier = certified();
+        let mut appended = 0usize;
+        let mut append = |count: usize| {
+            let mut store = Store::open(&path).expect("writer");
+            for _ in 0..count {
+                let load = if appended % 2 == 0 { 8.0 } else { 1.0 };
+                holes_collect(&mut store, &config, &format!("beyond-{appended:05}"), load);
+                appended += 1;
+            }
+        };
+        let measure = || {
+            nq_store::start_sql_work_count();
+            let store = Store::open_read_only(&path).expect("read-only open");
+            assert!(
+                engine_semantic_state(&store).is_some(),
+                "bounded path applies"
+            );
+            let bounded = status_snapshot_v3(&store).expect("bounded snapshot");
+            drop(store);
+            let work = nq_store::stop_sql_work_count().expect("counting");
+            let store = Store::open_read_only(&path).expect("read-only open");
+            let complete =
+                status_snapshot_v3_from_complete_history(&store).expect("complete snapshot");
+            assert_eq!(snapshot_content(&bounded), snapshot_content(&complete));
+            work
+        };
+        let base = measure();
+        append(rounds);
+        let first = measure();
+        append(rounds);
+        let second = measure();
+        assert_eq!(
+            certified(),
+            frontier,
+            "the watermark stayed put while history grew"
+        );
+        let connection = rusqlite::Connection::open(&path).expect("probe");
+        let triggered: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM evaluation_runs WHERE trigger_run_id IS NOT NULL AND rowid > ?1",
+                [frontier.max_rowid("evaluation_runs").unwrap_or(0)],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert!(
+            triggered >= i64::try_from(2 * rounds).unwrap_or(i64::MAX),
+            "each round adds a run-triggered evaluation beyond the watermark ({triggered})"
+        );
+        let first_increment = first.saturating_sub(base).max(1);
+        let second_increment = second.saturating_sub(first);
+        eprintln!(
+            "status snapshot SQL work: {base} -> {first} -> {second} \
+             (increments {first_increment}, {second_increment} per {rounds} rounds; \
+             {triggered} triggered evaluations beyond)"
+        );
+        // Linear work repeats the first increment; work proportional to the
+        // square of the uncovered history triples it.
+        assert!(
+            second_increment * 2 <= first_increment * 3,
+            "status snapshot work grew superlinearly: increments {first_increment} then \
+             {second_increment}"
+        );
+    }
+
+    #[test]
+    fn status_snapshot_work_beyond_the_watermark_does_not_grow_with_refusals() {
+        // cartography #150: `refusals.evaluation_id` is unindexed, and the
+        // evaluation invariants joined it once per new evaluation, so each
+        // evaluation beyond the watermark read every retained refusal. Two
+        // stores that differ only in covered refusals must pay the same for
+        // the same new history.
+        let increment = |refusals: usize| -> u64 {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = directory.path().join("status-refusals.db");
+            let (mut store, config) = holes_fixture(&path, &[8.0, 1.0, 8.0], "status-refusals");
+            store
+                .append_genesis(&nq_store::GenesisInput {
+                    genesis_id: "genesis-status-refusals".to_owned(),
+                    legacy_manifest_digest: None,
+                    created_at: timestamp(Utc::now()),
+                    detail: canonical(&json!({"source": "test"})).expect("detail"),
+                })
+                .expect("sole genesis");
+            let reliance = i64::try_from(
+                nq_profiles::host::MODULE.descriptor().freshness.reliance_seconds,
+            )
+            .expect("reliance");
+            // Stale testimony cannot be evaluated: each records a refusal.
+            for index in 0..refusals {
+                commit_real_host_detector_report_received(
+                    &mut store,
+                    &config.watchers[0],
+                    &format!("report-stale-{index:04}"),
+                    &format!("stale-{index:04}"),
+                    Utc::now() - Duration::seconds(reliance + 100),
+                    Utc::now() - Duration::seconds(1),
+                    8.0,
+                    None,
+                );
+            }
+            drop(store);
+            drop(CollectionEngine::open(&holes_engine_config(&path)).expect("engine records"));
+            let counted: i64 = rusqlite::Connection::open(&path)
+                .expect("probe")
+                .query_row(
+                    "SELECT COUNT(DISTINCT evaluation_id) FROM refusals WHERE evaluation_id IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("refusals");
+            assert!(
+                counted >= i64::try_from(refusals).unwrap_or(i64::MAX),
+                "each stale report's evaluation recorded a refusal ({counted})"
+            );
+            let measure = || {
+                nq_store::start_sql_work_count();
+                let store = Store::open_read_only(&path).expect("read-only open");
+                assert!(engine_semantic_state(&store).is_some(), "bounded path applies");
+                status_snapshot_v3(&store).expect("bounded snapshot");
+                drop(store);
+                nq_store::stop_sql_work_count().expect("counting")
+            };
+            let before = measure();
+            let mut store = Store::open(&path).expect("writer");
+            for round in 0..40 {
+                let load = if round % 2 == 0 { 8.0 } else { 1.0 };
+                holes_collect(&mut store, &config, &format!("beyond-{round:03}"), load);
+            }
+            drop(store);
+            measure().saturating_sub(before)
+        };
+        let few = increment(0);
+        let many = increment(120);
+        eprintln!("status snapshot work for 40 new rounds: {few} with no refusals, {many} with 120");
+        assert!(
+            many * 4 <= few * 5,
+            "new history paid for covered refusals: {few} with none, {many} with 120"
+        );
+    }
+
+    #[test]
     fn bounded_status_snapshot_equals_the_complete_history_walk() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let (engine, watcher) = admitted_operator_beta_systemd_freshness_fixture(directory.path());
@@ -21182,6 +24001,52 @@ sys.stdout.write("\n")
                     "the newest revision beyond the watermark supersedes the certified head"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn status_snapshot_is_one_read_snapshot_under_a_concurrent_status_writer() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (engine, watcher) = admitted_operator_beta_systemd_freshness_fixture(directory.path());
+        let config = engine.config.clone();
+        drop(engine);
+        append_freshness_history(&config, &watcher, 2);
+        for certify in [false, true] {
+            if certify {
+                full_validation_and_watermark(&config);
+                append_freshness_history(&config, &watcher, 1);
+            }
+            let store = Store::open_read_only(&config.database_path).expect("read-only");
+            if certify {
+                assert!(
+                    engine_semantic_state(&store).is_some(),
+                    "bounded path applies"
+                );
+            }
+            let quiet = status_snapshot_v3(&store).expect("quiet status");
+            let sequence_before = store.latest_status_sequence().expect("status sequence");
+            STATUS_CAPTURE_CONCURRENT_WRITER_FOR_TEST.with(|armed| armed.set(true));
+            let captured = status_snapshot_v3(&store);
+            STATUS_CAPTURE_CONCURRENT_WRITER_FOR_TEST.with(|armed| armed.set(false));
+            let captured =
+                captured.expect("one read snapshot is stable under a concurrent status writer");
+            assert_eq!(
+                snapshot_content(&captured),
+                snapshot_content(&quiet),
+                "the snapshot excludes commits after it began"
+            );
+            assert!(
+                store.latest_status_sequence().expect("status sequence") > sequence_before,
+                "the concurrent writes committed durably"
+            );
+            let later = status_snapshot_v3(&store).expect("status after the writer");
+            assert!(
+                later
+                    .components
+                    .iter()
+                    .any(|component| component.id == "concurrent-writer"),
+                "the next snapshot reports the committed status"
+            );
         }
     }
 

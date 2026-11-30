@@ -6,6 +6,7 @@
 //! evidence. Durable facts are append-only. The two mutable tables are explicitly
 //! rebuildable pointers to the latest finding and status events.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -24,6 +25,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod capacity;
+#[doc(hidden)]
+pub mod operation_timing;
+mod full_validation;
+pub use full_validation::FullValidation;
 mod history_scope;
 mod retention;
 pub use retention::{
@@ -271,7 +276,7 @@ pub enum StoreError {
     HistoricalEvidenceExpired(String),
     /// A SQLite operation failed.
     #[error("SQLite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
     /// A filesystem operation failed.
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
@@ -349,6 +354,12 @@ impl StoreError {
             }
             _ => false,
         }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        capacity::classify_sqlite_error(error)
     }
 }
 
@@ -1908,6 +1919,9 @@ struct ValidationState {
     store_validated: Option<HistoryFrontier>,
     /// Whether the handle may record a validation watermark.
     may_record: bool,
+    /// The full-validation callback is reading the same snapshot whose
+    /// provider-intake laws were already proven by the store-level pass.
+    provider_intakes_validated_in_snapshot: bool,
     /// An applicable watermark of this store that an explicit full
     /// validation must not contradict.
     prior: Option<Box<ValidationWatermark>>,
@@ -1928,6 +1942,9 @@ struct ValidationState {
     certified: std::cell::RefCell<Option<Box<ValidationWatermark>>>,
     /// Lazily built index of covered evaluations by run.
     run_evaluations: std::cell::RefCell<Option<history_scope::RunEvaluations>>,
+    /// Lazily built index, by run, of the evaluations beyond one reference
+    /// frontier (the rowid bound it starts after, and the index).
+    run_evaluations_beyond: std::cell::RefCell<Option<(i64, history_scope::RunEvaluations)>>,
 }
 
 impl Default for ValidationState {
@@ -1937,12 +1954,14 @@ impl Default for ValidationState {
             open_frontier: None,
             store_validated: None,
             may_record: false,
+            provider_intakes_validated_in_snapshot: false,
             prior: None,
             prior_superseded: false,
             open_retention: None,
             observed_retention: None,
             certified: std::cell::RefCell::new(None),
             run_evaluations: std::cell::RefCell::new(None),
+            run_evaluations_beyond: std::cell::RefCell::new(None),
         }
     }
 }
@@ -2110,6 +2129,15 @@ impl Store {
     }
 
     fn open_writable(path: &Path, require_full: bool) -> Result<Self, StoreError> {
+        Self::prepare_writable(path, Some(require_full)).map(|(store, _)| store)
+    }
+
+    // None is private to the owned full-snapshot operation: no unvalidated
+    // handle escapes. Existing open paths retain their validation order.
+    fn prepare_writable(
+        path: &Path,
+        require_full: Option<bool>,
+    ) -> Result<(Self, (u64, u64)), StoreError> {
         if !path.is_file() || std::fs::metadata(path)?.len() == 0 {
             return Err(StoreError::NotInitialized(path.to_path_buf()));
         }
@@ -2170,10 +2198,22 @@ impl Store {
             validation: ValidationState::default(),
             capacity: Some(envelope),
         };
-        store.validate_on_open(require_full)?;
-        store.validation.may_record = true;
+        if let Some(full) = require_full {
+            store.validate_on_open(full)?;
+            store.validation.may_record = true;
+        } else {
+            let journal: String = store.connection.query_row(
+                "PRAGMA journal_mode", [], |row| row.get(0),
+            )?;
+            // A non-WAL store retains the original full refusal checks before
+            // converting its journal. The concurrent read path is for WAL.
+            if !journal.eq_ignore_ascii_case("wal") {
+                store.validate_on_open(true)?;
+            }
+        }
         configure_connection(&store.connection, true)?;
-        Ok(store)
+        let metadata = std::fs::metadata(path)?;
+        Ok((store, (metadata.dev(), metadata.ino())))
     }
 
     /// Open an exactly compatible store for verification without permitting
@@ -2339,7 +2379,7 @@ impl Store {
     /// before archive inventory and sealing.
     pub fn prepare_archive_copy(&self) -> Result<(), StoreError> {
         self.require_current_schema()?;
-        let _guard = self.write_guard()?;
+        let _guard = self.truncating_guard()?;
         let checkpoint: (i64, i64, i64) =
             self.connection
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -2401,12 +2441,24 @@ impl Store {
     /// frontier after proving the covered prefix still ends where it was
     /// certified. A watermark written for another store refuses the open.
     fn validate_on_open(&mut self, require_full: bool) -> Result<(), StoreError> {
+        let path = self.path.as_deref().ok_or_else(|| {
+            StoreError::Invariant("an opened store has a backing path".into())
+        })?;
+        self.validation = self.inspect_open_validation(
+            require_full, history_scope::read_sidecar(path),
+        )?;
+        Ok(())
+    }
+
+    fn inspect_open_validation(
+        &self,
+        require_full: bool,
+        sidecar: history_scope::SidecarState,
+    ) -> Result<ValidationState, StoreError> {
         history_scope::install_sql_work_counter(&self.connection);
-        let path = self
-            .path
-            .clone()
-            .ok_or_else(|| StoreError::Invariant("an opened store has a backing path".into()))?;
-        let sidecar = history_scope::read_sidecar(&path);
+        let path = self.path.as_deref().ok_or_else(|| {
+            StoreError::Invariant("an opened store has a backing path".into())
+        })?;
         // Version, application, and schema refusal precede reading any
         // history table.
         self.validate_identity()?;
@@ -2419,7 +2471,7 @@ impl Store {
                 Err(FullValidationReason::UnreadableWatermark)
             }
             history_scope::SidecarState::Present(watermark) => {
-                history_scope::refuse_foreign(&path, &watermark, identity.as_ref())?;
+                history_scope::refuse_foreign(path, &watermark, identity.as_ref())?;
                 if identity
                     .as_ref()
                     .is_some_and(|identity| history_scope::applies(&watermark, identity))
@@ -2465,11 +2517,12 @@ impl Store {
             OpenValidation::SinceWatermark(watermark) => Some(watermark.clone()),
             OpenValidation::Full(_) => None,
         };
-        self.validation = ValidationState {
+        Ok(ValidationState {
             opened,
             open_frontier: Some(frontier.clone()),
             store_validated: Some(frontier),
             may_record: false,
+            provider_intakes_validated_in_snapshot: false,
             prior,
             prior_superseded,
             open_retention: Some(match identity {
@@ -2479,8 +2532,8 @@ impl Store {
             observed_retention: None,
             certified: std::cell::RefCell::new(certified),
             run_evaluations: std::cell::RefCell::new(None),
-        };
-        Ok(())
+            run_evaluations_beyond: std::cell::RefCell::new(None),
+        })
     }
 
     /// Re-anchor this handle's frontiers after another handle's expiry
@@ -3608,14 +3661,214 @@ impl Store {
         Ok(())
     }
 
+    /// The artifact an acquisition committed before its completion was
+    /// recorded: when the fence holds exactly `provider_invocation_started`,
+    /// its run has a committed local diagnostic artifact, and the fence's
+    /// exact provider intake/run link is retained, this returns that artifact,
+    /// which is the one value the completion event carries. `None` for every
+    /// other fence (completed, unknown, or without a committed artifact).
+    pub fn local_successor_artifact_without_completion(
+        &self,
+        acquisition_id: &str,
+    ) -> Result<Option<Sha256Digest>, StoreError> {
+        let Some((run_id, intake_id)) = self
+            .connection
+            .query_row(
+                "SELECT run_id, intake_id FROM local_successor_acquisition_intents WHERE acquisition_id = ?1",
+                [acquisition_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if self.local_successor_acquisition_phases(acquisition_id)?
+            != ["provider_invocation_started"]
+        {
+            return Ok(None);
+        }
+        let Some(artifact) =
+            diagnostic_artifact_id_for_run_on_connection(&self.connection, &run_id)?
+        else {
+            return Ok(None);
+        };
+        let intake_matches: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM local_watcher_provider_intakes WHERE intake_id = ?1 AND run_id = ?2",
+            params![intake_id, run_id],
+            |row| row.get(0),
+        )?;
+        Ok((intake_matches == 1).then_some(artifact))
+    }
+
+    /// Every retained row that names the run or intake a local successor
+    /// fence dispatched, or `None` for an unknown acquisition. A fence whose
+    /// residue is empty was interrupted before any provider intake, run,
+    /// refusal, status or artifact row committed: nothing in history depends
+    /// on it, and once the dispatching process is gone nothing can complete
+    /// it, because the provider's capture was never retained and an existing
+    /// acquisition never re-invokes the provider.
+    pub fn local_successor_dispatch_residue(
+        &self,
+        acquisition_id: &str,
+    ) -> Result<Option<LocalSuccessorDispatchResidue>, StoreError> {
+        let Some((run_id, intake_id)) = self
+            .connection
+            .query_row(
+                "SELECT run_id, intake_id FROM local_successor_acquisition_intents WHERE acquisition_id = ?1",
+                [acquisition_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let (run_rows, intake_rows): (i64, i64) = self.connection.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM watcher_runs WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM local_diagnostic_artifact_origins WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM local_watcher_provider_intakes WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM provider_intake_acknowledgments WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM raw_submissions WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM refusals WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM status_events WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM evaluation_runs WHERE trigger_run_id = ?1)
+             + (SELECT COUNT(*) FROM legacy_v3_watcher_run_intake_gaps WHERE run_id = ?1)
+             + (SELECT COUNT(*) FROM provider_intake_attempts WHERE retired_run_id = ?1),
+               (SELECT COUNT(*) FROM provider_intake_attempts WHERE intake_id = ?2)
+             + (SELECT COUNT(*) FROM local_watcher_provider_intakes WHERE intake_id = ?2)
+             + (SELECT COUNT(*) FROM provider_intake_acknowledgments WHERE intake_id = ?2)",
+            params![run_id, intake_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(Some(LocalSuccessorDispatchResidue {
+            run_rows: u64::try_from(run_rows).unwrap_or(u64::MAX),
+            intake_rows: u64::try_from(intake_rows).unwrap_or(u64::MAX),
+        }))
+    }
+
+    /// The recorded non-success outcome of the run a local successor fence
+    /// dispatched, when retained history settles it (NQ #29): the fence
+    /// holds only `provider_invocation_started`, its exact intake/run link
+    /// is retained, the run belongs to the fence's watcher and committed
+    /// with exactly one status row (an instance status for that watcher),
+    /// that status agrees with the run's acquisition outcome, and no
+    /// diagnostic artifact exists for the run. The failure and its
+    /// provenance are returned as retained; nothing is manufactured. `None`
+    /// for an unknown acquisition and for every other shape, including
+    /// contradictory evidence (a status that disagrees with the outcome,
+    /// more or fewer than one status, or a response outcome without a
+    /// retained refusal), which stays outcome-unknown.
+    pub fn local_successor_recorded_failure(
+        &self,
+        acquisition_id: &str,
+    ) -> Result<Option<LocalSuccessorRecordedFailure>, StoreError> {
+        let Some((watcher_instance_id, run_id, intake_id)) = self
+            .connection
+            .query_row(
+                "SELECT watcher_instance_id, run_id, intake_id FROM local_successor_acquisition_intents WHERE acquisition_id = ?1",
+                [acquisition_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if self.local_successor_acquisition_phases(acquisition_id)?
+            != ["provider_invocation_started"]
+        {
+            return Ok(None);
+        }
+        let Some(run) = self
+            .connection
+            .query_row(
+                "SELECT run.acquisition_outcome, run.instance_id,
+                        (SELECT COUNT(*) FROM local_watcher_provider_intakes
+                          WHERE intake_id = ?2 AND run_id = ?1),
+                        (SELECT COUNT(*) FROM local_diagnostic_artifact_origins WHERE run_id = ?1),
+                        (SELECT COUNT(*) FROM status_events WHERE run_id = ?1),
+                        (SELECT COUNT(*) FROM refusals WHERE run_id = ?1)
+                 FROM watcher_runs AS run
+                 WHERE run.run_id = ?1",
+                params![run_id, intake_id],
+                |row| {
+                    Ok(RecordedFailureEvidence {
+                        acquisition_outcome: row.get(0)?,
+                        instance_id: row.get(1)?,
+                        intake_links: row.get(2)?,
+                        artifacts: row.get(3)?,
+                        statuses: row.get(4)?,
+                        refusals: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if run.instance_id != watcher_instance_id
+            || run.intake_links != 1
+            || run.artifacts != 0
+            || run.statuses != 1
+        {
+            return Ok(None);
+        }
+        let Some((status_event_id, state, code)) = self
+            .connection
+            .query_row(
+                "SELECT status_event_id, state, code FROM status_events
+                 WHERE run_id = ?1 AND component_kind = 'instance' AND component_id = ?2",
+                params![run_id, run.instance_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let agrees = if run.acquisition_outcome == "response" {
+            run.refusals >= 1
+                && ((state == "degraded" && code == "helper_refused")
+                    || (state == "failed" && code == "report_rejected"))
+        } else {
+            state == "failed" && code == "collection_failed"
+        };
+        Ok(agrees.then_some(LocalSuccessorRecordedFailure {
+            run_id,
+            acquisition_outcome: run.acquisition_outcome,
+            status_event_id,
+            state,
+            code,
+        }))
+    }
+
+    /// Whether this handle may write: a writable file-backed open, or an
+    /// in-memory store. Read-only opens may not.
+    #[must_use]
+    pub fn admits_writes(&self) -> bool {
+        self.path.is_none() || self.capacity.is_some()
+    }
+
     /// Append the only terminal fence after the existing provider/intake and
-    /// artifact transaction has committed.
+    /// artifact transaction has committed. Returns `true` when this call
+    /// appended it and `false` when the identical completion was already
+    /// recorded.
     pub fn complete_local_successor_acquisition(
-        &mut self,
+        &self,
         acquisition_id: &str,
         artifact_id: &Sha256Digest,
-    ) -> Result<(), StoreError> {
-        let transaction = self.immediate_transaction()?;
+    ) -> Result<bool, StoreError> {
+        let transaction = self.shared_immediate_transaction()?;
         let (run_id, intake_id): (String, String) = transaction.query_row(
             "SELECT run_id, intake_id FROM local_successor_acquisition_intents WHERE acquisition_id = ?1",
             [acquisition_id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -3642,7 +3895,7 @@ impl Store {
         let existing: Option<(Vec<u8>,String)> = transaction.query_row("SELECT event_json,event_digest FROM local_successor_acquisition_events WHERE acquisition_id=?1 AND phase='provider_intake_completed'", [acquisition_id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
         if let Some((bytes, digest)) = existing {
             if bytes == event.as_bytes() && digest == event.digest() {
-                return Ok(());
+                return Ok(false);
             }
             return Err(StoreError::ReplayConflict(
                 "local successor completion was reused for different bytes".into(),
@@ -3650,7 +3903,7 @@ impl Store {
         }
         transaction.execute("INSERT INTO local_successor_acquisition_events (acquisition_id,event_number,phase,event_json,event_digest,occurred_at) VALUES (?1,2,'provider_intake_completed',?2,?3,?4)", params![acquisition_id,event.as_bytes(),event.digest(),now_utc()])?;
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Reopen the exact canonical collection result bound to one completed run.
@@ -4038,6 +4291,7 @@ impl Store {
             &CollectionReceipt,
         ) -> Result<AdmittedCollectionCompletion<T>, E>,
     {
+        let _timing = operation_timing::PhaseTiming::start("store.admitted_commit");
         validate_collection(collection).map_err(E::from)?;
         if !is_admitted_collection(collection) {
             return Err(E::from(StoreError::Invariant(
@@ -4063,19 +4317,26 @@ impl Store {
             });
         }
         let bounds = HistoryFrontier::capture_bounds(&transaction).map_err(E::from)?;
+        let prevalidation_timing = operation_timing::PhaseTiming::start("store.admitted_prevalidation");
         validate(self, &bounds)?;
+        drop(prevalidation_timing);
+        let insertion_timing = operation_timing::PhaseTiming::start("store.collection_insert");
         let receipt = insert_collection(&transaction, collection).map_err(E::from)?;
         if receipt.report_sequence.is_none() || receipt.semantic_digest.is_none() {
             return Err(E::from(StoreError::Invariant(
                 "admitted collection did not allocate its report identity".into(),
             )));
         }
+        drop(insertion_timing);
+        let build_timing = operation_timing::PhaseTiming::start("store.admitted_build");
         let completion = {
             let view = AdmittedCollectionView {
                 transaction: &transaction,
             };
             build(&view, &receipt)?
         };
+        drop(build_timing);
+        let validation_timing = operation_timing::PhaseTiming::start("store.admitted_insert_validate");
         validate_admitted_completion(collection, &receipt, &completion).map_err(E::from)?;
         for input in &completion.evaluations {
             insert_evaluation(&transaction, &input.evaluation, input.finding.as_ref())
@@ -4108,10 +4369,13 @@ impl Store {
             .then(|| HistoryFrontier::capture_bounds(&transaction))
             .transpose()
             .map_err(E::from)?;
+        drop(validation_timing);
+        let commit_timing = operation_timing::PhaseTiming::start("store.admitted_sql_commit");
         transaction
             .commit()
             .map_err(StoreError::from)
             .map_err(E::from)?;
+        drop(commit_timing);
         if committed.is_some() {
             self.validation.store_validated = committed;
         }
@@ -4269,7 +4533,9 @@ impl Store {
     ) -> Result<Option<ProviderIntakeRow>, StoreError> {
         // The laws of this one intake, its run, and its acknowledgment; the
         // rest of history was validated when the handle opened.
-        validate_provider_intake_selection(&self.connection, IntakeSelection::One(intake_id))?;
+        if !self.validation.provider_intakes_validated_in_snapshot {
+            validate_provider_intake_selection(&self.connection, IntakeSelection::One(intake_id))?;
+        }
         if self.retention_generation()? > 0
             && self
                 .connection
@@ -4291,7 +4557,11 @@ impl Store {
     /// replay, native-outcome, raw-custody, and v3-gap laws once before an
     /// exhaustive history traversal.
     pub fn validate_provider_intake_history_invariants(&self) -> Result<(), StoreError> {
-        validate_provider_intake_invariants(&self.connection, Scope::FULL)
+        if self.validation.provider_intakes_validated_in_snapshot {
+            Ok(())
+        } else {
+            validate_provider_intake_invariants(&self.connection, Scope::FULL)
+        }
     }
 
     /// Page real v4 provider intakes in lexical identity order. Exhaustive
@@ -4905,7 +5175,7 @@ impl Store {
     /// Returns the capacity or contention refusal of the bounded checkpoint.
     pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
         self.require_current_schema()?;
-        drop(self.write_guard()?);
+        drop(self.truncating_guard()?);
         Ok(())
     }
 
@@ -4930,7 +5200,9 @@ impl Store {
         Ok(Some(guard))
     }
 
-    fn write_guard(&self) -> Result<Option<capacity::OperationGuard>, StoreError> {
+    /// Serialization plus the strict TRUNCATE checkpoint, for operations
+    /// whose purpose is a truncated WAL.
+    fn truncating_guard(&self) -> Result<Option<capacity::OperationGuard>, StoreError> {
         let guard = self.serialization_guard()?;
         if let Some(path) = &self.path {
             let envelope = self.capacity.as_ref().ok_or_else(|| {
@@ -4941,19 +5213,42 @@ impl Store {
         Ok(guard)
     }
 
+    /// Serialization plus admission of one ordinary write transaction, which
+    /// a concurrent reader refuses only when the write could exceed the
+    /// envelope's WAL bound (see `capacity::checkpoint_or_bound_before_write`).
+    fn write_guard(&self) -> Result<Option<capacity::OperationGuard>, StoreError> {
+        let _timing = operation_timing::PhaseTiming::start("store.write_guard");
+        let lock_timing = operation_timing::PhaseTiming::start("store.serialization");
+        let guard = self.serialization_guard()?;
+        drop(lock_timing);
+        if let Some(path) = &self.path {
+            let envelope = self.capacity.as_ref().ok_or_else(|| {
+                StoreError::Invariant("writable operation requires persisted capacity envelope".into())
+            })?;
+            let _checkpoint_timing = operation_timing::PhaseTiming::start("store.checkpoint_capacity");
+            capacity::checkpoint_or_bound_before_store_write(&self.connection, path, envelope)?;
+        }
+        Ok(guard)
+    }
+
     fn immediate_transaction(&mut self) -> Result<capacity::GuardedTransaction<'_>, StoreError> {
+        let _timing = operation_timing::PhaseTiming::start("store.transaction_acquire");
         self.require_current_schema()?;
+        let ceiling = capacity::CeilingScope::begin();
         let guard = self.write_guard()?;
         Ok(capacity::GuardedTransaction {
             transaction: self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?,
             guard,
+            ceiling,
         })
     }
 
     fn shared_immediate_transaction(&self) -> Result<capacity::GuardedTransaction<'_>, StoreError> {
+        let _timing = operation_timing::PhaseTiming::start("store.transaction_acquire");
         self.require_current_schema()?;
+        let ceiling = capacity::CeilingScope::begin();
         let guard = self.write_guard()?;
         Ok(capacity::GuardedTransaction {
             transaction: Transaction::new_unchecked(
@@ -4961,6 +5256,7 @@ impl Store {
                 TransactionBehavior::Immediate,
             )?,
             guard,
+            ceiling,
         })
     }
 
@@ -5688,6 +5984,50 @@ pub struct LocalSuccessorAcquisitionIntentRow {
     pub run_id: String,
     pub intake_id: String,
     pub intent: CanonicalDocument,
+}
+
+/// Retained rows naming the run and intake a local successor fence dispatched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalSuccessorDispatchResidue {
+    /// Rows in any table that names the fence's run identifier.
+    pub run_rows: u64,
+    /// Rows in any table that names the fence's intake identifier.
+    pub intake_rows: u64,
+}
+
+impl LocalSuccessorDispatchResidue {
+    /// No retained row names the run or the intake.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.run_rows == 0 && self.intake_rows == 0
+    }
+}
+
+/// The recorded non-success outcome of a local successor fence's run, as
+/// retained history states it (NQ #29).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalSuccessorRecordedFailure {
+    /// The run the fence dispatched.
+    pub run_id: String,
+    /// `watcher_runs.acquisition_outcome` of that run.
+    pub acquisition_outcome: String,
+    /// The one terminal instance status recorded for the run.
+    pub status_event_id: String,
+    /// That status's state: `failed` or `degraded`.
+    pub state: String,
+    /// That status's code: `collection_failed`, `helper_refused` or
+    /// `report_rejected`.
+    pub code: String,
+}
+
+/// Counts read beside a fence's run while settling a recorded failure.
+struct RecordedFailureEvidence {
+    acquisition_outcome: String,
+    instance_id: String,
+    intake_links: i64,
+    artifacts: i64,
+    statuses: i64,
+    refusals: i64,
 }
 
 /// A verified SQLite backup artifact.
@@ -7029,17 +7369,21 @@ impl Store {
             &HistoryFrontier,
         ) -> Result<(Vec<EvaluationCommitInput>, T), E>,
     {
+        let _timing = operation_timing::PhaseTiming::start("store.evaluation_commit");
         self.observe_retention_boundary().map_err(E::from)?;
         let validated = self.validation.store_validated.clone();
         let scope = validated.as_ref().map_or(Scope::FULL, Scope::after);
         let transaction = self.shared_immediate_transaction().map_err(E::from)?;
         let bounds = HistoryFrontier::capture_bounds(&transaction).map_err(E::from)?;
+        let build_timing = operation_timing::PhaseTiming::start("store.evaluation_build");
         let (evaluations, value) = {
             let view = AdmittedCollectionView {
                 transaction: &transaction,
             };
             build(self, &view, &bounds)?
         };
+        drop(build_timing);
+        let validation_timing = operation_timing::PhaseTiming::start("store.evaluation_insert_validate");
         for input in &evaluations {
             if input.evaluation.trigger_run_id.is_some() {
                 return Err(E::from(StoreError::Invariant(
@@ -7063,10 +7407,13 @@ impl Store {
                 .transpose()
         })()
         .map_err(E::from)?;
+        drop(validation_timing);
+        let commit_timing = operation_timing::PhaseTiming::start("store.evaluation_sql_commit");
         transaction
             .commit()
             .map_err(StoreError::from)
             .map_err(E::from)?;
+        drop(commit_timing);
         if committed.is_some() {
             self.validation.store_validated = committed;
         }
@@ -7082,11 +7429,25 @@ impl Store {
         E: From<StoreError>,
         F: FnOnce(&Self, &HistoryFrontier) -> Result<T, E>,
     {
+        self.with_read_transaction(|store| {
+            let bounds = HistoryFrontier::capture_bounds(&store.connection).map_err(E::from)?;
+            read(store, &bounds)
+        })
+    }
+
+    /// Run a read in one deferred SQLite transaction without capturing a
+    /// history frontier. The first database read establishes the snapshot.
+    pub fn with_read_transaction<T, E>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+    {
         let snapshot = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)
             .map_err(StoreError::from)
             .map_err(E::from)?;
-        let bounds = HistoryFrontier::capture_bounds(&snapshot).map_err(E::from)?;
-        let value = read(self, &bounds)?;
+        let value = read(self)?;
         drop(snapshot);
         Ok(value)
     }
@@ -9797,7 +10158,12 @@ fn validate_local_diagnostic_artifact_origin_modes(
             frontier.max_rowid("watcher_runs").unwrap_or(i64::MIN),
             frontier.max_rowid("evaluation_runs").unwrap_or(i64::MIN),
         ),
-        None => any_evaluation.to_owned(),
+        // The full pass can build one membership set for all run-only
+        // origins instead of scanning the unindexed trigger for each run.
+        None => "local.run_id IN (
+            SELECT trigger_run_id FROM evaluation_runs WHERE trigger_run_id IS NOT NULL
+        )"
+        .to_owned(),
     };
     let invalid_run_only_local: Option<String> = connection
         .query_row(
@@ -9924,6 +10290,20 @@ fn validate_local_diagnostic_artifact_provenance_history(
     Ok(())
 }
 
+// Start with current references so historical citations and unrelated reports
+// cannot drive this lookup. Inner-join predicates and result ordering stay exact.
+const EXPIRED_CITATIONS_SQL: &str = "SELECT DISTINCT report.report_sequence, report.report_id, report.instance_id,
+                        report.profile_id, report.profile_version, report.profile_digest,
+                        report.observed_at, report.received_at, report.report_status,
+                        report.canonical_json, report.semantic_digest
+                 FROM finding_current AS current
+                 CROSS JOIN finding_evidence AS evidence ON evidence.event_id = current.latest_event_id
+                 CROSS JOIN admitted_reports AS report
+                   ON report.report_id = evidence.report_id
+                  AND report.semantic_digest = evidence.report_semantic_digest
+                 WHERE report.instance_id = ?1 AND report.source_expired = 1
+                 ORDER BY report.report_sequence";
+
 fn evidence_snapshot_from_connection(
     connection: &Connection,
     instance_ids: &[String],
@@ -9984,17 +10364,7 @@ fn evidence_snapshot_from_connection(
         reports.extend(rows.collect::<Result<Vec<_>, _>>()?);
         if retention::holes_schema(connection)? {
             let mut statement = connection.prepare(
-                "SELECT DISTINCT report.report_sequence, report.report_id, report.instance_id,
-                        report.profile_id, report.profile_version, report.profile_digest,
-                        report.observed_at, report.received_at, report.report_status,
-                        report.canonical_json, report.semantic_digest
-                 FROM finding_current AS current
-                 JOIN finding_evidence AS evidence ON evidence.event_id = current.latest_event_id
-                 JOIN admitted_reports AS report
-                   ON report.report_id = evidence.report_id
-                  AND report.semantic_digest = evidence.report_semantic_digest
-                 WHERE report.instance_id = ?1 AND report.source_expired = 1
-                 ORDER BY report.report_sequence",
+                EXPIRED_CITATIONS_SQL,
             )?;
             let rows = statement.query_map([&instance_id], |row| {
                 Ok(AdmittedReportRow {
@@ -10850,6 +11220,7 @@ fn validate_provider_intake_selection(
     connection: &Connection,
     selection: IntakeSelection<'_>,
 ) -> Result<(), StoreError> {
+    const MAX_ADMISSIONS: usize = 32;
     let invalid_run: Option<(String, i64, i64)> = connection
         .query_row(
             &format!(
@@ -10966,6 +11337,9 @@ fn validate_provider_intake_selection(
         selection.intake_correspondence()
     ))?;
     let rows = statement.query_map([], stored_provider_intake_row)?;
+    // The live correspondence cursor pins the SQLite read view for the
+    // nested admission lookups. Keep decoded facts only for this pass.
+    let mut admissions = BTreeMap::new();
     for row in rows {
         let stored = row?;
         let parse_digest = |name: &str, value: String| {
@@ -11061,7 +11435,17 @@ fn validate_provider_intake_selection(
             finished_at: stored.finished_at.clone(),
             received_at: stored.received_at.clone(),
         };
-        validate_provider_admission(connection, &intake, false)?;
+        let admission_id = &intake.provider_admission_id;
+        if admissions.len() == MAX_ADMISSIONS && !admissions.contains_key(admission_id) {
+            admissions.clear();
+        }
+        let admission = match admissions.entry(admission_id.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(read_provider_admission_facts(connection, admission_id)?)
+            }
+        };
+        admission.validate_intake(&intake)?;
         let digests = provider_intake_digests(&intake)?;
         if digests.context_digest != stored.context_digest
             || digests.interpretation_digest != stored.interpretation_digest
@@ -11458,26 +11842,64 @@ fn run_evaluations_sql(columns: &str, bound: Option<i64>) -> String {
     )
 }
 
-/// For full validation, the rowids of every evaluation by run, in append
-/// order, from one scan (`trigger_run_id` is unindexed in schema 13, so per-run
-/// lookups would each scan the table). `None` for a scoped validation.
-fn run_evaluations_in_full(
-    connection: &Connection,
-    scope: Scope<'_>,
-) -> Result<Option<std::collections::HashMap<String, Vec<i64>>>, StoreError> {
-    if !scope.is_full() {
-        return Ok(None);
+/// Evaluation rowids by triggering run, in append order, from one scan of
+/// `evaluation_runs` (`trigger_run_id` is unindexed in schema 13, so per-run
+/// lookups would each scan the table, or for a scoped validation each scan
+/// the whole range beyond its frontier: work proportional to runs beyond
+/// times evaluations beyond, cartography #150). A full validation indexes
+/// every evaluation. A scoped validation indexes only the evaluations beyond
+/// its frontier, built on first use, which answer exactly the runs newer than
+/// that frontier (see [`run_evaluation_bound`]); any other run is left to
+/// its own lookup.
+struct RunEvaluationIndex<'a> {
+    scope: Scope<'a>,
+    built: Option<std::collections::HashMap<String, Vec<i64>>>,
+}
+
+impl<'a> RunEvaluationIndex<'a> {
+    fn new(scope: Scope<'a>) -> Self {
+        Self { scope, built: None }
     }
-    let mut by_run: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
-    let mut statement = connection.prepare(
-        "SELECT trigger_run_id, rowid FROM evaluation_runs
-         WHERE trigger_run_id IS NOT NULL ORDER BY evaluation_sequence",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        by_run.entry(row.get(0)?).or_default().push(row.get(1)?);
+
+    /// The evaluations of the run at `run_rowid`, when this index answers it
+    /// exactly; `None` sends the run to the per-run lookup. Each run is taken
+    /// once.
+    fn take(
+        &mut self,
+        run_id: &str,
+        run_rowid: i64,
+        connection: &Connection,
+    ) -> Result<Option<Vec<i64>>, StoreError> {
+        let bound = if self.scope.is_full() {
+            None
+        } else {
+            match run_evaluation_bound(self.scope.frontier(), run_rowid) {
+                Some(bound) => Some(bound),
+                None => return Ok(None),
+            }
+        };
+        if self.built.is_none() {
+            let mut by_run: std::collections::HashMap<String, Vec<i64>> =
+                std::collections::HashMap::new();
+            let (hint, range) = bound.map_or_else(
+                || (String::new(), String::new()),
+                |bound| ("NOT INDEXED ".to_owned(), format!(" AND rowid > {bound}")),
+            );
+            let mut statement = connection.prepare(&format!(
+                "SELECT trigger_run_id, rowid FROM evaluation_runs {hint}\
+                 WHERE trigger_run_id IS NOT NULL{range} ORDER BY evaluation_sequence"
+            ))?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                by_run.entry(row.get(0)?).or_default().push(row.get(1)?);
+            }
+            self.built = Some(by_run);
+        }
+        Ok(self
+            .built
+            .as_mut()
+            .map(|by_run| by_run.remove(run_id).unwrap_or_default()))
     }
-    Ok(Some(by_run))
 }
 
 /// Read the given evaluation rows, in the given order.
@@ -11524,15 +11946,15 @@ fn validate_admitted_evaluation_closures(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut covered = run_evaluations_in_full(connection, scope)?;
+    let mut covered = RunEvaluationIndex::new(scope);
     for (run_id, expected_detector_identity, expected_evaluator_artifact, run_rowid) in
         admitted_runs
     {
-        let evaluations = if let Some(rowids) = covered.as_mut().map(|map| map.remove(&run_id)) {
+        let evaluations = if let Some(rowids) = covered.take(&run_id, run_rowid, connection)? {
             evaluations_by_rowid(
                 connection,
                 "evaluation_id, detector_digest, evaluator_artifact_digest",
-                &rowids.unwrap_or_default(),
+                &rowids,
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -11621,17 +12043,14 @@ fn validate_admitted_run_result_documents(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut covered = run_evaluations_in_full(connection, scope)?;
+    let mut covered = RunEvaluationIndex::new(scope);
     for (run_id, instance_id, report_id, report_status, semantic_digest, detail, run_rowid) in
         admitted_results
     {
-        let evaluations = if let Some(rowids) = covered.as_mut().map(|map| map.remove(&run_id)) {
-            evaluations_by_rowid(
-                connection,
-                "detail_json",
-                &rowids.unwrap_or_default(),
-                |row| row.get::<_, Vec<u8>>(0),
-            )?
+        let evaluations = if let Some(rowids) = covered.take(&run_id, run_rowid, connection)? {
+            evaluations_by_rowid(connection, "detail_json", &rowids, |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?
         } else {
             let mut statement = connection.prepare(&run_evaluations_sql(
                 "detail_json",
@@ -11881,13 +12300,27 @@ fn validate_evaluation_refusal_invariants(
     let new_findings = scope.new_rows("finding_events", "event");
     // Compact decision records retired their refusals and watermarks.
     let full = retention::full_source_condition(connection, "evaluation")?;
+    // `refusals.evaluation_id` is unindexed, so joining it per evaluation
+    // scans the whole table once for each affected evaluation (cartography
+    // #150: a status export validating 1,000 new evaluations read the
+    // refusals 1,000 times). The refusals naming an affected evaluation are
+    // selected once instead; the joins below see exactly those rows.
+    let associations = format!(
+        "WITH affected AS MATERIALIZED (
+             SELECT evaluation.evaluation_id FROM evaluation_runs AS evaluation
+             WHERE {evaluations}),
+         affected_refusal AS MATERIALIZED (
+             SELECT * FROM refusals
+             WHERE evaluation_id IN (SELECT evaluation_id FROM affected))"
+    );
     let wrong_count: Option<(String, String, i64)> = connection
         .query_row(
             &format!(
-                "SELECT evaluation.evaluation_id, evaluation.outcome,
+                "{associations}
+             SELECT evaluation.evaluation_id, evaluation.outcome,
                     COUNT(refusal.refusal_id)
              FROM evaluation_runs AS evaluation
-             LEFT JOIN refusals AS refusal
+             LEFT JOIN affected_refusal AS refusal
                ON refusal.evaluation_id = evaluation.evaluation_id
              WHERE ({evaluations}) AND {full}
              GROUP BY evaluation.evaluation_id
@@ -11976,9 +12409,10 @@ fn validate_evaluation_refusal_invariants(
     let mismatch: Option<String> = connection
         .query_row(
             &format!(
-                "SELECT evaluation.evaluation_id
+                "{associations}
+             SELECT evaluation.evaluation_id
              FROM evaluation_runs AS evaluation
-             LEFT JOIN refusals AS refusal
+             LEFT JOIN affected_refusal AS refusal
                ON refusal.evaluation_id = evaluation.evaluation_id
              LEFT JOIN finding_events AS finding
                ON finding.evaluation_id = evaluation.evaluation_id
@@ -12103,12 +12537,17 @@ fn validate_evaluation_revision_shape(
             "evaluation/finding {identity} has impossible durable revision {revision}"
         )));
     }
-    if let Some(frontier) = scope.frontier() {
+    // A foreign expiry can retire the handle's entire validated prefix. In
+    // that case replay the surviving sequence from its declared floor instead
+    // of demanding contiguous rows from a frontier whose rows no longer exist.
+    let floor = retention::boundary(connection)?.evaluation_floor;
+    if let Some(frontier) = scope.frontier()
+        && frontier.evaluation_sequence >= floor
+    {
         return validate_evaluation_revision_shape_since(connection, frontier);
     }
     // Rows at or below the floor are declared islands or compact records,
     // proven by retention validation; the append sequence above it is exact.
-    let floor = retention::boundary(connection)?.evaluation_floor;
     let sequence_shape: (i64, i64, i64) = connection.query_row(
         "SELECT COALESCE(MIN(evaluation_sequence), 0),
                 COALESCE(MAX(evaluation_sequence), 0), COUNT(*)
@@ -13170,12 +13609,56 @@ fn is_admitted_collection(collection: &CollectionInput) -> bool {
         })
 }
 
-#[allow(clippy::too_many_lines)]
-fn validate_provider_admission(
+struct ProviderAdmissionFacts {
+    instance_id: String,
+    source_admission_id: String,
+    config_digest: String,
+    helper_artifact_digest: String,
+    profile_semantic_id: String,
+    evaluator_artifact_digest: String,
+    admission_context_digest: String,
+    profile_id: String,
+    profile_version: String,
+    profile_digest: String,
+    protocol_version: String,
+    semantic_id: String,
+    contract_digest: String,
+    lock_digest: String,
+    execution_digest: String,
+    provider_matches_source: bool,
+}
+
+impl ProviderAdmissionFacts {
+    fn validate_intake(&self, intake: &ProviderIntakeInput) -> Result<(), StoreError> {
+        if intake.instance_id != self.instance_id
+            || intake.source_admission_id != self.source_admission_id
+            || intake.provider_config_digest.as_str() != self.config_digest
+            || intake.provider_artifact_digest.as_str() != self.helper_artifact_digest
+            || intake.profile_semantic_id.as_str() != self.profile_semantic_id
+            || intake.evaluator_artifact_digest.as_str() != self.evaluator_artifact_digest
+            || intake.admission_context_digest.as_str() != self.admission_context_digest
+            || intake.profile_id != self.profile_id
+            || intake.profile_version != self.profile_version
+            || intake.profile_digest != self.profile_digest
+            || intake.provider_protocol_identity != self.protocol_version
+            || intake.provider_semantic_id.as_str() != self.semantic_id
+            || !self.provider_matches_source
+            || self.contract_digest != intake.provider_admission_id
+            || self.lock_digest != intake.binding_digest
+            || self.execution_digest != intake.execution_identity_digest.as_str()
+        {
+            return Err(StoreError::Invariant(
+                "provider intake identity does not match NQ-owned admission facts".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_provider_admission_facts(
     connection: &Connection,
-    intake: &ProviderIntakeInput,
-    require_current: bool,
-) -> Result<(), StoreError> {
+    admission_id: &str,
+) -> Result<ProviderAdmissionFacts, StoreError> {
     let admission = connection
         .query_row(
             "SELECT admission.instance_id, admission.config_digest,
@@ -13194,7 +13677,7 @@ fn validate_provider_admission(
              JOIN admission_records AS admission
                ON admission.admission_id = provider.source_admission_id
              WHERE provider.provider_admission_id = ?1",
-            [&intake.provider_admission_id],
+            [admission_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -13223,61 +13706,63 @@ fn validate_provider_admission(
         .optional()?
         .ok_or_else(|| {
             StoreError::Invariant(format!(
-                "provider intake names missing admission {}",
-                intake.provider_admission_id
+                "provider intake names missing admission {admission_id}"
             ))
         })?;
     let conformance = CanonicalDocument::from_canonical_bytes(admission.10).map_err(|error| {
         StoreError::Integrity(format!(
-            "provider admission {} conformance is not canonical: {error}",
-            intake.provider_admission_id
+            "provider admission {admission_id} conformance is not canonical: {error}"
         ))
     })?;
     let expected_semantic = local_provider_semantic_id(&admission.9, &conformance)?.into_string();
     let contract = CanonicalDocument::from_canonical_bytes(admission.16).map_err(|error| {
         StoreError::Integrity(format!(
-            "provider admission {} contract is not canonical: {error}",
-            intake.provider_admission_id
+            "provider admission {admission_id} contract is not canonical: {error}"
         ))
     })?;
     let source_lock = CanonicalDocument::from_canonical_bytes(admission.18).map_err(|error| {
         StoreError::Integrity(format!(
-            "provider admission {} source lock is not canonical: {error}",
-            intake.provider_admission_id
+            "provider admission {admission_id} source lock is not canonical: {error}"
         ))
     })?;
     let source_execution =
         CanonicalDocument::from_canonical_bytes(admission.19).map_err(|error| {
             StoreError::Integrity(format!(
-                "provider admission {} source execution identity is not canonical: {error}",
-                intake.provider_admission_id
+                "provider admission {admission_id} source execution identity is not canonical: {error}"
             ))
         })?;
-    if intake.instance_id != admission.0
-        || intake.source_admission_id != admission.11
-        || intake.provider_config_digest.as_str() != admission.1
-        || intake.provider_artifact_digest.as_str() != admission.2
-        || intake.profile_semantic_id.as_str() != admission.3
-        || intake.evaluator_artifact_digest.as_str() != admission.4
-        || intake.admission_context_digest.as_str() != admission.5
-        || intake.profile_id != admission.6
-        || intake.profile_version != admission.7
-        || intake.profile_digest != admission.8
-        || intake.provider_protocol_identity != admission.9
-        || intake.provider_semantic_id.as_str() != expected_semantic
-        || admission.12 != expected_semantic
-        || admission.13 != admission.2
-        || admission.14 != admission.9
-        || admission.15 != admission.1
-        || contract.digest() != admission.17
-        || contract.digest() != intake.provider_admission_id
-        || source_lock.digest() != intake.binding_digest
-        || source_execution.digest() != intake.execution_identity_digest.as_str()
-    {
-        return Err(StoreError::Invariant(
-            "provider intake identity does not match NQ-owned admission facts".into(),
-        ));
-    }
+    let provider_matches_source = admission.12 == expected_semantic
+        && admission.13 == admission.2
+        && admission.14 == admission.9
+        && admission.15 == admission.1
+        && contract.digest() == admission.17;
+    Ok(ProviderAdmissionFacts {
+        instance_id: admission.0,
+        source_admission_id: admission.11,
+        config_digest: admission.1,
+        helper_artifact_digest: admission.2,
+        profile_semantic_id: admission.3,
+        evaluator_artifact_digest: admission.4,
+        admission_context_digest: admission.5,
+        profile_id: admission.6,
+        profile_version: admission.7,
+        profile_digest: admission.8,
+        protocol_version: admission.9,
+        semantic_id: expected_semantic,
+        contract_digest: contract.digest().to_owned(),
+        lock_digest: source_lock.digest().to_owned(),
+        execution_digest: source_execution.digest().to_owned(),
+        provider_matches_source,
+    })
+}
+
+fn validate_provider_admission(
+    connection: &Connection,
+    intake: &ProviderIntakeInput,
+    require_current: bool,
+) -> Result<(), StoreError> {
+    read_provider_admission_facts(connection, &intake.provider_admission_id)?
+        .validate_intake(intake)?;
     if require_current {
         let current: Option<(String, Option<String>, String)> = connection
             .query_row(
@@ -15253,7 +15738,15 @@ mod tests {
     fn retention_crash_child() {
         let path = std::env::var_os("NQ_RETENTION_CRASH_DATABASE").expect("explicit child database");
         let mut store = Store::open(PathBuf::from(path)).expect("child opens admitted fixture");
-        store.expire_ordinary_before("2100-01-01T00:00:00Z").expect("expiry reaches requested phase");
+        if std::env::var("NQ_RETENTION_CRASH_PHASE").unwrap().starts_with("after_lookup") {
+            store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(64),
+                |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                None::<fn(&Store, &ExpiryCandidates) -> Result<(), StoreError>>,
+            ).expect("indexed expiry reaches requested phase");
+        } else {
+            store.expire_ordinary_before("2100-01-01T00:00:00Z").expect("expiry reaches requested phase");
+        }
         panic!("requested abrupt-exit phase was not reached");
     }
 
@@ -15261,6 +15754,7 @@ mod tests {
     fn expiry_crash_restarts_preserve_old_or_new_state() {
         for (phase, code, committed) in [
             ("before_mutations", 71, false), ("inside_transaction", 72, false), ("after_commit", 73, true),
+            ("after_lookup_creation", 74, false), ("after_lookup_drop", 75, false),
         ] {
             let root = tempfile::tempdir().expect("owned crash fixture");
             let path = root.path().join("state.db");
@@ -15317,7 +15811,7 @@ mod tests {
     }
 
     /// A crash fixture whose writer handle recorded a validation watermark.
-    fn certified_crash_fixture(path: &Path) -> RetentionBoundary {
+    pub(super) fn certified_crash_fixture(path: &Path) -> RetentionBoundary {
         let mut store = Store::initialize_with_capacity(path, 604800,
             Some(16 * 1024 * 1024), Some(1024 * 1024), Some(1024 * 1024)).expect("small admitted file store");
         store
@@ -15344,6 +15838,449 @@ mod tests {
 
     fn sidecar(path: &Path) -> ValidationWatermark {
         serde_json::from_slice(&std::fs::read(history_scope::watermark_path(path)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn provider_history_reuses_admission_facts_without_reusing_intake_verdicts() {
+        let (mut store, profile) = configured_store();
+        let append = |store: &mut Store, index| {
+            let collection = retention_collection(store, &profile, &format!("proof-{index}"), TIME);
+            let intake_id = collection.intake.intake_id.clone();
+            commit_admitted_fixture(store, collection).unwrap();
+            intake_id
+        };
+        for index in 0..8 {
+            append(&mut store, index);
+        }
+        let frontier = HistoryFrontier::capture_bounds(&store.connection).unwrap();
+        for index in 8..15 {
+            append(&mut store, index);
+        }
+        let last = append(&mut store, 15);
+        let admissions: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(DISTINCT provider_admission_id) FROM provider_intake_attempts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(admissions, 1, "both passes encounter repeat admissions");
+        let measure = |scope| {
+            start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            validate_provider_intake_invariants(&store.connection, scope).unwrap();
+            stop_sql_work_count().unwrap()
+        };
+        let full_work = measure(Scope::FULL);
+        let tail_work = measure(Scope::after(&frontier));
+
+        // A later intake can name the same admission and carry different
+        // identity fields. Hits must still validate each intake independently.
+        store
+            .connection
+            .execute_batch("DROP TRIGGER immutable_provider_intake_attempts_update")
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE provider_intake_attempts SET binding_digest = ?1 WHERE intake_id = ?2",
+                params![digest("substituted binding"), last],
+            )
+            .unwrap();
+        let point = store.provider_intake(&last).unwrap_err().to_string();
+        assert!(
+            point.contains("provider intake identity does not match NQ-owned admission facts"),
+            "{point}",
+        );
+        for scope in [Scope::FULL, Scope::after(&frontier)] {
+            assert_eq!(
+                validate_provider_intake_invariants(&store.connection, scope)
+                    .unwrap_err()
+                    .to_string(),
+                point,
+            );
+        }
+        eprintln!("provider admission proof work: full {full_work}, tail {tail_work}");
+        assert!(
+            full_work <= 4510 && tail_work <= 3450,
+            "provider proof repeats admission SQL ({full_work} full, {tail_work} tail)",
+        );
+    }
+
+    #[test]
+    fn full_snapshot_reuses_provider_intake_proof_only_while_reading() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-intake.db");
+        certified_crash_fixture(&path);
+        let outside = Store::open_read_only(&path).unwrap();
+        let rows = outside.provider_intakes_bounded(10, None).unwrap();
+        assert_eq!(rows.len(), 3);
+        let prove_and_read = |store: &Store| {
+            start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            store.validate_provider_intake_history_invariants().unwrap();
+            for row in &rows {
+                assert_eq!(
+                    store.provider_intake(&row.intake_id).unwrap().as_ref(),
+                    Some(row),
+                );
+            }
+            stop_sql_work_count().unwrap()
+        };
+        let outside_work = prove_and_read(&outside);
+        start_sql_work_count();
+        outside.count_sql_work_on_this_handle();
+        for row in &rows {
+            assert_eq!(outside.retention_generation().unwrap(), 0);
+            assert_eq!(
+                outside
+                    .provider_intake_rows(1, Some(&row.intake_id), true)
+                    .unwrap(),
+                std::slice::from_ref(row),
+            );
+        }
+        let exact_reads = stop_sql_work_count().unwrap();
+        drop(outside);
+        let recovery_work = std::cell::Cell::new(0);
+        let result = Store::validate_full_snapshot(
+            &path,
+            "fixture-engine-rules",
+            |store| {
+                Ok::<_, StoreError>((prove_and_read(store), SemanticCertification::NotEstablished))
+            },
+            |store| {
+                recovery_work.set(prove_and_read(store));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(result.watermark.is_some());
+        assert_eq!(recovery_work.get(), outside_work);
+        eprintln!(
+            "provider-intake VM work: snapshot {}, separate read {outside_work}",
+            result.value,
+        );
+        assert_eq!(
+            result.value, exact_reads,
+            "the snapshot reopens each intake without repeating the Store-law pass",
+        );
+    }
+
+    #[test]
+    fn full_snapshot_validation_certifies_a_stable_store() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-stable.db");
+        certified_crash_fixture(&path);
+        let prior = sidecar(&path);
+        let result = Store::validate_full_snapshot(
+            &path,
+            "fixture-engine-rules",
+            |store| {
+                assert_eq!(store.prior_certification(), "compared");
+                Ok::<_, StoreError>(((), SemanticCertification::NotEstablished))
+            },
+            |_| Ok(true),
+        ).unwrap();
+        let written = result.watermark.expect("an unchanged sole-genesis store records");
+        assert_eq!(written.frontier, prior.frontier);
+        assert_eq!(sidecar(&path).commitment_digest, written.commitment_digest);
+        assert_eq!(result.prior_certification, "compared");
+    }
+
+    #[test]
+    fn full_snapshot_validation_allows_a_writer_and_does_not_publish_a_stale_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-writer.db");
+        certified_crash_fixture(&path);
+        let prior_bytes = std::fs::read(watermark_path(&path)).unwrap();
+        let result = Store::validate_full_snapshot(
+            &path,
+            "fixture-engine-rules",
+            |store| {
+                let before: i64 = store.connection.query_row(
+                    "SELECT COUNT(*) FROM status_events", [], |row| row.get(0))?;
+                let writer_path = path.clone();
+                std::thread::spawn(move || {
+                    let mut writer = Store::open(&writer_path)?;
+                    writer.record_status(&StatusEventInput {
+                        status_event_id: "during-full-validation".into(),
+                        component_kind: "daemon".into(), component_id: "fixture".into(),
+                        state: "healthy".into(), code: "observed".into(),
+                        detail: document(json!({})), observed_at: TIME.into(),
+                    })?;
+                    let error = writer.checkpoint_wal()
+                        .expect_err("the pinned snapshot retains the existing WAL checkpoint bound");
+                    assert!(error.is_refusal(), "{error}");
+                    Ok::<_, StoreError>(())
+                }).join().unwrap().expect("a normal writer completes while validation is paused");
+                let after: i64 = store.connection.query_row(
+                    "SELECT COUNT(*) FROM status_events", [], |row| row.get(0))?;
+                assert_eq!(before, after, "all reads stay on the original snapshot");
+                Ok::<_, StoreError>((before, SemanticCertification::NotEstablished))
+            },
+            |_| Ok(true),
+        ).unwrap();
+        assert!(result.watermark.is_none(), "a concurrent commit invalidates publication");
+        assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), prior_bytes);
+        let current = Store::open(&path).unwrap();
+        let now: i64 = current.connection.query_row(
+            "SELECT COUNT(*) FROM status_events", [], |row| row.get(0)).unwrap();
+        assert_eq!(now, result.value + 1);
+    }
+
+    #[test]
+    fn changed_full_snapshot_declines_without_writer_admission_and_still_refuses_foreign_sidecars() {
+        for foreign in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("changed-full-snapshot.db");
+            certified_crash_fixture(&path);
+            let original = std::fs::read(watermark_path(&path)).unwrap();
+            let held = std::cell::RefCell::new(None);
+            let result = Store::validate_full_snapshot(
+                &path, "fixture-engine-rules",
+                |_| {
+                    let mut writer = Store::open(&path)?;
+                    writer.record_status(&StatusEventInput {
+                        status_event_id: "invalidate-full-proof".into(),
+                        component_kind: "daemon".into(), component_id: "fixture".into(),
+                        state: "healthy".into(), code: "observed".into(),
+                        detail: document(json!({})), observed_at: TIME.into(),
+                    })?;
+                    Ok::<_, StoreError>(((), SemanticCertification::NotEstablished))
+                },
+                |_| {
+                    *held.borrow_mut() = Some(capacity::operation_guard(&path)?);
+                    if foreign {
+                        let mut sidecar = sidecar(&path);
+                        sidecar.genesis_id = "different-genesis".into();
+                        sidecar.commitment_digest = sidecar.computed_commitment();
+                        std::fs::write(watermark_path(&path), serde_json::to_vec(&sidecar).unwrap())?;
+                    }
+                    Ok(true)
+                },
+            );
+            if foreign {
+                let error = result.err().expect("foreign sidecars still refuse on the changed-state path");
+                assert!(error.to_string().contains("does not belong to this database"), "{error}");
+                assert_eq!(sidecar(&path).genesis_id, "different-genesis");
+            } else {
+                let full = result.ok().expect("a known-invalidated proof needs no writer admission");
+                assert!(full.watermark.is_none());
+                assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), original);
+            }
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn full_snapshot_stable_proof_keeps_contention_refusal_and_incomplete_recovery_needs_no_guard() {
+        for recovered in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("stable-full-snapshot.db");
+            certified_crash_fixture(&path);
+            let original = std::fs::read(watermark_path(&path)).unwrap();
+            let held = std::cell::RefCell::new(None);
+            let result = Store::validate_full_snapshot(
+                &path, "fixture-engine-rules",
+                |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+                |_| {
+                    *held.borrow_mut() = Some(capacity::operation_guard(&path)?);
+                    Ok(recovered)
+                },
+            );
+            if recovered {
+                let error = result.err().expect("an otherwise valid proof still needs writer admission");
+                assert!(error.to_string().contains("concurrent writer owns operation guard"), "{error}");
+            } else {
+                let full = result.ok().expect("incomplete recovery rules out publication before writer admission");
+                assert!(full.watermark.is_none());
+            }
+            assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), original);
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn full_snapshot_validation_does_not_certify_recovery_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-recovery.db");
+        certified_crash_fixture(&path);
+        let prior = std::fs::read(watermark_path(&path)).unwrap();
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+            |store| {
+                store.connection.execute(
+                    "INSERT INTO status_events (status_event_id, component_kind,
+                     component_id, state, code, detail_json, observed_at)
+                     VALUES ('recovered', 'daemon', 'fixture', 'healthy', 'observed', X'7B7D', ?1)",
+                    [TIME],
+                )?;
+                store.connection.execute(
+                    "INSERT INTO status_current (component_kind, component_id, latest_status_event_id)
+                     VALUES ('daemon', 'fixture', 'recovered')
+                     ON CONFLICT(component_kind, component_id)
+                     DO UPDATE SET latest_status_event_id=excluded.latest_status_event_id", [],
+                )?;
+                Ok(true)
+            },
+        ).unwrap();
+        assert!(result.watermark.is_none());
+        assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), prior);
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+            |_| Ok(true),
+        ).unwrap();
+        assert!(result.watermark.is_some(), "the next stable pass includes recovery");
+    }
+
+    #[test]
+    fn full_snapshot_validation_is_query_only_and_releases_on_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-error.db");
+        certified_crash_fixture(&path);
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |store| {
+                let error = store.connection.execute("DELETE FROM status_events", [])
+                    .expect_err("validation cannot write");
+                assert!(error.to_string().contains("readonly"), "{error}");
+                Err::<((), SemanticCertification), _>(StoreError::Invariant("fixture read failure".into()))
+            },
+            |_| panic!("recovery does not run after failed validation"),
+        );
+        assert!(result.err().unwrap().to_string().contains("fixture read failure"));
+        let mut writer = Store::open(&path).unwrap();
+        writer.record_status(&StatusEventInput {
+            status_event_id: "after-error".into(), component_kind: "daemon".into(),
+            component_id: "fixture".into(), state: "healthy".into(), code: "observed".into(),
+            detail: document(json!({})), observed_at: TIME.into(),
+        }).expect("reader and guard released after error");
+    }
+
+    #[test]
+    fn full_snapshot_validation_keeps_retention_and_certification_in_one_view() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-expiry.db");
+        let original = certified_crash_fixture(&path);
+        let carried = std::cell::RefCell::new(Vec::new());
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |store| {
+                let mut writer = Store::open(&path)?;
+                let expired = writer.expire_ordinary_before("2100-01-01T00:00:00Z")?;
+                assert!(expired.deleted_rows > 0);
+                assert!(expired.boundary.generation > original.generation);
+                *carried.borrow_mut() = std::fs::read(watermark_path(&path))?;
+                assert_eq!(store.retention_boundary()?.generation, original.generation);
+                Ok::<_, StoreError>(((), SemanticCertification::NotEstablished))
+            },
+            |_| Ok(true),
+        ).unwrap();
+        assert_eq!(result.retention.generation, original.generation);
+        assert!(result.watermark.is_none());
+        assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), *carried.borrow());
+    }
+
+    #[test]
+    fn full_snapshot_validation_refuses_foreign_sidecar_at_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-foreign.db");
+        certified_crash_fixture(&path);
+        let mut foreign = sidecar(&path);
+        foreign.genesis_id = "different-genesis".into();
+        foreign.commitment_digest = foreign.computed_commitment();
+        let bytes = serde_json::to_vec(&foreign).unwrap();
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+            |_| { std::fs::write(watermark_path(&path), &bytes)?; Ok(true) },
+        );
+        let error = result.err().unwrap();
+        assert!(error.to_string().contains("does not belong to this database"), "{error}");
+        assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn full_snapshot_validation_refuses_path_replacement_before_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-before-recovery.db");
+        certified_crash_fixture(&path);
+        let recovery_called = std::cell::Cell::new(false);
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| {
+                let moved = path.with_extension("original");
+                std::fs::rename(&path, &moved)?;
+                std::fs::copy(&moved, &path)?;
+                Ok::<_, StoreError>(((), SemanticCertification::NotEstablished))
+            },
+            |_| { recovery_called.set(true); Ok(true) },
+        );
+        assert!(result.err().unwrap().to_string().contains("database path changed"));
+        assert!(!recovery_called.get(), "replacement refuses before writable recovery");
+    }
+
+    #[test]
+    fn full_snapshot_validation_refuses_replaced_database_at_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-replaced.db");
+        certified_crash_fixture(&path);
+        let prior = std::fs::read(watermark_path(&path)).unwrap();
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+            |_| {
+                let moved = path.with_extension("original");
+                std::fs::rename(&path, &moved)?;
+                std::fs::copy(&moved, &path)?;
+                Ok(true)
+            },
+        );
+        assert!(result.err().unwrap().to_string().contains("database path changed"));
+        assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), prior);
+    }
+
+    #[test]
+    fn full_snapshot_validation_recomputes_prior_chains() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-prior.db");
+        certified_crash_fixture(&path);
+        let mut forged = sidecar(&path);
+        forged.frontier.tables.get_mut("watcher_runs").unwrap().accumulator = "0".repeat(64);
+        forged.commitment_digest = forged.computed_commitment();
+        let bytes = serde_json::to_vec(&forged).unwrap();
+        std::fs::write(watermark_path(&path), &bytes).unwrap();
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+            |_| panic!("recovery does not run after chain refusal"),
+        );
+        let error = result.err().expect("full chains must compare with prior");
+        assert!(error.to_string().contains("changed at or below the frontier"), "{error}");
+        assert_eq!(std::fs::read(watermark_path(&path)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn full_snapshot_validation_preserves_non_wal_refusal_order() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-non-wal.db");
+        certified_crash_fixture(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        connection.pragma_update(None, "application_id", 0).unwrap();
+        drop(connection);
+        let result = Store::validate_full_snapshot(
+            &path, "fixture-engine-rules",
+            |_| Ok::<_, StoreError>(((), SemanticCertification::NotEstablished)),
+            |_| Ok(true),
+        );
+        assert!(matches!(result, Err(StoreError::ApplicationIdMismatch { .. })));
+        let connection = Connection::open(&path).unwrap();
+        let journal: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(journal, "delete", "a refused store is not converted");
     }
 
     #[test]
@@ -15464,7 +16401,7 @@ mod tests {
                     "2026-07-17T00:00:00Z",
                     "fixture-engine-rules",
                     None,
-                    |_| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                    |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
                     None::<fn(&Store, &ExpiryCandidates) -> Result<(), StoreError>>,
                 )
                 .unwrap();
@@ -15579,6 +16516,329 @@ mod tests {
             .expect("the older handle still holds its own certification");
         assert!(own.frontier.evaluation_sequence < shared.frontier.evaluation_sequence);
         assert_eq!(sidecar(&path), shared, "the shared sidecar was not moved backwards");
+    }
+
+    #[test]
+    fn expired_citation_lookup_is_bounded_by_current_references() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        fn probe(sql: &str, reports: usize, history: usize, mode: u8) -> (Vec<Vec<rusqlite::types::Value>>, usize) {
+            let c = Connection::open_in_memory().unwrap();
+            // Isolated query fixture with the production lookup keys/indexes;
+            // not an admitted Store or a historical validation verdict.
+            c.execute_batch("CREATE TABLE admitted_reports(report_sequence INTEGER PRIMARY KEY,report_id TEXT UNIQUE,instance_id TEXT,profile_id TEXT,profile_version TEXT,profile_digest TEXT,observed_at TEXT,received_at TEXT,report_status TEXT,canonical_json BLOB,semantic_digest TEXT,source_expired INTEGER,UNIQUE(report_id,semantic_digest)); CREATE INDEX admitted_reports_by_instance ON admitted_reports(instance_id,report_sequence); CREATE INDEX admitted_reports_by_semantic_digest ON admitted_reports(semantic_digest); CREATE TABLE finding_current(finding_id TEXT PRIMARY KEY,latest_event_id TEXT UNIQUE); CREATE TABLE finding_evidence(event_id TEXT,ordinal INTEGER,report_id TEXT,report_semantic_digest TEXT,PRIMARY KEY(event_id,ordinal)); CREATE INDEX finding_evidence_by_report ON finding_evidence(report_id);").unwrap();
+            for n in (0..reports+5).rev() {
+                c.execute("INSERT INTO admitted_reports VALUES(?1,?2,?3,'profile','1','digest','observed','received','complete',X'7B7D','semantic',?4)",params![n as i64+1,format!("r{n}"),if n==2 {"other"} else {"wanted"},if n<4 {1} else {0}]).unwrap();
+            }
+            for n in 0..history {
+                // Repeated old events all cite the same compact identity.
+                c.execute("INSERT INTO finding_evidence VALUES(?1,0,'r0','semantic')",[format!("old-{n}")]).unwrap();
+            }
+            if mode!=2 { c.execute_batch("INSERT INTO finding_current VALUES('f','now');").unwrap(); }
+            if mode==0 {
+                c.execute_batch("INSERT INTO finding_evidence VALUES('now',0,'r1','semantic'),('now',1,'r0','semantic'),('now',2,'r0','semantic'),('now',3,'r2','semantic'),('now',4,'r3','wrong-digest'),('now',5,'r4','semantic');").unwrap();
+            } else {
+                // Current findings exist in mode1 but no current compact
+                // citation matches. Mode2 has no current findings at all.
+                c.execute_batch("INSERT INTO finding_evidence VALUES('now',0,'r2','semantic'),('now',1,'r4','semantic');").unwrap();
+            }
+            let work=Arc::new(AtomicUsize::new(0));let observed=work.clone();c.progress_handler(100,Some(move || {observed.fetch_add(1,Ordering::Relaxed);false}));
+            let rows=c.prepare(sql).unwrap().query_map(["wanted"],|r|(0..11).map(|col|r.get(col)).collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            (rows,work.load(Ordering::Relaxed))
+        }
+        let legacy=EXPIRED_CITATIONS_SQL.replace("CROSS JOIN", "JOIN");
+        for mode in 0..3 {
+            let (small,small_work)=probe(EXPIRED_CITATIONS_SQL,32,32,mode);
+            let (reports,reports_work)=probe(EXPIRED_CITATIONS_SQL,4096,32,mode);
+            let (citations,citations_work)=probe(EXPIRED_CITATIONS_SQL,32,4096,mode);
+            let (old_rows,old_work)=probe(&legacy,4096,4096,mode);
+            assert_eq!(reports,small);assert_eq!(citations,small);assert_eq!(old_rows,small,"complete rows preserve all legacy predicates");
+            if mode==0 {
+                assert_eq!(small.len(),2);
+                assert_eq!(small[0][1],rusqlite::types::Value::Text("r0".into()));
+                assert_eq!(small[1][1],rusqlite::types::Value::Text("r1".into()));
+                assert!(old_work>small_work*10+10,"negative control must exercise history fanout");
+            } else { assert!(small.is_empty()); }
+            println!("expired citation mode={mode} small={small_work} reports={reports_work} citations={citations_work} legacy={old_work}");
+            assert!(reports_work<=small_work*2+4 && citations_work<=small_work*2+4,"current-reference lookup rescans history");
+        }
+    }
+
+    #[test]
+    fn expiry_lookup_noop_rolls_back_the_early_index() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lookup-noop.db");
+        let before = certified_crash_fixture(&path);
+        let mut store = Store::open(&path).unwrap();
+        let fingerprint = schema_fingerprint(&store.connection).unwrap();
+        let result = store.expire_ordinary_before_promoting(
+            "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(0),
+            |_,_,_| Ok::<_,StoreError>(SemanticCertification::NotEstablished),
+            Some(|_: &Store,_: &ExpiryCandidates| -> Result<(),StoreError> { panic!("no-op plan has no candidate callback") }),
+        ).unwrap();
+        assert_eq!(result.deleted_rows,0);
+        assert_eq!(result.boundary,before);
+        assert!(store.connection.is_autocommit());
+        assert_eq!(schema_fingerprint(&store.connection).unwrap(),fingerprint);
+        store.validate().unwrap();
+    }
+
+    #[test]
+    fn expiry_lookup_capacity_failure_retries_scalar_with_identical_proof() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lookup-capacity.db");
+        certified_crash_fixture(&path);
+        let mut store = Store::open(&path).unwrap();
+        let fingerprint = schema_fingerprint(&store.connection).unwrap();
+        let indexes = Arc::new(AtomicUsize::new(0));
+        let observed = indexes.clone();
+        store.connection.authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::CreateIndex { index_name: "expiry_evaluation_runs_trigger_lookup", .. }) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }));
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(("before_lookup_creation", Box::new(|connection| {
+            let pages: i64 = connection.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let free: i64 = connection.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            assert_eq!(free, 0, "fixture leaves no free index pages");
+            connection.pragma_update(None, "max_page_count", pages)?;
+            Ok(())
+        }))));
+        let mut validations = 0;
+        let result = store.expire_ordinary_before_promoting(
+            "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(64),
+            |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+            Some(|snapshot: &Store, _: &ExpiryCandidates| {
+                validations += 1;
+                let lookup: i64 = snapshot.connection.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name='expiry_evaluation_runs_trigger_lookup'", [], |r|r.get(0))?;
+                assert_eq!(lookup, 0, "allocation failed before candidate validation; only the scalar retry calls it");
+                Ok::<_, StoreError>(())
+            }),
+        ).expect("scalar retry after real index allocation exhaustion");
+        assert_eq!(indexes.load(Ordering::SeqCst), 1, "indexed attempt precedes scalar fallback");
+        assert_eq!(validations, 1, "same proven candidates validated once");
+        assert!(result.deleted_rows > 0);
+        assert_eq!(schema_fingerprint(&store.connection).unwrap(), fingerprint);
+        assert!(store.connection.is_autocommit());
+        store.validate().unwrap();
+        drop(store);
+        Store::open_validating_fully(&path).unwrap().validate().unwrap();
+    }
+
+    #[test]
+    fn expiry_lookup_preserves_readers_and_candidate_refusal() {
+        for reject in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("lookup-reader.db");
+            let old_boundary = certified_crash_fixture(&path);
+            let mut store = Store::open(&path).unwrap();
+            let fingerprint = schema_fingerprint(&store.connection).unwrap();
+            let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let mut statement = reader.prepare("SELECT COUNT(*) FROM watcher_runs").unwrap();
+            let old_runs: i64 = statement.query_row([], |r| r.get(0)).unwrap();
+            let result = store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(64),
+                |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                Some(|_: &Store, _: &ExpiryCandidates| {
+                    if reject { Err(StoreError::Integrity("candidate negative control".into())) }
+                    else { Ok(()) }
+                }),
+            );
+            if reject {
+                assert!(matches!(result, Err(StoreError::Integrity(ref message)) if message == "candidate negative control"));
+                assert_eq!(store.retention_boundary().unwrap(), old_boundary);
+            } else {
+                assert!(result.unwrap().deleted_rows > 0);
+            }
+            assert_eq!(schema_fingerprint(&store.connection).unwrap(), fingerprint);
+            assert_eq!(statement.query_row([], |r| r.get::<_, i64>(0)).unwrap(), old_runs);
+            assert_eq!(schema_fingerprint(&reader).unwrap(), fingerprint);
+            reader.execute_batch("ROLLBACK").unwrap();
+            let current_runs: i64 = statement.query_row([], |r| r.get(0)).unwrap();
+            assert_eq!(current_runs == old_runs, reject);
+            store.validate().unwrap();
+            drop(store);
+            Store::open_validating_fully(&path).unwrap().validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn expiry_lookup_retry_preserves_rollback_and_commit_boundary() {
+        for (phase, contention) in [("after_mutation", false), ("after_mutation", true), ("commit_boundary", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("lookup-fault.db");
+            let old = certified_crash_fixture(&path);
+            let baseline_path = root.path().join("scalar.db");
+            certified_crash_fixture(&baseline_path);
+            let mut baseline = Store::open(&baseline_path).unwrap();
+            let expected = baseline.expire_ordinary_before("2100-01-01T00:00:00Z").unwrap();
+            let mut store = Store::open(&path).unwrap();
+            let fingerprint = schema_fingerprint(&store.connection).unwrap();
+            retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some((phase, Box::new(move |connection| {
+                assert!(!connection.is_autocommit());
+                let enabled: i64 = connection.query_row("SELECT delete_enabled FROM retention_state", [], |r| r.get(0))?;
+                assert_eq!(enabled, if phase == "after_mutation" { 1 } else { 0 });
+                if contention { Err(StoreError::Refused(Refusal::Contention("injected held-WAL exhaustion".into()))) }
+                else { Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None))) }
+            }))));
+            let mut validations = 0;
+            let result = store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(64),
+                |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                Some(|_: &Store, _: &ExpiryCandidates| { validations += 1; Ok::<_, StoreError>(()) }),
+            );
+            assert_eq!(validations, 1);
+            if phase == "commit_boundary" {
+                assert!(matches!(result, Err(StoreError::Sqlite(_))), "commit-boundary failure must not retry");
+                assert_eq!(store.retention_boundary().unwrap(), old);
+            } else {
+                assert_eq!(result.unwrap(), expected);
+                assert_eq!(admitted_report_count(&store), admitted_report_count(&baseline));
+                assert_eq!(store.latest_evaluation_sequence().unwrap(), baseline.latest_evaluation_sequence().unwrap());
+            }
+            assert!(retention::EXPIRY_TEST_HOOK.with(|slot| slot.borrow().is_none()));
+            assert!(store.connection.is_autocommit());
+            assert_eq!(schema_fingerprint(&store.connection).unwrap(), fingerprint);
+            store.validate().unwrap();
+            drop(store);
+            Store::open_validating_fully(&path).unwrap().validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn expiry_fences_writers_at_the_validation_snapshot() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        use std::sync::Mutex;
+
+        for (before_snapshot, advance_boundary) in [(false, false), (true, false), (true, true)] {
+            let root = tempdir().unwrap();
+            let path = root.path().join("expiry-snapshot-version.db");
+            let old = certified_crash_fixture(&path);
+            let mut store = Store::open(&path).unwrap();
+            let writer = Store::open(&path).unwrap();
+            let append = move |writer: &mut Store| -> Result<(), StoreError> {
+                writer.record_status(&StatusEventInput {
+                    status_event_id: "expiry-snapshot-writer".into(),
+                    component_kind: "daemon".into(),
+                    component_id: "fixture".into(),
+                    state: "healthy".into(),
+                    code: "observed".into(),
+                    detail: document(json!({})),
+                    observed_at: TIME.into(),
+                })?;
+                if advance_boundary {
+                    writer.expire_ordinary_before("2100-01-01T00:00:00Z")?;
+                }
+                Ok(())
+            };
+            let mut during_writer = Some(writer);
+            if before_snapshot {
+                let before_writer = Mutex::new(during_writer.take());
+                store.connection.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Begin
+                        }
+                    ) && let Some(mut writer) = before_writer.lock().unwrap().take()
+                    {
+                        append(&mut writer).unwrap();
+                    }
+                    Authorization::Allow
+                }));
+            }
+
+            let has_commit = |store: &Store| -> bool {
+                store.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM status_events WHERE status_event_id = 'expiry-snapshot-writer')",
+                    [],
+                    |row| row.get(0),
+                ).unwrap()
+            };
+            let mut validated = false;
+            let result = store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z",
+                "fixture-engine-rules",
+                Some(64),
+                |snapshot, _, _| {
+                    validated = true;
+                    if let Some(mut writer) = during_writer {
+                        append(&mut writer)?;
+                    }
+                    assert_eq!(has_commit(snapshot), before_snapshot);
+                    Ok::<_, StoreError>(SemanticCertification::NotEstablished)
+                },
+                None::<fn(&Store, &ExpiryCandidates) -> Result<(), StoreError>>,
+            );
+            assert!(has_commit(&store));
+            assert_eq!(validated, !advance_boundary);
+            if before_snapshot && !advance_boundary {
+                let expired = result.expect("the validated snapshot included the commit");
+                assert!(expired.deleted_rows > 0);
+                assert!(expired.boundary.generation > old.generation);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StoreError::Refused(Refusal::HistoryChanged("during")))
+                ));
+                let boundary = store.retention_boundary().unwrap();
+                if advance_boundary {
+                    assert_eq!(boundary.generation, old.generation + 1);
+                } else {
+                    assert_eq!(boundary, old);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_lookup_retry_refuses_concurrent_commit() {
+        for early in [true,false] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("lookup-concurrent.db");
+            let old = certified_crash_fixture(&path);
+            let mut store = Store::open(&path).unwrap();
+            let fingerprint = schema_fingerprint(&store.connection).unwrap();
+            let foreign_path = path.clone();
+            let phase = if early { "before_lookup_creation" } else { "after_mutation" };
+            retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some((phase, Box::new(move |connection| {
+                retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(("before_scalar_retry", Box::new(move |connection| {
+                    assert!(connection.is_autocommit());
+                    let mut other = Store::open(&foreign_path)?;
+                    other.record_status(&StatusEventInput {
+                        status_event_id: "between-expiry-attempts".into(), component_kind: "daemon".into(),
+                        component_id: "fixture".into(), state: "healthy".into(), code: "observed".into(),
+                        detail: document(json!({})), observed_at: TIME.into(),
+                    })?;
+                    Ok(())
+                }))));
+                if early {
+                    let pages: i64 = connection.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+                    connection.pragma_update(None, "max_page_count", pages)?;
+                    Ok(())
+                } else {
+                    Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),None)))
+                }
+            }))));
+            let mut validations = 0;
+            let result = store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(64),
+                |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                Some(|_: &Store, _: &ExpiryCandidates| { validations += 1; Ok::<_, StoreError>(()) }),
+            );
+            assert!(matches!(result, Err(StoreError::Refused(Refusal::HistoryChanged("after")))));
+            assert_eq!(validations, if early {0} else {1}, "pending and already successful candidate validation both require the original proof");
+            assert_eq!(store.retention_boundary().unwrap(), old);
+            let foreign: i64 = store.connection.query_row("SELECT COUNT(*) FROM status_events WHERE status_event_id='between-expiry-attempts'", [], |r| r.get(0)).unwrap();
+            assert_eq!(foreign, 1);
+            assert!(retention::EXPIRY_TEST_HOOK.with(|slot| slot.borrow().is_none()));
+            assert!(store.connection.is_autocommit());
+            assert_eq!(schema_fingerprint(&store.connection).unwrap(), fingerprint);
+            store.validate().unwrap();
+        }
     }
 
     /// An expiry by a handle that verified the watermark at open carries it
@@ -20817,6 +22077,52 @@ mod tests {
             .commit_non_success_collection_with_artifact(&collection, &result, Some(&artifact))
             .expect("equivalent exact-second completion spellings commit");
         store.validate().expect("exact-second artifact validates");
+    }
+
+    #[test]
+    fn full_run_only_origin_validation_scans_trigger_history_once() {
+        let (mut store, profile) = configured_store();
+        for index in 0..32 {
+            let suffix = format!("evaluated-{index}");
+            commit_ordinary_evaluated_for_crash(&mut store, &profile, &suffix);
+        }
+        let mut last = None;
+        for index in 0..32 {
+            let suffix = format!("run-only-{index}");
+            let collection = rejected_fixture_collection(&mut store, "fixture-a", &suffix, &profile);
+            let result = non_success_status(&collection.run.run_id, "fixture-a", &suffix);
+            let artifact = run_only_diagnostic_artifact(&collection, &suffix);
+            store
+                .commit_non_success_collection_with_artifact(&collection, &result, Some(&artifact))
+                .unwrap();
+            last = Some((collection.run.run_id, artifact.artifact_id));
+        }
+
+        start_sql_work_count();
+        store.count_sql_work_on_this_handle();
+        validate_local_diagnostic_artifact_origin_modes(&store.connection, Scope::FULL).unwrap();
+        let work = stop_sql_work_count().unwrap();
+
+        let (run_id, artifact_id) = last.unwrap();
+        store
+            .connection
+            .execute_batch("DROP TRIGGER immutable_evaluation_runs_update")
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE evaluation_runs SET trigger_run_id = ?1 WHERE evaluation_id = ?2",
+                params![run_id, "evaluation-evaluated-31"],
+            )
+            .unwrap();
+        assert!(matches!(
+            validate_local_diagnostic_artifact_origin_modes(&store.connection, Scope::FULL),
+            Err(StoreError::Integrity(message))
+                if message == format!("run-only diagnostic artifact {artifact_id} is not bound to one canonical non-success run")
+        ));
+
+        eprintln!("full run-only origin validation: {work} SQLite VM steps");
+        assert!(work < 3000, "repeated evaluation scans: {work} SQLite VM steps");
     }
 
     #[test]

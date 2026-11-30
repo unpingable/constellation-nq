@@ -35,6 +35,32 @@ but unresolved acquisition also refuses; changing the ID is not recovery of
 that acquisition. Inspect the retained run/intake and reconcile the original
 producer before deciding whether a genuinely new observation is appropriate.
 
+The artifact and the `provider_intake_completed` record are written by two
+transactions. An acquisition interrupted between them (killed, or its
+completion write refused) leaves a fence holding only
+`provider_invocation_started` beside a committed artifact. That outcome is
+known: the completion event carries only the acquisition and the artifact
+identity, and both are retained. Validation therefore accepts a started fence
+whose run has a committed local artifact and whose exact intake/run link is
+retained, so `qualify`, `export`, `inspect`, and replay of that acquisition
+work, read-only included. The next writable engine open (`acquire-next-local`,
+`replay-local-successor`, `collect`, or `nqd`) and `nq admin validate --full`
+each record the missing completion, before recording any validation
+watermark, through the ordinary idempotent completion write and print
+`nq: warning: local successor acquisition ... committed artifact ... but its
+completion was not recorded; recorded provider_intake_completed from the
+committed artifact`. The recorded event is byte-identical to the one the
+interrupted acquisition would have written; only its `occurred_at` is the
+recovery time. If that write is refused, the open still succeeds, warns, and
+leaves the validation watermark in place (full validation likewise warns and
+records no watermark), so no watermark ever covers an unrecorded completion
+and the next writable open or full validation finds the fence again and
+retries. Nothing is printed when the acquisition's own completion landed
+first. Rollover
+and archive classify phases alone and keep refusing such a fence until the
+completion is recorded. A started fence with no committed artifact for its run
+remains an unknown outcome and refuses exactly as before.
+
 For this profile, evaluation selects exactly the newly admitted report. Prior
 matching history remains retained for finding and watermark continuity, but
 is excluded from this single-report detector invocation. Other ordinary
@@ -55,6 +81,30 @@ legitimate reliance. Replaying a completed observation does not make it current.
 Use the artifact's actual timestamps and the consuming contract's currentness
 policy. Missing, pending, unknown or contradictory history is not success.
 Neither collection nor replay grants downstream authorization or continuation.
+
+A fence that holds only `provider_invocation_started` while no retained row
+names its run or intake was interrupted between the fence transaction and the
+intake transaction (a refused write under contention, a timeout kill). The
+provider's capture was never retained, and an existing acquisition never
+re-invokes the provider, so no completion can follow once the dispatching
+process is gone. `replay-local-successor` and `acquire-next-local` refuse it
+with a message that says so (conditionally: on a live store the dispatching
+process may still be running). Rollover inspection of a sealed, checkpointed
+snapshot reports it as `abandoned_before_intake`, settled history rather than
+pending work (see [Rollover](ROLLOVER.md)).
+
+A fence whose run committed a non-success outcome without a diagnostic
+artifact (an ordinary collection path, or history from before non-success
+diagnostics were committed as artifacts) is finished with a recorded failure.
+Retained history settles it only when the evidence agrees: the fence's exact
+intake/run link, a run belonging to the fence's watcher, exactly one status
+row for it (an instance status whose state and code match the run's
+acquisition outcome, with a retained refusal for a rejected response), and no
+artifact for the run.
+`replay-local-successor` and `acquire-next-local` refuse it with a message
+naming the run, the recorded outcome and the status event; rollover reports it
+as `failed_recorded`. The failure and its provenance stay as retained, and
+contradictory evidence remains outcome-unknown and refuses.
 
 ## Compatibility and qualification
 

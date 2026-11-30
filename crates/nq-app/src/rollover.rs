@@ -9,10 +9,12 @@
 //! delete anything.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use nq_core::engine::{LocalSuccessorTerminalState, classify_local_successor_terminal_state};
 use nq_protocol::Sha256Digest;
 use nq_store::{CanonicalDocument, Store};
 use serde::Serialize;
@@ -145,6 +147,18 @@ struct LocalSuccessorAcquisitionIdentity {
     run_id: String,
     intake_id: String,
     phases: Vec<String>,
+    /// `completed`, `completed_unrecorded` (artifact committed, completion
+    /// event never written: a writable open records it),
+    /// `abandoned_before_intake` (fence only, and no retained row names its
+    /// run or intake: the provider's capture was never retained and an
+    /// existing acquisition never re-invokes the provider, so nothing depends
+    /// on it and nothing can complete it), or `failed_recorded` (the run
+    /// committed a non-success outcome with its one agreeing terminal status
+    /// and no diagnostic artifact: a finished collection whose failure stays
+    /// as retained). Sound only for the sealed, checkpointed snapshot the
+    /// inspector requires. Any other fence, contradictory evidence included,
+    /// is `pending_or_unknown` and also a refusal.
+    state: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -177,6 +191,7 @@ pub(crate) fn inspect_rollover(
     let inspected = DateTime::parse_from_rfc3339(inspected_at)
         .context("inspected_at must be an explicit RFC3339 timestamp")?
         .with_timezone(&Utc);
+    require_no_unapplied_wal(database_path)?;
     let store = Store::open_immutable(database_path)
         .context("open operator-selected rollover snapshot immutable")?;
     let mut report = inspect_store(&store, inspected, inspected_at.to_owned())?;
@@ -186,6 +201,30 @@ pub(crate) fn inspect_rollover(
         archive_verification_claimed: false,
     };
     Ok(report)
+}
+
+/// An immutable open ignores the write-ahead log, so a database copied with
+/// frames still in its `-wal` file would read as an older, partial state in
+/// which a committed acquisition can look abandoned. A sealed archive is
+/// checkpointed and has no such file; anything else is refused here.
+fn require_no_unapplied_wal(database_path: &Path) -> Result<()> {
+    // The immutable open canonicalizes too; a symlinked database must not
+    // hide the write-ahead log that sits beside its target.
+    let database_path = fs::canonicalize(database_path)
+        .context("canonicalize operator-selected rollover snapshot")?;
+    let mut wal = database_path.as_os_str().to_owned();
+    wal.push("-wal");
+    match fs::metadata(&wal) {
+        Ok(metadata) if metadata.len() > 0 => bail!(
+            "rollover snapshot has an unapplied write-ahead log ({} bytes at {}); an immutable \
+             read would see a partial state, so checkpoint the source before sealing it",
+            metadata.len(),
+            Path::new(&wal).display()
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect rollover snapshot write-ahead log"),
+    }
 }
 
 fn inspect_store(
@@ -643,13 +682,26 @@ fn scan_local_successor_acquisitions(
             after = Some(row.acquisition_id.clone());
             validate_local_successor_intent(&row)?;
             let phases = store.local_successor_acquisition_phases(&row.acquisition_id)?;
-            if !local_successor_phases_are_terminal(&phases) {
-                refusals.push(RolloverRefusal {
-                    kind: "local_successor_acquisition",
-                    identity: row.acquisition_id.clone(),
-                    state: "pending_or_unknown".into(),
-                });
-            }
+            let state = match classify_local_successor_terminal_state(store, &row.acquisition_id)
+                .with_context(|| {
+                    format!(
+                        "classify local successor acquisition {}",
+                        row.acquisition_id
+                    )
+                })? {
+                LocalSuccessorTerminalState::Completed => "completed",
+                LocalSuccessorTerminalState::CompletedUnrecorded(_) => "completed_unrecorded",
+                LocalSuccessorTerminalState::AbandonedBeforeIntake => "abandoned_before_intake",
+                LocalSuccessorTerminalState::FailedRecorded(_) => "failed_recorded",
+                LocalSuccessorTerminalState::Unknown => {
+                    refusals.push(RolloverRefusal {
+                        kind: "local_successor_acquisition",
+                        identity: row.acquisition_id.clone(),
+                        state: "pending_or_unknown".into(),
+                    });
+                    "pending_or_unknown"
+                }
+            };
             identities.push(LocalSuccessorAcquisitionIdentity {
                 acquisition_id: row.acquisition_id,
                 watcher_instance_id: row.watcher_instance_id,
@@ -658,6 +710,7 @@ fn scan_local_successor_acquisitions(
                 run_id: row.run_id,
                 intake_id: row.intake_id,
                 phases,
+                state,
             });
         }
         if page_len < PAGE as usize {
@@ -689,10 +742,6 @@ fn validate_local_successor_intent(
         bail!("local-successor columns differ from canonical intent");
     }
     Ok(())
-}
-
-fn local_successor_phases_are_terminal(phases: &[String]) -> bool {
-    nq_core::engine::validate_local_successor_terminal_phases(phases).is_ok()
 }
 
 fn canonical(bytes: &[u8], label: &str) -> Result<CanonicalDocument> {
@@ -938,19 +987,314 @@ mod tests {
         assert!(notification_state(&events).is_err());
     }
 
+    fn fence(store: &mut Store, acquisition_id: &str, run_id: &str, intake_id: &str) {
+        let digest = |label: &str| nq_protocol::sha256_bytes(label.as_bytes()).into_string();
+        store
+            .commit_local_successor_dispatch(&nq_store::LocalSuccessorAcquisitionIntentInput {
+                acquisition_id: acquisition_id.into(),
+                watcher_instance_id: "host-local".into(),
+                watcher_semantic_digest: digest("watcher"),
+                selection_digest: digest("selection"),
+                run_id: run_id.into(),
+                intake_id: intake_id.into(),
+                intent: document(json!({
+                    "schema":"nq.local_successor_acquisition_intent.v1",
+                    "acquisition_id":acquisition_id,
+                    "watcher_instance_id":"host-local",
+                    "watcher_semantic_digest":digest("watcher"),
+                    "selection_digest":digest("selection"),
+                    "run_id":run_id,
+                    "intake_id":intake_id,
+                })),
+            })
+            .expect("fence");
+    }
+
     #[test]
-    fn local_successor_phase_gate_accepts_only_the_exact_terminal_pair() {
-        assert!(local_successor_phases_are_terminal(&[
-            "provider_invocation_started".into(),
-            "provider_intake_completed".into(),
-        ]));
-        for phases in [
-            vec![],
-            vec!["provider_invocation_started".into()],
-            vec!["provider_intake_completed".into()],
-            vec!["provider_invocation_started".into(), "unknown".into()],
-        ] {
-            assert!(!local_successor_phases_are_terminal(&phases));
+    fn fence_abandoned_before_any_intake_is_settled_history_not_pending_work() {
+        let (_root, mut store) = store();
+        // The runner's acquisition committed its fence, then the intake write
+        // was refused (or the process died): no run, intake, refusal, status
+        // or artifact row names the dispatched identifiers.
+        fence(
+            &mut store,
+            "abandoned-a",
+            "run-abandoned-a",
+            "intake-abandoned-a",
+        );
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert!(report.eligible, "{:?}", report.refusals);
+        assert!(report.refusals.is_empty());
+        assert_eq!(report.local_successor_acquisitions.len(), 1);
+        let identity = &report.local_successor_acquisitions[0];
+        assert_eq!(identity.state, "abandoned_before_intake");
+        assert_eq!(identity.phases, ["provider_invocation_started"]);
+    }
+
+    #[test]
+    fn fence_whose_run_left_residue_still_refuses_rollover() {
+        let (root, mut store) = store();
+        fence(&mut store, "residue-a", "run-residue-a", "intake-residue-a");
+        // A row naming the dispatched run proves the collection got past the
+        // fence; its outcome is unknown to this snapshot, not absent. (The
+        // engine tests cover the same boundary with a real collection run.)
+        let raw = rusqlite::Connection::open(root.path().join("nq.db")).expect("raw writer");
+        raw.execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("fixture pragma");
+        raw.execute(
+            "INSERT INTO status_events (status_event_id, component_kind, component_id, run_id, \
+             state, code, detail_json, observed_at) \
+             VALUES ('fixture-status', 'instance', 'host-local', ?1, 'unknown', 'fixture', ?2, ?3)",
+            rusqlite::params!["run-residue-a", br#"{"fixture":true}"#.as_slice(), AT],
+        )
+        .expect("residue row");
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert!(!report.eligible);
+        assert_eq!(report.refusals.len(), 1);
+        assert_eq!(report.refusals[0].kind, "local_successor_acquisition");
+        assert_eq!(report.refusals[0].state, "pending_or_unknown");
+        assert_eq!(
+            report.local_successor_acquisitions[0].state,
+            "pending_or_unknown"
+        );
+    }
+
+    #[test]
+    fn fence_whose_intake_left_residue_still_refuses_rollover() {
+        let (root, mut store) = store();
+        fence(&mut store, "residue-b", "run-residue-b", "intake-residue-b");
+        // The intake side alone (a provider intake linked to some run) is
+        // residue too: the dispatched intake identifier was retained.
+        let raw = rusqlite::Connection::open(root.path().join("nq.db")).expect("raw writer");
+        raw.execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("fixture pragma");
+        raw.execute(
+            "INSERT INTO local_watcher_provider_intakes (intake_id, run_id) VALUES (?1, ?2)",
+            rusqlite::params!["intake-residue-b", "some-other-run"],
+        )
+        .expect("residue row");
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert!(!report.eligible);
+        assert_eq!(report.refusals.len(), 1);
+        assert_eq!(report.refusals[0].state, "pending_or_unknown");
+    }
+
+    #[test]
+    fn snapshot_with_an_unapplied_wal_is_refused_before_classification() {
+        let (root, mut store) = store();
+        fence(
+            &mut store,
+            "abandoned-b",
+            "run-abandoned-b",
+            "intake-abandoned-b",
+        );
+        // The store is still open: its last writes sit in the -wal file. An
+        // immutable read would not see them and could settle a live fence.
+        let path = root.path().join("nq.db");
+        let wal = fs::metadata(root.path().join("nq.db-wal")).expect("wal present");
+        assert!(
+            wal.len() > 0,
+            "fixture must leave frames in the write-ahead log"
+        );
+        let error = inspect_rollover(&path, AT).expect_err("unapplied WAL refuses");
+        assert!(
+            error.to_string().contains("unapplied write-ahead log"),
+            "{error:#}"
+        );
+        drop(store);
+    }
+
+    /// The rows a collection commits in its one transaction when the
+    /// provider fails: the run, its intake link and its terminal instance
+    /// status (`status_events.run_id` is unique, so there is exactly one).
+    /// No artifact: this is the ordinary (non-diagnostic) path.
+    /// `status_component` is the instance the status is filed under; a real
+    /// commit files it under the run's own instance.
+    fn failed_run(
+        root: &Path,
+        run_id: &str,
+        intake_id: &str,
+        acquisition_outcome: &str,
+        state: &str,
+        code: &str,
+        status_component: &str,
+    ) {
+        let digest = |label: &str| nq_protocol::sha256_bytes(label.as_bytes()).into_string();
+        let raw = rusqlite::Connection::open(root.join("nq.db")).expect("raw writer");
+        raw.execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("fixture pragma");
+        raw.execute(
+            "INSERT INTO watcher_runs (run_id, request_id, instance_id, admission_id, \
+             binding_digest, checkpoint_contract_digest, profile_id, profile_version, \
+             profile_digest, carrier, started_at, deadline_at, finished_at, \
+             acquisition_outcome, execution_identity_json, resource_outcome_json) \
+             VALUES (?1, ?2, 'host-local', NULL, ?3, ?4, 'nq.host', '1', ?5, 'stdio', ?6, ?6, \
+             ?6, ?7, ?8, ?8)",
+            rusqlite::params![
+                run_id,
+                format!("request-{run_id}"),
+                digest("binding"),
+                digest("checkpoint"),
+                digest("profile"),
+                AT,
+                acquisition_outcome,
+                br#"{}"#.as_slice()
+            ],
+        )
+        .expect("run row");
+        raw.execute(
+            "INSERT INTO local_watcher_provider_intakes (intake_id, run_id) VALUES (?1, ?2)",
+            rusqlite::params![intake_id, run_id],
+        )
+        .expect("intake link");
+        raw.execute(
+            "INSERT INTO status_events (status_event_id, component_kind, component_id, run_id, \
+             state, code, detail_json, observed_at) \
+             VALUES (?1, 'instance', ?7, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                format!("status-{run_id}"),
+                run_id,
+                state,
+                code,
+                br#"{"fixture":true}"#.as_slice(),
+                AT,
+                status_component
+            ],
+        )
+        .expect("status row");
+    }
+
+    #[test]
+    fn fence_whose_run_recorded_a_failure_is_finished_history() {
+        let (root, mut store) = store();
+        fence(&mut store, "failed-a", "run-failed-a", "intake-failed-a");
+        // The provider timed out; the run committed with its one terminal
+        // status and no diagnostic artifact (NQ #29). The failure stays as
+        // retained, and nothing can complete the fence.
+        failed_run(
+            root.path(),
+            "run-failed-a",
+            "intake-failed-a",
+            "timeout",
+            "failed",
+            "collection_failed",
+            "host-local",
+        );
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert!(report.eligible, "{:?}", report.refusals);
+        assert!(report.refusals.is_empty());
+        assert_eq!(report.local_successor_acquisitions.len(), 1);
+        assert_eq!(
+            report.local_successor_acquisitions[0].state,
+            "failed_recorded"
+        );
+    }
+
+    /// A rejected response is the other recorded-failure shape: the run
+    /// says `response`, the status says the helper refused (or the report
+    /// was rejected), and a refusal row is retained.
+    #[test]
+    fn fence_whose_response_was_refused_is_finished_history() {
+        for (index, (state, code)) in [
+            ("degraded", "helper_refused"),
+            ("failed", "report_rejected"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (root, mut store) = store();
+            let run_id = format!("run-refused-{index}");
+            let intake_id = format!("intake-refused-{index}");
+            fence(&mut store, "refused", &run_id, &intake_id);
+            failed_run(
+                root.path(),
+                &run_id,
+                &intake_id,
+                "response",
+                state,
+                code,
+                "host-local",
+            );
+            let raw = rusqlite::Connection::open(root.path().join("nq.db")).expect("raw writer");
+            raw.execute_batch("PRAGMA foreign_keys = OFF")
+                .expect("fixture pragma");
+            raw.execute(
+                "INSERT INTO refusals (refusal_id, source_kind, responsible_instance_id, boundary, \
+                 code, run_id, submission_id, detail_json, created_at) \
+                 VALUES (?1, 'protocol', 'host-local', 'response', 'invalid_response', ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    format!("refusal-{run_id}"),
+                    run_id,
+                    format!("submission-{run_id}"),
+                    br#"{"fixture":true}"#.as_slice(),
+                    AT
+                ],
+            )
+            .expect("refusal row");
+            let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+            assert!(report.eligible, "{state}/{code}: {:?}", report.refusals);
+            assert_eq!(
+                report.local_successor_acquisitions[0].state,
+                "failed_recorded"
+            );
+        }
+    }
+
+    /// The one status for the run must be the fence's watcher's own
+    /// instance status; a status filed under another instance is
+    /// contradictory evidence.
+    #[test]
+    fn fence_whose_run_status_names_another_instance_still_refuses_rollover() {
+        let (root, mut store) = store();
+        fence(&mut store, "other-instance", "run-other", "intake-other");
+        failed_run(
+            root.path(),
+            "run-other",
+            "intake-other",
+            "timeout",
+            "failed",
+            "collection_failed",
+            "another-watcher",
+        );
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert!(!report.eligible);
+        assert_eq!(report.refusals[0].state, "pending_or_unknown");
+    }
+
+    #[test]
+    fn fence_whose_run_evidence_contradicts_itself_still_refuses_rollover() {
+        // A timeout whose status claims a complete report, and a response
+        // whose rejection left no refusal: contradictory evidence is not a
+        // settled failure.
+        for (index, (outcome, state, code)) in [
+            ("timeout", "healthy", "report_complete"),
+            ("response", "failed", "report_rejected"),
+            ("timeout", "failed", "report_failed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (root, mut store) = store();
+            let run_id = format!("run-contradiction-{index}");
+            let intake_id = format!("intake-contradiction-{index}");
+            fence(&mut store, "contradiction", &run_id, &intake_id);
+            failed_run(
+                root.path(),
+                &run_id,
+                &intake_id,
+                outcome,
+                state,
+                code,
+                "host-local",
+            );
+            let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+            assert!(!report.eligible, "{outcome}/{state}/{code}");
+            assert_eq!(report.refusals.len(), 1);
+            assert_eq!(report.refusals[0].state, "pending_or_unknown");
+            assert_eq!(
+                report.local_successor_acquisitions[0].state,
+                "pending_or_unknown"
+            );
         }
     }
 

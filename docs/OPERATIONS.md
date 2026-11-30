@@ -241,6 +241,8 @@ schema v4, and the exact schema-v3 artifact shipped in the qualified `v0.1.0`
 release. `admin upgrade` validates the complete source schema and stored
 semantics, creates and reopens a digest-addressed backup for each transition,
 and applies v3-to-v4 and then v4-to-v5 transactionally.
+Status verification of the exact v3 source reads the legacy status and
+evaluation history in one snapshot before any migration backup or write.
 Historical v3 watcher runs retain explicit `provider_intake_not_recorded`
 gaps; the migration manufactures neither provider identities, raw captures,
 durable acknowledgments, nor diagnostic artifacts that the source never
@@ -731,7 +733,10 @@ sets), an open:
 It does not re-read covered rows that no operation references. Untouched
 historical row contents are not continuously reread: a referenced row is
 re-proven before use, and whole-store latent corruption is found by explicit
-full validation, which should be scheduled periodically.
+full validation, which should be scheduled periodically. One bounded
+exception: an expiry batch that retires nothing reads the islands already
+below its floors only to find that it retires nothing, and does not re-prove
+them (see `docs/retention.md`).
 
 Every engine open (`collect`, `diagnostics execute`, `acquire-next-local`,
 `replay-local-successor`, watcher actions, and the daemon's collection engine)
@@ -758,7 +763,36 @@ watermark covers it:
 - collection re-verifies the digest of every admitted report it evaluates,
   so an edited covered report is refused rather than evaluated.
 
+### Full validation during collection
+
 `admin validate --full` remains the one explicit whole-store operation.
+It validates SQLite, store history, semantic replay, provider intake, diagnostic
+artifacts, and content accumulators in one query-only WAL read snapshot. Its
+retention report describes that same snapshot. The operation guard is released
+while those checks run, so ordinary admitted writers can proceed. Bootstrap and
+certificate publication still use short serialized sections. A non-WAL database
+retains full serialized validation before WAL conversion; hot-journal recovery,
+capacity and identity refusal remain unchanged.
+
+Full validation checks run-only diagnostic origins against one set of
+evaluation trigger identities. This avoids repeating an evaluation history
+scan for each run-only origin. A run-only origin that names a run with a
+triggered evaluation still fails validation.
+
+A certificate is published only if the database file, connection change counters,
+store identity and retention boundary still match the validated snapshot after
+successor recovery. A concurrent commit or a recovered completion leaves the
+existing sidecar unchanged and returns a null `commitment_digest`; the full
+snapshot's checks still succeeded. Run again on a stable store when a new
+certificate is required. When a changed database or incomplete recovery already
+rules out publication, the operation declines without writer admission and still
+checks path identity and foreign-sidecar ownership. A still-applicable proof
+retains the existing guarded publication checks and bounded contention refusal.
+A replaced database path or foreign sidecar refuses.
+A long read snapshot can retain WAL pages and cause the existing writer capacity
+or checkpoint admission to refuse; this is not an unconditional writer progress
+guarantee. Ordinary cold opens without an applicable watermark keep their
+existing serialized validation behavior.
 
 ### Status and findings exports
 
@@ -779,8 +813,16 @@ Without such a certification (no watermark, a withdrawn certification, or one
 recorded under other engine rules, as after every package upgrade until the
 first engine open), the status snapshot reopens the complete history as
 before, which is linear in retained evaluations. The stable-snapshot rule is
-the same on both paths: status rows are read before the evaluation bound, and
-the capture is retried up to eight times while status history moves. The
+the same on both paths: the whole capture (certification check, status rows
+read before the evaluation bound, history validation and projections) runs in
+one SQLite read transaction. Status events committed while it runs are not
+part of that snapshot and do not force a retry; the next export reports them.
+Validation is unchanged, and no earlier result is reused. While the export
+runs, its read transaction keeps a checkpoint from resetting the WAL; a
+concurrent write is then admitted only within the envelope's WAL allowance
+(see [Writes while a reader holds the WAL](#writes-while-a-reader-holds-the-wal))
+and is otherwise refused as contention. This is not an unconditional reader
+or writer progress guarantee. The
 complete history stays available explicitly through `evaluations export`
 pages and `admin validate --full`.
 
@@ -876,6 +918,31 @@ not interrupted: the process exits after it finishes, which can follow the
 `stopped` record, and systemd's `TimeoutStopSec` (45 s in the packaged unit)
 bounds the wait, after which SIGKILL rolls back any open transaction.
 
+### Operational phase timing
+
+For a bounded investigation of a slow collector, the exact environment opt-in
+`NQ_DIAGNOSTIC_PHASE_TIMING=1` emits `nq_phase` records to stderr. Apply it only
+to the selected daemon through its owning deployment procedure. It is off by
+default. New spans stop automatically thirty minutes after the process first
+enables timing; existing spans may still emit their finish records. Retire the
+opt-in after identifying the dominant phase and verifying
+the resulting fix; do not leave diagnostic capture running indefinitely.
+
+Records contain static phase names, process-local span IDs, start/finish,
+monotonic elapsed nanoseconds and already computed numeric results. They contain
+no report contents, SQL or bind values and add no counting scans. A finish means
+that the scope ended, including error exits; it is not a success or validation
+verdict. These operational records are not admitted evidence.
+
+Durations are inclusive. Nested phases overlap, and concurrent IDs are separate
+spans rather than a parent operation tree; do not sum them into a total. Outer
+operation records expose gaps, while queue, blocking-pool, capacity/checkpoint,
+transaction, retention and evaluation phases locate delays. Context timing also
+includes selection and cloning. Logging errors are ignored, but stderr writes
+can block and diagnostic overhead is part of the observation. Limits, validation
+rules, scheduling and detector decisions remain governed by their existing
+contracts.
+
 ### Full validation
 
 Full validation runs when no watermark exists, when it cannot be decoded, when
@@ -895,6 +962,166 @@ at its frontier ("certified semantic state ... disagrees"). On success it record
 watermark and prints its commitment digest. An existing store has no
 watermark until its first engine open or explicit full validation; that first
 validation costs a full validation.
+
+### Retention lookup allocation
+
+Proof-bearing expiry batches build a transaction-scoped lookup for evaluation
+trigger references after validating the original history proof and before
+planning. Planning probes each candidate's linked evaluation, report, intake
+and status rows instead of enumerating the entire retained tail. The same lookup
+avoids scanning retained evaluations for each parent run deletion or repacking.
+The lookup is dropped before final validation and commit; a no-op plan rolls it
+back. The committed schema remains unchanged. Foreign-key enforcement and the
+full final foreign-key check still apply.
+
+The lookup needs temporary main-database pages and can leave reusable free pages
+in the committed file. If an indexed attempt fails with a capacity or contention
+error before commit starts, the entire transaction is unwound and expiry retries
+once through the scalar path. The retry repeats capacity admission and checks the
+same snapshot frontier, retention boundary and data version. Successfully
+validated typed candidates are reused only when the exact candidate set matches;
+changed history refuses. A failed candidate validation is never reused. Commit
+and post-commit errors receive no scalar retry. This is an allocation fallback,
+not a guarantee that every capacity failure can be recovered. The scalar retry
+uses the original global planning scan when the lookup could not be allocated.
+An allocation failure before candidate validation leaves that validation pending
+for the scalar attempt; it never treats unvalidated candidates as certified.
+
+Current compact-evidence lookup starts with current finding events and their
+current evidence references, then looks up the matching report identities.
+Its access path avoids scanning retained reports or historical citations to
+find those references. The result keeps the same instance, digest and
+source-expired predicates, deduplication and sequence order. Compact identities
+remain retained decision references and never become detector evidence. This
+query optimization changes neither stored verdicts nor full validation.
+
+### Retention promotion validation rules (engine-rules.2)
+
+A resident collector can outlive other writers. Retention now validates semantic
+heads through the exact read-snapshot frontier it promotes, including evaluations
+and status events appended after the collector opened. Earlier `engine-rules.1`
+could promote newer row commitments with older semantic heads; a subsequent full
+validation correctly refused that disagreement. This is a certificate-generation
+bug, not by itself evidence that the stored history was changed.
+
+The corrected engine uses `engine-rules.2`. Its first validation recomputes the
+semantic heads from surviving history instead of trusting the old-rule heads.
+This changes no profile identity, catalog, schema, or stored verdict. Full
+validation still compares all certified row commitments, and a disagreement in
+semantic heads certified under the new rules still refuses.
+
+For a store affected by this defect, preserve the original watermark and failure
+log as incident evidence. Stop the known writers using the owning deployment
+procedure, install the corrected evaluator, and run the documented
+`nq_helper_command --config /etc/nq/nq.toml --json admin validate --full` against
+the exact affected configuration before resuming producers. Keep the old sidecar
+in place during validation: do not delete it or rewrite its heads. A changed
+certified row must refuse migration. Full replay can take substantially longer
+than an ordinary bounded open; supervise the original validation to its terminal
+result. Verify fresh scheduled observations after producers resume. Neither a
+rule migration nor a successful validation repairs an unrelated stalled producer.
+
+A resident collector can also fall behind a retention generation committed by
+another writer. When the carried watermark lies beyond its locally validated
+frontier, the collector performs one full snapshot replay instead of adopting
+that ahead-of-validation certificate. The replay now establishes a reusable
+resident certification: it compares the current generation's sidecar semantic
+heads and row commitments before promoting the snapshot. Previously that work
+was discarded, so every later expiry could repeat the full history walk. A
+changed certified row or same-rule semantic head still refuses; concurrent
+writes still defer the expiry. This removes repeated full validation after a
+successful recertification, not the cost of the first full replay.
+
+A daemon whose configured watchers all use stdio shares one resident engine
+for collections and freshness sweeps. Watcher schedules and retry backoff remain
+independent; the existing writer queue serializes store operations. Sharing the
+store-wide replay and retention cadence prevents these watchers from repeatedly
+forcing each other into full replay after expiry.
+
+Default expiry at daemon startup and before ordinary collection uses a
+five-second soft attempt budget. This limits additional atomic batches in an
+opportunity so acquisition has more scheduling margin. A complete first batch,
+replay, planning or foreign-key check can exceed that budget. Pending work
+remains pending; explicit callers of `expire_ordinary_history_within` retain
+their chosen duration. The horizon, expiry quantum, candidate selection,
+validation and capacity checks are unchanged. Actual retirement and freshness
+still require observation; this is not a five-second maintenance latency bound.
+
+A one-shot `nq diagnostics acquire-next-local` process has no expiry attempt
+memory of its own. Before its collection it adopts the store's last committed
+expiry (the retention cutoff plus the configured horizon, which `nq doctor`
+reports as `last_committed_at`) as a scheduling hint, so the existing quantum
+also applies across those processes. An absent, unparsable, overflowing or
+future value leaves the attempt due. When an attempt runs, the capacity bypass,
+batch selection, validation, final boundary validation and the full
+foreign-key check are unchanged. The daemon and ordinary `collect` keep their
+existing first-attempt behavior. This is not a latency bound: the acquisition
+that finds the quantum elapsed still performs the batch, and pending
+continuation is not carried between processes. If an attempt ends with work
+pending, successor CLIs alone defer that work until another quantum or the
+capacity-refusal bypass, rather than continuing it on their next invocation.
+
+`nq admin expire-due` runs that same scheduled expiry on its own, so a caller
+can perform due maintenance before it begins a time-critical acquisition. When
+the store's last committed expiry is younger than the quantum, it reports
+`deferred` with scope `schedule_hint_only` from a read-only schedule read; it
+opens no engine and validates nothing. When due, it opens the engine and runs
+the unchanged expiry (scope `engine_validated_expiry`): candidate selection,
+typed validation, final boundary validation, the full foreign-key check and
+capacity refusals are unchanged, and integrity failures exit non-zero. A
+batch that retires nothing re-proves the candidates newly crossing the floors
+rather than every island already below them (see `docs/retention.md`). The
+capacity bypass remains with collection. Output is one
+`nq.admin.expire_due.v1` document with `attempt` `deferred`, `completed` or
+`refused`. Only an expiry that commits records a cutoff and advances the
+retention generation (`generation_after` > `generation_before`); after it, a
+fresh `acquire-next-local` defers its own scheduled expiry for one quantum. A
+commit can delete zero rows when only retention floors move, so commitment is
+read from the generation, not `deleted_rows`. A completion with an unchanged
+generation, or a refusal, commits nothing: `scheduled_expiry_pending` stays
+`true` and the next acquisition would attempt again, including any validation
+that attempt performs. A partial attempt that commits a batch records the
+cutoff; the remaining candidates wait for the next quantum. The report format
+is pinned by `crates/nq-app/tests/fixtures/expire_due_report_v1.json`. The command does not change
+`acquire-next-local` and is not a latency bound: a due batch takes as long as
+it takes, and a caller that stops it loses only that uncommitted batch.
+
+Already-ready stdio collections get a finite turn between pending retention
+continuation attempts. Each request registers before waiting for the writer.
+After an ordinary maintenance opportunity, the daemon captures the other ready
+requests. Pending continuation becomes eligible only after that cohort finishes
+or cancels and the smallest configured watcher collection interval has elapsed
+since the previous normal opportunity completed. Deferred collections never
+extend that interval. This also gives staggered requests a turn when no peer
+was ready at completion. Later arrivals do not extend the captured cohort.
+Cancellation of an
+async observer does not retire work already submitted to the blocking pool:
+its request and writer ownership last until the operation ends. Sweeps remain
+serialized and do not create collection requests.
+
+An elapsed normal expiry quantum or the existing one-use capacity bypass still
+attempts maintenance during a cohort or continuation-spacing interval. Deferral preserves pending work and does
+not reset its attempt time or capacity allowance. Admission always applies its
+own capacity checks. This gives queued acquisitions a turn, not a latency
+bound: a single batch, capacity refusal or foreign writer can still delay or
+refuse collection. A foreign process can still require recertification; this
+does not bound the first full replay.
+
+Retention reopens adjacent candidate evaluations in bounded pages so their
+association checks share a database scan. It splits pages at sequence gaps,
+requires every requested row to reopen exactly, and applies the same typed
+and prior-finding transition checks to each row. This reduces repeated scans
+without certifying unrelated history. Sparse candidates, expiry planning,
+and the remaining retention checks can still be expensive; this is not a
+collection latency bound.
+
+A configuration containing any persistent Unix helper retains independent
+resident engines. Its idle helper binding checks must remain able to quiesce a
+revoked helper while another watcher is collecting. Such configurations can
+still incur repeated foreign-expiry replay; the stdio improvement does not
+claim otherwise. On ordinary shutdown the daemon drains its blocking store
+operation before closing the shared engine and recording stopped status. The
+service manager's configured stop timeout remains an outer limit.
 
 ### Refusals and warnings
 
@@ -953,7 +1180,28 @@ is bounded by the new rows, the referenced closure, and the schema:
   about 0.2 s, 0.6 s, and 2.1 to 2.6 s with 500, 2,000, and 5,000 retained
   acquisitions, about 0.45 ms per retained report. At that slope an
   acquisition reaches a 60-second bound at roughly 100,000 retained
-  acquisitions, about 70 to 80 days at one acquisition per minute. Before a
+  acquisitions, about 70 to 80 days at one acquisition per minute.
+  Within one process, a report that was already reconstructed successfully
+  is reused instead of being decoded, canonicalized, hashed and validated
+  again. Reuse requires the complete stored row, including its canonical
+  bytes and every metadata field, to be equal to the row that produced the
+  earlier result, under the same compiled profile descriptor digest. A
+  changed or edited row is therefore reconstructed afresh and returns its
+  original refusal. Refusals are never reused. The memo is in memory only,
+  is not persisted, and starts empty at every process start. A one-shot
+  command (`collect`, `acquire-next-local`) therefore pays the full
+  per-report cost above on its first pass. The long-lived daemon's
+  collection engine benefits on later collections and sweeps. The memo is
+  limited to an estimated 512 MiB of row weight. The estimate is not an exact
+  allocation or RSS bound: it counts the row's variable fields and a fixed
+  per-entry allowance, not the validated report payload. A row heavier than
+  the limit is never stored, and the memo is cleared when it fills. When an
+  instance's retained reports exceed the memo, repeated clearing can
+  eliminate most reuse. Each miss then also clones the row and the
+  reconstructed report. Phase timing (`core.profile_validation`) shows
+  whether reuse is effective. The memo changes no validation rule, profile,
+  schema, `profile_semantic_id`, retention horizon or capacity policy.
+  Before a
   store approaches that size, archive it (`nq admin archive`) and initialize a
   new store. Archive with the binary that produced the store, before any
   package upgrade: a build whose compiled profile catalog differs (any change
@@ -1055,6 +1303,10 @@ resize. Keep the configured reserve selection consistent with the receipt;
 see [reserve provenance and restore](retention.md#backup-and-explicit-restore).
 Full original-history replay is explicitly expired after committed retirement;
 validate the surviving history without claiming the removed history was verified.
+In backup and restore receipts, `diagnostic_artifacts.all_required_bytes_available`
+reports byte availability. `diagnostic_artifacts.full_replay_available` also
+requires the running binary to support every retained artifact schema. An
+unknown schema can have complete byte custody while preventing full replay.
 
 ## Cold archive and historical reopen
 
@@ -1276,9 +1528,10 @@ A validation watermark is a separate, bounded metadata file. Publishing it
 uses the common cooperating-writer lock and checks the persisted operating
 policy, retention identity, certified frontier and non-regression rules. Its
 existing sidecar capacity preflight remains mandatory. Publication does not
-write SQLite and therefore does not require a WAL truncation. Normal SQLite
-transactions and explicit checkpoints retain their existing mandatory bounded
-checkpoint, including refusal while a reader prevents truncation.
+write SQLite and therefore does not require a WAL truncation. Explicit
+checkpoints retain their mandatory bounded checkpoint, including refusal while
+a reader prevents truncation; ordinary SQLite transactions follow the WAL-bound
+rule below.
 
 The earlier implementation used the full SQLite write guard for this metadata
 operation. An unrelated held reader could prevent a validated engine open from
@@ -1300,6 +1553,42 @@ certification and SQLite transaction protocols are unchanged. No general
 concurrent-writer liveness, lossless storage, alternate-backend guarantee or
 new incident Store semantics is claimed. Source/report context: cartography
 #90 and NQ #27. Operational observation and qualification remain separate.
+
+### Writes while a reader holds the WAL
+
+Every write transaction first attempts a `TRUNCATE` checkpoint. On the
+Store's ordinary write path, this optional attempt does not wait for a
+conflicting reader or writer: it uses the existing bounded-WAL fallback below.
+The Store restores its configured busy timeout before actual write admission,
+including when the checkpoint query fails. Actual write-lock waits, the public
+connection helper and strict explicit checkpoints retain their existing policy.
+Checkpoint page copying and filesystem IO can still take time.
+
+When a
+concurrent reader (status export, saved checks, the telemetry exporter,
+Nightshift) keeps the checkpoint from resetting the WAL, the write is no
+longer refused outright. It is admitted when it provably cannot take the WAL
+file past the envelope's `wal_bytes` allowance: the writer lowers its SQLite
+page ceiling (`max_page_count`) for that transaction to the envelope's
+`max_pages` minus the frames the current WAL file can hold (its whole length
+past the header, valid or not). With `cache_spill` off one transaction appends
+at most one frame per database page plus the sector padding the envelope
+already reserves, so the file stays inside `wal_bytes`, and the main file and
+shared-memory index stay inside the aggregate bound derived for a full WAL.
+The write is refused with the unchanged contention refusal ("reader or writer
+prevents bounded WAL checkpoint") only when the database already has more
+pages than that lowered ceiling. A transaction that would grow the database
+beyond the lowered ceiling commits nothing and is reported as the same
+contention refusal, extended with "this write needs more pages than the page
+ceiling the held WAL leaves", not as disk full: the held reader, not capacity,
+stopped it. Without a lowered ceiling SQLite's disk-full stays a capacity
+refusal. The capacity preflight still runs before and after, so the per-file
+limit and aggregate ceiling refuse exactly as before. The next write whose
+checkpoint succeeds truncates the WAL and restores the full ceiling.
+`checkpoint_wal` (the daemon's stop checkpoint), initialization, restore,
+archive preparation, and upgrades still require the truncation. A WAL kept
+from resetting by continuously overlapping readers grows until this bound and
+is then refused, as before.
 
 ### Resident store-writer queue
 
