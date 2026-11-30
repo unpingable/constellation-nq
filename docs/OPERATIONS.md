@@ -920,9 +920,10 @@ bounds the wait, after which SIGKILL rolls back any open transaction.
 
 ### Operational phase timing
 
-For a bounded investigation of a slow collector, the exact environment opt-in
+For a bounded investigation, the exact environment opt-in
 `NQ_DIAGNOSTIC_PHASE_TIMING=1` emits `nq_phase` records to stderr. Apply it only
-to the selected daemon through its owning deployment procedure. It is off by
+to the selected command or, for a deployed unit, through its owning deployment
+procedure. It is off by
 default. New spans stop automatically thirty minutes after the process first
 enables timing; existing spans may still emit their finish records. Retire the
 opt-in after identifying the dominant phase and verifying
@@ -938,7 +939,12 @@ Durations are inclusive. Nested phases overlap, and concurrent IDs are separate
 spans rather than a parent operation tree; do not sum them into a total. Outer
 operation records expose gaps, while queue, blocking-pool, capacity/checkpoint,
 transaction, retention and evaluation phases locate delays. Context timing also
-includes selection and cloning. Logging errors are ignored, but stderr writes
+includes selection and cloning. For `nq admin validate --full`, the
+`full_validation.snapshot_read` span includes `full_validation.store_checks`,
+`full_validation.semantic_checks` and `full_validation.history_certification`.
+Use their timings to distinguish Store checks, Core history validation and
+commitment calculation. Keep the exit status and publication result alongside
+the timings. Logging errors are ignored, but stderr writes
 can block and diagnostic overhead is part of the observation. Limits, validation
 rules, scheduling and detector decisions remain governed by their existing
 contracts.
