@@ -2477,6 +2477,8 @@ fn diagnostic_artifact_preservation_value(
 ) -> serde_json::Value {
     let all_required_bytes_available = verification.supported_committed_unavailable == 0
         && verification.unsupported_committed_unavailable == 0;
+    let full_replay_available =
+        all_required_bytes_available && verification.unsupported_available == 0;
     json!({
         "commitments": verification.commitments,
         "supported_available": verification.supported_available,
@@ -2487,7 +2489,7 @@ fn diagnostic_artifact_preservation_value(
             verification.unsupported_committed_unavailable,
         "structurally_preserved": true,
         "all_required_bytes_available": all_required_bytes_available,
-        "full_replay_available": all_required_bytes_available,
+        "full_replay_available": full_replay_available,
     })
 }
 

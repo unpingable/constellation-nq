@@ -1301,6 +1301,10 @@ resize. Keep the configured reserve selection consistent with the receipt;
 see [reserve provenance and restore](retention.md#backup-and-explicit-restore).
 Full original-history replay is explicitly expired after committed retirement;
 validate the surviving history without claiming the removed history was verified.
+In backup and restore receipts, `diagnostic_artifacts.all_required_bytes_available`
+reports byte availability. `diagnostic_artifacts.full_replay_available` also
+requires the running binary to support every retained artifact schema. An
+unknown schema can have complete byte custody while preventing full replay.
 
 ## Cold archive and historical reopen
 

@@ -1092,6 +1092,54 @@ fn backup_on_another_filesystem_is_an_archive_until_explicit_restore() {
 }
 
 #[test]
+fn backup_and_restore_report_available_unknown_artifact_without_claiming_full_replay() {
+    let nq = env!("CARGO_BIN_EXE_nq");
+    let directory = tempfile::tempdir().expect("temporary test directory");
+    let root = directory.path();
+    let database = root.join("unknown-artifact.db");
+    let config = write_config(root, "unknown-artifact", &database);
+    success(run(nq, &config, &["init"]));
+
+    let mut store = nq_store::Store::open(&database).expect("open artifact store");
+    let artifact_id = nq_protocol::sha256_bytes(b"unsupported-available-artifact");
+    let contract_schema = "nq.diagnostic_execution.future";
+    let canonical_bytes = nq_store::CanonicalDocument::from_serializable(&serde_json::json!({
+        "schema": contract_schema,
+        "artifact_id": artifact_id.as_str(),
+    }))
+    .expect("canonical bytes");
+    store
+        .import_diagnostic_artifact(&nq_store::DiagnosticArtifactImportInput {
+            import_id: "import:unsupported-available".to_owned(),
+            artifact_id,
+            contract_schema: contract_schema.to_owned(),
+            canonical_bytes,
+            imported_at: "2026-07-28T12:01:00Z".to_owned(),
+        })
+        .expect("retain unknown artifact bytes");
+    drop(store);
+
+    let backup = root.join("backup.db");
+    let restored = root.join("restored.db");
+    let backup_path = backup.to_str().unwrap();
+    for receipt in [
+        success(run(nq, &config, &["backup", backup_path])),
+        success(run(
+            nq,
+            &config,
+            &["restore", backup_path, restored.to_str().unwrap()],
+        )),
+    ] {
+        let artifacts = &receipt["diagnostic_artifacts"];
+        assert_eq!(artifacts["commitments"], 1);
+        assert_eq!(artifacts["unsupported_available"], 1);
+        assert_eq!(artifacts["structurally_preserved"], true);
+        assert_eq!(artifacts["all_required_bytes_available"], true);
+        assert_eq!(artifacts["full_replay_available"], false);
+    }
+}
+
+#[test]
 fn backup_and_restore_report_preserved_artifact_custody_without_claiming_full_replay() {
     let nq = env!("CARGO_BIN_EXE_nq");
     let directory = tempfile::tempdir().expect("temporary test directory");
