@@ -1208,13 +1208,23 @@ impl Store {
                 candidates_remaining: false,
             });
         }
-        let data_version: i64 = self
-            .connection
-            .query_row("PRAGMA data_version", [], |r| r.get(0))
-            .map_err(StoreError::from)
-            .map_err(E::from)?;
         let snapshot_timing = PhaseTiming::start("expiry.snapshot_validation");
-        let (proof, promoted) = self.with_read_snapshot(|store, bounds| {
+        let (proof @ (_, _, snapshot_version), promoted) = self.with_read_snapshot(|store, bounds| {
+            // Measure the version of the pinned read view. A writer that
+            // committed before it was pinned is covered by this validation.
+            let data_version: i64 = store
+                .connection
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(StoreError::from)
+                .map_err(E::from)?;
+            let boundary = store.retention_boundary().map_err(E::from)?;
+            // A new expiry may retire or reuse rows below the frontier
+            // observed before this snapshot. Re-anchor on the next attempt.
+            if boundary != current {
+                return Err(E::from(StoreError::Refused(
+                    crate::Refusal::HistoryChanged("during"),
+                )));
+            }
             let comparison = match engine_rules {
                 Some(rules) => store.promotion_comparison(bounds, rules).map_err(E::from)?,
                 None => None,
@@ -1227,11 +1237,7 @@ impl Store {
                 _ => None,
             };
             Ok::<_, E>((
-                (
-                    bounds.clone(),
-                    store.retention_boundary().map_err(E::from)?,
-                    data_version,
-                ),
+                (bounds.clone(), boundary, data_version),
                 promoted.map(|watermark| (watermark, bounds.clone())),
             ))
         })?;
@@ -1266,7 +1272,7 @@ impl Store {
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(StoreError::from)
             .map_err(E::from)?;
-        if after != data_version {
+        if after != snapshot_version {
             return Err(E::from(StoreError::Refused(
                 crate::Refusal::HistoryChanged("during"),
             )));

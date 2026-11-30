@@ -16658,6 +16658,92 @@ mod tests {
     }
 
     #[test]
+    fn expiry_fences_writers_at_the_validation_snapshot() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        use std::sync::Mutex;
+
+        for (before_snapshot, advance_boundary) in [(false, false), (true, false), (true, true)] {
+            let root = tempdir().unwrap();
+            let path = root.path().join("expiry-snapshot-version.db");
+            let old = certified_crash_fixture(&path);
+            let mut store = Store::open(&path).unwrap();
+            let writer = Store::open(&path).unwrap();
+            let append = move |writer: &mut Store| -> Result<(), StoreError> {
+                writer.record_status(&StatusEventInput {
+                    status_event_id: "expiry-snapshot-writer".into(),
+                    component_kind: "daemon".into(),
+                    component_id: "fixture".into(),
+                    state: "healthy".into(),
+                    code: "observed".into(),
+                    detail: document(json!({})),
+                    observed_at: TIME.into(),
+                })?;
+                if advance_boundary {
+                    writer.expire_ordinary_before("2100-01-01T00:00:00Z")?;
+                }
+                Ok(())
+            };
+            let mut during_writer = Some(writer);
+            if before_snapshot {
+                let before_writer = Mutex::new(during_writer.take());
+                store.connection.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Begin
+                        }
+                    ) && let Some(mut writer) = before_writer.lock().unwrap().take()
+                    {
+                        append(&mut writer).unwrap();
+                    }
+                    Authorization::Allow
+                }));
+            }
+
+            let has_commit = |store: &Store| -> bool {
+                store.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM status_events WHERE status_event_id = 'expiry-snapshot-writer')",
+                    [],
+                    |row| row.get(0),
+                ).unwrap()
+            };
+            let mut validated = false;
+            let result = store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z",
+                "fixture-engine-rules",
+                Some(64),
+                |snapshot, _, _| {
+                    validated = true;
+                    if let Some(mut writer) = during_writer {
+                        append(&mut writer)?;
+                    }
+                    assert_eq!(has_commit(snapshot), before_snapshot);
+                    Ok::<_, StoreError>(SemanticCertification::NotEstablished)
+                },
+                None::<fn(&Store, &ExpiryCandidates) -> Result<(), StoreError>>,
+            );
+            assert!(has_commit(&store));
+            assert_eq!(validated, !advance_boundary);
+            if before_snapshot && !advance_boundary {
+                let expired = result.expect("the validated snapshot included the commit");
+                assert!(expired.deleted_rows > 0);
+                assert!(expired.boundary.generation > old.generation);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StoreError::Refused(Refusal::HistoryChanged("during")))
+                ));
+                let boundary = store.retention_boundary().unwrap();
+                if advance_boundary {
+                    assert_eq!(boundary.generation, old.generation + 1);
+                } else {
+                    assert_eq!(boundary, old);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn expiry_lookup_retry_refuses_concurrent_commit() {
         for early in [true,false] {
             let root = tempfile::tempdir().unwrap();

@@ -152,6 +152,11 @@ and writer wait limits are unchanged. Persistent contention can therefore add
 another bounded maintenance attempt to each collection while work remains
 pending; continued acquisition and eventual drainage must be observed.
 
+A commit visible in the pinned validation snapshot is included in its proof.
+Expiry still refuses if the retention boundary advanced while the snapshot was
+being established, or another commit changed the validated view before the
+deletion transaction acquired its write lock.
+
 Each evaluation records the lowest admitted-report sequence its envelope names
 (`min_cited_report_sequence`, derived at insert and re-derived by validation),
 so an expiry finds the evaluations that still name an aged report through an
