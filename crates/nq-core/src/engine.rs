@@ -9692,9 +9692,15 @@ pub fn validate_full_snapshot_and_record(
         path,
         engine_validation_rules(),
         |store| {
+            let timing = nq_store::operation_timing::PhaseTiming::start("full_validation.core_replay");
             let state = validate_semantic_planes_in_full(store)?;
+            drop(timing);
+            let timing = nq_store::operation_timing::PhaseTiming::start("full_validation.core_provider");
             validate_provider_intake_history(store)?;
+            drop(timing);
+            let timing = nq_store::operation_timing::PhaseTiming::start("full_validation.core_artifacts");
             let verification = validate_diagnostic_artifact_history(store)?;
+            drop(timing);
             Ok((verification, nq_store::SemanticCertification::Established(state)))
         },
         |store| {

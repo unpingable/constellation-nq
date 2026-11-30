@@ -1921,6 +1921,9 @@ struct ValidationState {
     store_validated: Option<HistoryFrontier>,
     /// Whether the handle may record a validation watermark.
     may_record: bool,
+    /// The full-validation callback is reading the same snapshot whose
+    /// provider-intake laws were already proven by the store-level pass.
+    provider_intakes_validated_in_snapshot: bool,
     /// An applicable watermark of this store that an explicit full
     /// validation must not contradict.
     prior: Option<Box<ValidationWatermark>>,
@@ -1952,6 +1955,7 @@ impl Default for ValidationState {
             open_frontier: None,
             store_validated: None,
             may_record: false,
+            provider_intakes_validated_in_snapshot: false,
             prior: None,
             prior_superseded: false,
             open_retention: None,
@@ -2490,6 +2494,7 @@ impl Store {
             open_frontier: Some(frontier.clone()),
             store_validated: Some(frontier),
             may_record: false,
+            provider_intakes_validated_in_snapshot: false,
             prior,
             prior_superseded,
             open_retention: Some(match identity {
@@ -4570,7 +4575,9 @@ impl Store {
     ) -> Result<Option<ProviderIntakeRow>, StoreError> {
         // The laws of this one intake, its run, and its acknowledgment; the
         // rest of history was validated when the handle opened.
-        validate_provider_intake_selection(&self.connection, IntakeSelection::One(intake_id))?;
+        if !self.validation.provider_intakes_validated_in_snapshot {
+            validate_provider_intake_selection(&self.connection, IntakeSelection::One(intake_id))?;
+        }
         if self.retention_generation()? > 0
             && self
                 .connection
@@ -4592,7 +4599,11 @@ impl Store {
     /// replay, native-outcome, raw-custody, and v3-gap laws once before an
     /// exhaustive history traversal.
     pub fn validate_provider_intake_history_invariants(&self) -> Result<(), StoreError> {
-        validate_provider_intake_invariants(&self.connection, Scope::FULL)
+        if self.validation.provider_intakes_validated_in_snapshot {
+            Ok(())
+        } else {
+            validate_provider_intake_invariants(&self.connection, Scope::FULL)
+        }
     }
 
     /// Page real v4 provider intakes in lexical identity order. Exhaustive
@@ -15994,6 +16005,65 @@ mod tests {
 
     fn sidecar(path: &Path) -> ValidationWatermark {
         serde_json::from_slice(&std::fs::read(history_scope::watermark_path(path)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn full_snapshot_reuses_provider_intake_proof_only_while_reading() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("full-snapshot-intake.db");
+        certified_crash_fixture(&path);
+        let outside = Store::open_read_only(&path).unwrap();
+        let rows = outside.provider_intakes_bounded(10, None).unwrap();
+        assert_eq!(rows.len(), 3);
+        let prove_and_read = |store: &Store| {
+            start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            store.validate_provider_intake_history_invariants().unwrap();
+            for row in &rows {
+                assert_eq!(
+                    store.provider_intake(&row.intake_id).unwrap().as_ref(),
+                    Some(row),
+                );
+            }
+            stop_sql_work_count().unwrap()
+        };
+        let outside_work = prove_and_read(&outside);
+        start_sql_work_count();
+        outside.count_sql_work_on_this_handle();
+        for row in &rows {
+            assert_eq!(outside.retention_generation().unwrap(), 0);
+            assert_eq!(
+                outside
+                    .provider_intake_rows(1, Some(&row.intake_id), true)
+                    .unwrap(),
+                std::slice::from_ref(row),
+            );
+        }
+        let exact_reads = stop_sql_work_count().unwrap();
+        drop(outside);
+        let recovery_work = std::cell::Cell::new(0);
+        let result = Store::validate_full_snapshot(
+            &path,
+            "fixture-engine-rules",
+            |store| {
+                Ok::<_, StoreError>((prove_and_read(store), SemanticCertification::NotEstablished))
+            },
+            |store| {
+                recovery_work.set(prove_and_read(store));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(result.watermark.is_some());
+        assert_eq!(recovery_work.get(), outside_work);
+        eprintln!(
+            "provider-intake VM work: snapshot {}, separate read {outside_work}",
+            result.value,
+        );
+        assert_eq!(
+            result.value, exact_reads,
+            "the snapshot reopens each intake without repeating the Store-law pass",
+        );
     }
 
     #[test]

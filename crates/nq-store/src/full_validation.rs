@@ -81,15 +81,23 @@ impl Store {
             let _read_timing =
                 operation_timing::PhaseTiming::start("full_validation.snapshot_read");
 
+            let timing = operation_timing::PhaseTiming::start("full_validation.store_checks");
             store.validation = store
                 .inspect_open_validation(true, sidecar)
                 .map_err(E::from)?;
+            drop(timing);
+            let timing = operation_timing::PhaseTiming::start("full_validation.semantic_checks");
+            // The Store proof belongs to this pinned, query-only view.
+            store.validation.provider_intakes_validated_in_snapshot = true;
             let (value, semantic) = validate(&store)?;
+            store.validation.provider_intakes_validated_in_snapshot = false;
+            drop(timing);
             let bounds = store.validation.open_frontier.as_ref().ok_or_else(|| {
                 E::from(StoreError::Invariant("full snapshot lacks bounds".into()))
             })?;
             // Full chains and prior-covered content comparisons are expensive;
             // they belong to this read snapshot, never the publication guard.
+            let timing = operation_timing::PhaseTiming::start("full_validation.history_certification");
             let frontier = HistoryFrontier::certify(
                 &snapshot,
                 None,
@@ -97,6 +105,7 @@ impl Store {
                 store.validation.prior.as_deref(),
             )
             .map_err(E::from)?;
+            drop(timing);
             let identity = store.store_identity().map_err(E::from)?;
             let retention = store.retention_report().map_err(E::from)?;
             let prior = store.prior_certification();
