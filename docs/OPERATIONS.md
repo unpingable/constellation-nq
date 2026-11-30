@@ -963,6 +963,12 @@ watermark and prints its commitment digest. An existing store has no
 watermark until its first engine open or explicit full validation; that first
 validation costs a full validation.
 
+The full engine semantic pass audits watcher-run history through status
+validation. This traversal checks run-result linkage, resource outcomes
+and profile identities for all retained runs before reopening status events.
+Explicit full validation still performs a whole-store audit inside its
+existing snapshot.
+
 ### Retention lookup allocation
 
 Proof-bearing expiry batches build a transaction-scoped lookup for evaluation
