@@ -10107,7 +10107,12 @@ fn validate_local_diagnostic_artifact_origin_modes(
             frontier.max_rowid("watcher_runs").unwrap_or(i64::MIN),
             frontier.max_rowid("evaluation_runs").unwrap_or(i64::MIN),
         ),
-        None => any_evaluation.to_owned(),
+        // The full pass can build one membership set for all run-only
+        // origins instead of scanning the unindexed trigger for each run.
+        None => "local.run_id IN (
+            SELECT trigger_run_id FROM evaluation_runs WHERE trigger_run_id IS NOT NULL
+        )"
+        .to_owned(),
     };
     let invalid_run_only_local: Option<String> = connection
         .query_row(
@@ -21935,6 +21940,52 @@ mod tests {
             .commit_non_success_collection_with_artifact(&collection, &result, Some(&artifact))
             .expect("equivalent exact-second completion spellings commit");
         store.validate().expect("exact-second artifact validates");
+    }
+
+    #[test]
+    fn full_run_only_origin_validation_scans_trigger_history_once() {
+        let (mut store, profile) = configured_store();
+        for index in 0..32 {
+            let suffix = format!("evaluated-{index}");
+            commit_ordinary_evaluated_for_crash(&mut store, &profile, &suffix);
+        }
+        let mut last = None;
+        for index in 0..32 {
+            let suffix = format!("run-only-{index}");
+            let collection = rejected_fixture_collection(&mut store, "fixture-a", &suffix, &profile);
+            let result = non_success_status(&collection.run.run_id, "fixture-a", &suffix);
+            let artifact = run_only_diagnostic_artifact(&collection, &suffix);
+            store
+                .commit_non_success_collection_with_artifact(&collection, &result, Some(&artifact))
+                .unwrap();
+            last = Some((collection.run.run_id, artifact.artifact_id));
+        }
+
+        start_sql_work_count();
+        store.count_sql_work_on_this_handle();
+        validate_local_diagnostic_artifact_origin_modes(&store.connection, Scope::FULL).unwrap();
+        let work = stop_sql_work_count().unwrap();
+
+        let (run_id, artifact_id) = last.unwrap();
+        store
+            .connection
+            .execute_batch("DROP TRIGGER immutable_evaluation_runs_update")
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE evaluation_runs SET trigger_run_id = ?1 WHERE evaluation_id = ?2",
+                params![run_id, "evaluation-evaluated-31"],
+            )
+            .unwrap();
+        assert!(matches!(
+            validate_local_diagnostic_artifact_origin_modes(&store.connection, Scope::FULL),
+            Err(StoreError::Integrity(message))
+                if message == format!("run-only diagnostic artifact {artifact_id} is not bound to one canonical non-success run")
+        ));
+
+        eprintln!("full run-only origin validation: {work} SQLite VM steps");
+        assert!(work < 3000, "repeated evaluation scans: {work} SQLite VM steps");
     }
 
     #[test]

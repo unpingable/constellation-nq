@@ -772,6 +772,11 @@ certificate publication still use short serialized sections. A non-WAL database
 retains full serialized validation before WAL conversion; hot-journal recovery,
 capacity and identity refusal remain unchanged.
 
+Full validation checks run-only diagnostic origins against one set of
+evaluation trigger identities. This avoids repeating an evaluation history
+scan for each run-only origin. A run-only origin that names a run with a
+triggered evaluation still fails validation.
+
 A certificate is published only if the database file, connection change counters,
 store identity and retention boundary still match the validated snapshot after
 successor recovery. A concurrent commit or a recovered completion leaves the
