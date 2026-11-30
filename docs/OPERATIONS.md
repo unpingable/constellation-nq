@@ -241,6 +241,8 @@ schema v4, and the exact schema-v3 artifact shipped in the qualified `v0.1.0`
 release. `admin upgrade` validates the complete source schema and stored
 semantics, creates and reopens a digest-addressed backup for each transition,
 and applies v3-to-v4 and then v4-to-v5 transactionally.
+Status verification of the exact v3 source reads the legacy status and
+evaluation history in one snapshot before any migration backup or write.
 Historical v3 watcher runs retain explicit `provider_intake_not_recorded`
 gaps; the migration manufactures neither provider identities, raw captures,
 durable acknowledgments, nor diagnostic artifacts that the source never

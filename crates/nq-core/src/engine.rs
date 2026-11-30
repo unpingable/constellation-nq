@@ -10349,7 +10349,9 @@ pub fn status_snapshot_v3(store: &Store) -> Result<StatusSnapshotV3, EngineError
     // evaluation bound, history validation and projections all read one
     // committed state, so status commits that land during the capture
     // cannot invalidate it; they belong to the next snapshot.
-    store.with_read_snapshot(|store, _| match engine_semantic_state(store) {
+    // Status derives its own bounds from the tables it reads. The same
+    // transaction can verify an exact legacy source before migration.
+    store.with_read_transaction(|store| match engine_semantic_state(store) {
         Some((frontier, state)) => status_snapshot_v3_with(store, |status_through, through| {
             latest_evaluations_since(store, &frontier, &state, status_through, through)
         }),

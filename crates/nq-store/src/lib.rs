@@ -7392,11 +7392,25 @@ impl Store {
         E: From<StoreError>,
         F: FnOnce(&Self, &HistoryFrontier) -> Result<T, E>,
     {
+        self.with_read_transaction(|store| {
+            let bounds = HistoryFrontier::capture_bounds(&store.connection).map_err(E::from)?;
+            read(store, &bounds)
+        })
+    }
+
+    /// Run a read in one deferred SQLite transaction without capturing a
+    /// history frontier. The first database read establishes the snapshot.
+    pub fn with_read_transaction<T, E>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+    {
         let snapshot = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)
             .map_err(StoreError::from)
             .map_err(E::from)?;
-        let bounds = HistoryFrontier::capture_bounds(&snapshot).map_err(E::from)?;
-        let value = read(self, &bounds)?;
+        let value = read(self)?;
         drop(snapshot);
         Ok(value)
     }
