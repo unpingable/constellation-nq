@@ -6,6 +6,7 @@
 //! evidence. Durable facts are append-only. The two mutable tables are explicitly
 //! rebuildable pointers to the latest finding and status events.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -11163,6 +11164,7 @@ fn validate_provider_intake_selection(
     connection: &Connection,
     selection: IntakeSelection<'_>,
 ) -> Result<(), StoreError> {
+    const MAX_ADMISSIONS: usize = 32;
     let invalid_run: Option<(String, i64, i64)> = connection
         .query_row(
             &format!(
@@ -11279,6 +11281,9 @@ fn validate_provider_intake_selection(
         selection.intake_correspondence()
     ))?;
     let rows = statement.query_map([], stored_provider_intake_row)?;
+    // The live correspondence cursor pins the SQLite read view for the
+    // nested admission lookups. Keep decoded facts only for this pass.
+    let mut admissions = BTreeMap::new();
     for row in rows {
         let stored = row?;
         let parse_digest = |name: &str, value: String| {
@@ -11374,7 +11379,17 @@ fn validate_provider_intake_selection(
             finished_at: stored.finished_at.clone(),
             received_at: stored.received_at.clone(),
         };
-        validate_provider_admission(connection, &intake, false)?;
+        let admission_id = &intake.provider_admission_id;
+        if admissions.len() == MAX_ADMISSIONS && !admissions.contains_key(admission_id) {
+            admissions.clear();
+        }
+        let admission = match admissions.entry(admission_id.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(read_provider_admission_facts(connection, admission_id)?)
+            }
+        };
+        admission.validate_intake(&intake)?;
         let digests = provider_intake_digests(&intake)?;
         if digests.context_digest != stored.context_digest
             || digests.interpretation_digest != stored.interpretation_digest
@@ -13538,12 +13553,56 @@ fn is_admitted_collection(collection: &CollectionInput) -> bool {
         })
 }
 
-#[allow(clippy::too_many_lines)]
-fn validate_provider_admission(
+struct ProviderAdmissionFacts {
+    instance_id: String,
+    source_admission_id: String,
+    config_digest: String,
+    helper_artifact_digest: String,
+    profile_semantic_id: String,
+    evaluator_artifact_digest: String,
+    admission_context_digest: String,
+    profile_id: String,
+    profile_version: String,
+    profile_digest: String,
+    protocol_version: String,
+    semantic_id: String,
+    contract_digest: String,
+    lock_digest: String,
+    execution_digest: String,
+    provider_matches_source: bool,
+}
+
+impl ProviderAdmissionFacts {
+    fn validate_intake(&self, intake: &ProviderIntakeInput) -> Result<(), StoreError> {
+        if intake.instance_id != self.instance_id
+            || intake.source_admission_id != self.source_admission_id
+            || intake.provider_config_digest.as_str() != self.config_digest
+            || intake.provider_artifact_digest.as_str() != self.helper_artifact_digest
+            || intake.profile_semantic_id.as_str() != self.profile_semantic_id
+            || intake.evaluator_artifact_digest.as_str() != self.evaluator_artifact_digest
+            || intake.admission_context_digest.as_str() != self.admission_context_digest
+            || intake.profile_id != self.profile_id
+            || intake.profile_version != self.profile_version
+            || intake.profile_digest != self.profile_digest
+            || intake.provider_protocol_identity != self.protocol_version
+            || intake.provider_semantic_id.as_str() != self.semantic_id
+            || !self.provider_matches_source
+            || self.contract_digest != intake.provider_admission_id
+            || self.lock_digest != intake.binding_digest
+            || self.execution_digest != intake.execution_identity_digest.as_str()
+        {
+            return Err(StoreError::Invariant(
+                "provider intake identity does not match NQ-owned admission facts".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_provider_admission_facts(
     connection: &Connection,
-    intake: &ProviderIntakeInput,
-    require_current: bool,
-) -> Result<(), StoreError> {
+    admission_id: &str,
+) -> Result<ProviderAdmissionFacts, StoreError> {
     let admission = connection
         .query_row(
             "SELECT admission.instance_id, admission.config_digest,
@@ -13562,7 +13621,7 @@ fn validate_provider_admission(
              JOIN admission_records AS admission
                ON admission.admission_id = provider.source_admission_id
              WHERE provider.provider_admission_id = ?1",
-            [&intake.provider_admission_id],
+            [admission_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -13591,61 +13650,63 @@ fn validate_provider_admission(
         .optional()?
         .ok_or_else(|| {
             StoreError::Invariant(format!(
-                "provider intake names missing admission {}",
-                intake.provider_admission_id
+                "provider intake names missing admission {admission_id}"
             ))
         })?;
     let conformance = CanonicalDocument::from_canonical_bytes(admission.10).map_err(|error| {
         StoreError::Integrity(format!(
-            "provider admission {} conformance is not canonical: {error}",
-            intake.provider_admission_id
+            "provider admission {admission_id} conformance is not canonical: {error}"
         ))
     })?;
     let expected_semantic = local_provider_semantic_id(&admission.9, &conformance)?.into_string();
     let contract = CanonicalDocument::from_canonical_bytes(admission.16).map_err(|error| {
         StoreError::Integrity(format!(
-            "provider admission {} contract is not canonical: {error}",
-            intake.provider_admission_id
+            "provider admission {admission_id} contract is not canonical: {error}"
         ))
     })?;
     let source_lock = CanonicalDocument::from_canonical_bytes(admission.18).map_err(|error| {
         StoreError::Integrity(format!(
-            "provider admission {} source lock is not canonical: {error}",
-            intake.provider_admission_id
+            "provider admission {admission_id} source lock is not canonical: {error}"
         ))
     })?;
     let source_execution =
         CanonicalDocument::from_canonical_bytes(admission.19).map_err(|error| {
             StoreError::Integrity(format!(
-                "provider admission {} source execution identity is not canonical: {error}",
-                intake.provider_admission_id
+                "provider admission {admission_id} source execution identity is not canonical: {error}"
             ))
         })?;
-    if intake.instance_id != admission.0
-        || intake.source_admission_id != admission.11
-        || intake.provider_config_digest.as_str() != admission.1
-        || intake.provider_artifact_digest.as_str() != admission.2
-        || intake.profile_semantic_id.as_str() != admission.3
-        || intake.evaluator_artifact_digest.as_str() != admission.4
-        || intake.admission_context_digest.as_str() != admission.5
-        || intake.profile_id != admission.6
-        || intake.profile_version != admission.7
-        || intake.profile_digest != admission.8
-        || intake.provider_protocol_identity != admission.9
-        || intake.provider_semantic_id.as_str() != expected_semantic
-        || admission.12 != expected_semantic
-        || admission.13 != admission.2
-        || admission.14 != admission.9
-        || admission.15 != admission.1
-        || contract.digest() != admission.17
-        || contract.digest() != intake.provider_admission_id
-        || source_lock.digest() != intake.binding_digest
-        || source_execution.digest() != intake.execution_identity_digest.as_str()
-    {
-        return Err(StoreError::Invariant(
-            "provider intake identity does not match NQ-owned admission facts".into(),
-        ));
-    }
+    let provider_matches_source = admission.12 == expected_semantic
+        && admission.13 == admission.2
+        && admission.14 == admission.9
+        && admission.15 == admission.1
+        && contract.digest() == admission.17;
+    Ok(ProviderAdmissionFacts {
+        instance_id: admission.0,
+        source_admission_id: admission.11,
+        config_digest: admission.1,
+        helper_artifact_digest: admission.2,
+        profile_semantic_id: admission.3,
+        evaluator_artifact_digest: admission.4,
+        admission_context_digest: admission.5,
+        profile_id: admission.6,
+        profile_version: admission.7,
+        profile_digest: admission.8,
+        protocol_version: admission.9,
+        semantic_id: expected_semantic,
+        contract_digest: contract.digest().to_owned(),
+        lock_digest: source_lock.digest().to_owned(),
+        execution_digest: source_execution.digest().to_owned(),
+        provider_matches_source,
+    })
+}
+
+fn validate_provider_admission(
+    connection: &Connection,
+    intake: &ProviderIntakeInput,
+    require_current: bool,
+) -> Result<(), StoreError> {
+    read_provider_admission_facts(connection, &intake.provider_admission_id)?
+        .validate_intake(intake)?;
     if require_current {
         let current: Option<(String, Option<String>, String)> = connection
             .query_row(
@@ -15721,6 +15782,74 @@ mod tests {
 
     fn sidecar(path: &Path) -> ValidationWatermark {
         serde_json::from_slice(&std::fs::read(history_scope::watermark_path(path)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn provider_history_reuses_admission_facts_without_reusing_intake_verdicts() {
+        let (mut store, profile) = configured_store();
+        let append = |store: &mut Store, index| {
+            let collection = retention_collection(store, &profile, &format!("proof-{index}"), TIME);
+            let intake_id = collection.intake.intake_id.clone();
+            commit_admitted_fixture(store, collection).unwrap();
+            intake_id
+        };
+        for index in 0..8 {
+            append(&mut store, index);
+        }
+        let frontier = HistoryFrontier::capture_bounds(&store.connection).unwrap();
+        for index in 8..15 {
+            append(&mut store, index);
+        }
+        let last = append(&mut store, 15);
+        let admissions: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(DISTINCT provider_admission_id) FROM provider_intake_attempts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(admissions, 1, "both passes encounter repeat admissions");
+        let measure = |scope| {
+            start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            validate_provider_intake_invariants(&store.connection, scope).unwrap();
+            stop_sql_work_count().unwrap()
+        };
+        let full_work = measure(Scope::FULL);
+        let tail_work = measure(Scope::after(&frontier));
+
+        // A later intake can name the same admission and carry different
+        // identity fields. Hits must still validate each intake independently.
+        store
+            .connection
+            .execute_batch("DROP TRIGGER immutable_provider_intake_attempts_update")
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE provider_intake_attempts SET binding_digest = ?1 WHERE intake_id = ?2",
+                params![digest("substituted binding"), last],
+            )
+            .unwrap();
+        let point = store.provider_intake(&last).unwrap_err().to_string();
+        assert!(
+            point.contains("provider intake identity does not match NQ-owned admission facts"),
+            "{point}",
+        );
+        for scope in [Scope::FULL, Scope::after(&frontier)] {
+            assert_eq!(
+                validate_provider_intake_invariants(&store.connection, scope)
+                    .unwrap_err()
+                    .to_string(),
+                point,
+            );
+        }
+        eprintln!("provider admission proof work: full {full_work}, tail {tail_work}");
+        assert!(
+            full_work <= 4510 && tail_work <= 3450,
+            "provider proof repeats admission SQL ({full_work} full, {tail_work} tail)",
+        );
     }
 
     #[test]
