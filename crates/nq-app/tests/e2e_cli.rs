@@ -657,7 +657,7 @@ max_file_bytes = 67108864
     let backup_path = root.join("activated-copy.db");
     let restored_path = root.join("activated-restored.db");
     let copy = nq_store::Store::open_read_only(&config.database_path).unwrap();
-    copy.backup_verified(&backup_path).unwrap();
+    let backup = copy.backup_verified(&backup_path).unwrap();
     drop(copy);
     let restore_args = [
         "restore",
@@ -665,6 +665,22 @@ max_file_bytes = 67108864
         restored_path.to_str().unwrap(),
     ];
     assert!(!run(nq, &predecessor_config, &restore_args).status.success());
+    let wrong = nq_protocol::sha256_bytes(b"another backup").to_string();
+    let refused = run(
+        nq,
+        &predecessor_config,
+        &[
+            restore_args[0],
+            restore_args[1],
+            restore_args[2],
+            "--replay-index",
+            previous_index.as_deref().unwrap(),
+            "--expected-current-backup-digest",
+            &wrong,
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("pinned current backup"));
     let restored = success(run(
         nq,
         &predecessor_config,
@@ -674,6 +690,8 @@ max_file_bytes = 67108864
             restore_args[2],
             "--replay-index",
             previous_index.as_deref().unwrap(),
+            "--expected-current-backup-digest",
+            &backup.sha256,
         ],
     ));
     assert_eq!(

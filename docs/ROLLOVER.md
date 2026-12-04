@@ -281,8 +281,12 @@ reconcile their custody rather than switch back to the old writer.
 Keep the most recent activated index and its exact archive chain. Keep the old
 index and original database through the rollback and recovery window. For
 disaster recovery from a verified copy of an activated database, use
-`nq restore BACKUP DESTINATION --replay-index INDEX`. This verifies the paired
-index against the database binding and publishes it before the main file.
+`nq restore BACKUP DESTINATION --replay-index INDEX
+--expected-current-backup-digest TRUSTED_DIGEST`. Retain the digest of the
+latest quiesced active backup independently of the backup directory. An older
+valid copy with the same predecessor index cannot satisfy that pin. The
+command verifies the paired index against the database binding and publishes
+it before the main file.
 Use the expected current predecessor seal in the restored runtime configuration.
 Restoring older bytes and deliberately substituting their matching configuration
 and index together is an operator custody operation. Preserve the latest

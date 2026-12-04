@@ -366,6 +366,9 @@ pub struct RestoreArgs {
     /// Exact replay index for an activated successor archive.
     #[arg(long)]
     replay_index: Option<PathBuf>,
+    /// Independently retained digest of the latest quiesced active backup.
+    #[arg(long)]
+    expected_current_backup_digest: Option<String>,
 }
 
 /// Administrative maintenance.
@@ -755,7 +758,13 @@ pub async fn run(options: Nq) -> Result<()> {
         Command::Doctor => doctor(&options.config, options.json),
         Command::Backup(arguments) => backup(&options.config, &arguments.destination, options.json),
         Command::Restore(arguments) => {
-            restore(&arguments.backup, &arguments.destination, arguments.replay_index.as_deref(), options.json)
+            restore(
+                &arguments.backup,
+                &arguments.destination,
+                arguments.replay_index.as_deref(),
+                arguments.expected_current_backup_digest.as_deref(),
+                options.json,
+            )
         }
         Command::Admin { command } => admin_command(&options.config, command, options.json),
         Command::Findings { command } => findings_command(&options.config, &command),
@@ -2475,17 +2484,31 @@ fn backup(config_path: &Path, destination: &Path, json_output: bool) -> Result<(
     )
 }
 
-fn restore(backup: &Path, destination: &Path, replay_index: Option<&Path>, json_output: bool) -> Result<()> {
+fn restore(
+    backup: &Path, destination: &Path, replay_index: Option<&Path>,
+    expected_current_backup_digest: Option<&str>, json_output: bool,
+) -> Result<()> {
     if destination.exists() {
         bail!(
             "restore destination already exists: {}",
             destination.display()
         );
     }
-    let source = Store::open_read_only(backup)?;
+    let source = if let Some(expected) = expected_current_backup_digest {
+        validate_sha256(expected)?;
+        require_quiescent_backup(backup)?;
+        if digest_file(backup)? != expected {
+            bail!("backup bytes do not match the independently pinned current backup");
+        }
+        Store::open_immutable(backup)?
+    } else {
+        Store::open_read_only(backup)?
+    };
     let activation = source.replay_activation()?;
-    if activation.is_some() != replay_index.is_some() {
-        bail!("supply --replay-index exactly when restoring an activated successor");
+    if activation.is_some() != replay_index.is_some()
+        || activation.is_some() != expected_current_backup_digest.is_some()
+    {
+        bail!("activated restore requires --replay-index and an independent --expected-current-backup-digest");
     }
     source.validate()?;
     let source_artifacts = nq_core::engine::validate_diagnostic_artifact_history(&source)?;
@@ -2534,6 +2557,12 @@ fn restore(backup: &Path, destination: &Path, replay_index: Option<&Path>, json_
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("remove a stale validation watermark"),
         }
+        if let Some(expected) = expected_current_backup_digest {
+            require_quiescent_backup(backup)?;
+            if digest_file(backup)? != expected {
+                bail!("pinned backup changed during restore");
+            }
+        }
         let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if let Some(binding) = &activation {
@@ -2580,6 +2609,25 @@ fn restore(backup: &Path, destination: &Path, replay_index: Option<&Path>, json_
         }),
         json_output,
     )
+}
+
+fn require_quiescent_backup(backup: &Path) -> Result<()> {
+    if !fs::symlink_metadata(backup)?.is_file() {
+        bail!("pinned backup must be a regular, standalone database");
+    }
+    for suffix in ["-wal", "-journal"] {
+        let mut sidecar = backup.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(Path::new(&sidecar)) {
+            Ok(metadata) if !metadata.is_file() || metadata.len() != 0 => {
+                bail!("pinned backup has an outstanding SQLite journal");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn diagnostic_artifact_preservation_value(
