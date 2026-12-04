@@ -11762,8 +11762,13 @@ fn validate_run_results(connection: &Connection, scope: Scope<'_>) -> Result<(),
         )));
     }
 
-    validate_admitted_evaluation_closures(connection, scope, &runs)?;
-    validate_admitted_run_result_documents(connection, scope, &runs)?;
+    let mut evaluations = RunEvaluationIndex::new(scope);
+    validate_admitted_evaluation_closures(connection, scope, &runs, &mut evaluations)?;
+    // Autocommit callers do not pin the view across the two checks.
+    if connection.is_autocommit() {
+        evaluations = RunEvaluationIndex::new(scope);
+    }
+    validate_admitted_run_result_documents(connection, scope, &runs, &mut evaluations)?;
 
     let invalid_evaluation_trigger: Option<String> = connection
         .query_row(
@@ -11862,14 +11867,13 @@ impl<'a> RunEvaluationIndex<'a> {
     }
 
     /// The evaluations of the run at `run_rowid`, when this index answers it
-    /// exactly; `None` sends the run to the per-run lookup. Each run is taken
-    /// once.
-    fn take(
+    /// exactly. A run outside the index's scope uses the per-run lookup.
+    fn get(
         &mut self,
         run_id: &str,
         run_rowid: i64,
         connection: &Connection,
-    ) -> Result<Option<Vec<i64>>, StoreError> {
+    ) -> Result<Option<&[i64]>, StoreError> {
         let bound = if self.scope.is_full() {
             None
         } else {
@@ -11897,8 +11901,8 @@ impl<'a> RunEvaluationIndex<'a> {
         }
         Ok(self
             .built
-            .as_mut()
-            .map(|by_run| by_run.remove(run_id).unwrap_or_default()))
+            .as_ref()
+            .map(|by_run| by_run.get(run_id).map_or(&[][..], Vec::as_slice)))
     }
 }
 
@@ -11922,6 +11926,7 @@ fn validate_admitted_evaluation_closures(
     connection: &Connection,
     scope: Scope<'_>,
     runs: &str,
+    covered: &mut RunEvaluationIndex<'_>,
 ) -> Result<(), StoreError> {
     let admitted_runs = {
         let mut statement = connection.prepare(&format!(
@@ -11946,15 +11951,14 @@ fn validate_admitted_evaluation_closures(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut covered = RunEvaluationIndex::new(scope);
     for (run_id, expected_detector_identity, expected_evaluator_artifact, run_rowid) in
         admitted_runs
     {
-        let evaluations = if let Some(rowids) = covered.take(&run_id, run_rowid, connection)? {
+        let evaluations = if let Some(rowids) = covered.get(&run_id, run_rowid, connection)? {
             evaluations_by_rowid(
                 connection,
                 "evaluation_id, detector_digest, evaluator_artifact_digest",
-                &rowids,
+                rowids,
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -12016,6 +12020,7 @@ fn validate_admitted_run_result_documents(
     connection: &Connection,
     scope: Scope<'_>,
     runs: &str,
+    covered: &mut RunEvaluationIndex<'_>,
 ) -> Result<(), StoreError> {
     let admitted_results = {
         let mut statement = connection.prepare(&format!(
@@ -12043,12 +12048,11 @@ fn validate_admitted_run_result_documents(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut covered = RunEvaluationIndex::new(scope);
     for (run_id, instance_id, report_id, report_status, semantic_digest, detail, run_rowid) in
         admitted_results
     {
-        let evaluations = if let Some(rowids) = covered.take(&run_id, run_rowid, connection)? {
-            evaluations_by_rowid(connection, "detail_json", &rowids, |row| {
+        let evaluations = if let Some(rowids) = covered.get(&run_id, run_rowid, connection)? {
+            evaluations_by_rowid(connection, "detail_json", rowids, |row| {
                 row.get::<_, Vec<u8>>(0)
             })?
         } else {
@@ -15905,6 +15909,39 @@ mod tests {
         assert!(
             full_work <= 4510 && tail_work <= 3450,
             "provider proof repeats admission SQL ({full_work} full, {tail_work} tail)",
+        );
+    }
+
+    #[test]
+    fn pinned_run_result_audits_share_one_evaluation_membership_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run-result-membership.db");
+        certified_crash_fixture(&path);
+        let mut store = Store::open(&path).unwrap();
+        let profile = fixture_descriptor_digest();
+        for index in 0..32 {
+            commit_ordinary_evaluated_received(
+                &mut store, &profile, &format!("membership-{index}"),
+                "2026-07-18T12:00:00.000Z",
+            );
+        }
+
+        let measure = || {
+            start_sql_work_count();
+            store.count_sql_work_on_this_handle();
+            validate_run_results(&store.connection, Scope::FULL).unwrap();
+            stop_sql_work_count().unwrap()
+        };
+        let separate = measure();
+        let snapshot = Transaction::new_unchecked(
+            &store.connection, TransactionBehavior::Deferred,
+        ).unwrap();
+        HistoryFrontier::capture_bounds(&snapshot).unwrap();
+        let pinned = measure();
+        println!("run-result SQLite VM operations: pinned={pinned}, separate={separate}");
+        assert!(
+            pinned + 128 < separate,
+            "pinned checks must share one evaluation scan: pinned={pinned}, separate={separate}"
         );
     }
 

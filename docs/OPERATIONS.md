@@ -944,7 +944,10 @@ includes selection and cloning. For `nq admin validate --full`, the
 `full_validation.semantic_checks` and `full_validation.history_certification`.
 Use their timings to distinguish Store checks, Core history validation and
 commitment calculation. Keep the exit status and publication result alongside
-the timings. Logging errors are ignored, but stderr writes
+the timings. Within a pinned SQLite transaction, the admitted-run closure
+and result checks share the evaluation-to-run lookup. Each still reads and
+validates its exact evidence. Autocommit audits rebuild the lookup between
+checks. No lookup is carried across validation calls. Logging errors are ignored, but stderr writes
 can block and diagnostic overhead is part of the observation. Limits, validation
 rules, scheduling and detector decisions remain governed by their existing
 contracts.
