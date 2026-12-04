@@ -149,6 +149,23 @@ Historical reads still name their archive explicitly: transparent cross-store
 lookup, automatic disposal, activation, restoration and rollback are not
 provided.
 
+For one admitted observation, use its exact five-field reference and the
+archive seal recorded when the archive was created:
+
+```sh
+/path/to/archive/bin/nq observations export --reference reference.json \
+  --archive /path/to/archive --archive-seal "$archive_seal"
+```
+
+Use the preserved binary from an archive created with a version supporting
+this command. Keep the archive in stable, read-only custody during the query.
+The command verifies the selected archive and reads the observation from that
+database. It returns the same historical-custody record as a live-store
+export, without loading the live configuration. Each explicit archive query
+runs full verification of the selected archive. Ordinary exports consult only
+the configured live store. A seal cannot recover source bytes already expired
+before the archive was created.
+
 Keep the archive and matching inspection configuration while they are needed for
 recovery or investigation. Removing disposable inspection outputs does not remove
 the archive; deleting an archive destroys historical records and requires its own

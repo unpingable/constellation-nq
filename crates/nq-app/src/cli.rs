@@ -437,6 +437,12 @@ pub enum ObservationsCommand {
         /// Strict bounded JSON file containing the five detector evidence fields.
         #[arg(long)]
         reference: PathBuf,
+        /// Read from this explicitly selected sealed archive.
+        #[arg(long, requires = "archive_seal")]
+        archive: Option<PathBuf>,
+        /// Expected seal from the archive custody record.
+        #[arg(long, requires = "archive")]
+        archive_seal: Option<String>,
     },
 }
 
@@ -3207,13 +3213,23 @@ fn status_command(config_path: &Path, command: &StatusCommand) -> Result<()> {
 }
 
 fn observations_command(config_path: &Path, command: &ObservationsCommand) -> Result<()> {
-    let ObservationsCommand::Export { reference } = command;
+    let ObservationsCommand::Export {
+        reference,
+        archive,
+        archive_seal,
+    } = command;
     let bytes = crate::bounded_input::read(reference, 65_536)?;
     let document = nq_protocol::decode_json_document(&bytes, 65_536)?;
     let evidence: nq_core::observation_export::ObservationReferenceV1 =
         serde_json::from_value(document)?;
-    let config = NqConfig::load(config_path)?;
-    let store = Store::open_read_only(&config.database_path)?;
+    let store = match (archive, archive_seal) {
+        (Some(path), Some(seal)) => crate::archive::open_verified_history(path, seal)?,
+        (None, None) => {
+            let config = NqConfig::load(config_path)?;
+            Store::open_read_only(&config.database_path)?
+        }
+        _ => bail!("archive and archive seal must be supplied together"),
+    };
     print_value(
         &nq_core::observation_export::export_admitted_observation(&store, &evidence.into())?,
         true,

@@ -190,6 +190,69 @@ max_file_bytes = 67108864
     );
     assert_eq!(exported["standing"], "historical_custody_only");
     assert_eq!(exported["reference_time_basis"], "native_observation_time");
+    let archive = root.join("observation-archive");
+    let archive_path = archive.to_str().unwrap();
+    let sealed = success(run(
+        nq,
+        &config_path,
+        &["--json", "admin", "archive", "--destination", archive_path],
+    ));
+    let seal = sealed["seal"].as_str().expect("archive seal");
+    let archived_nq = archive.join("bin/nq");
+    let historical = success(run(
+        archived_nq.to_str().unwrap(),
+        &root.join("missing-live-config.toml"),
+        &[
+            "observations",
+            "export",
+            "--reference",
+            reference_path,
+            "--archive",
+            archive_path,
+            "--archive-seal",
+            seal,
+        ],
+    ));
+    assert_eq!(historical, exported);
+    let wrong_seal = run(
+        nq,
+        &config_path,
+        &[
+            "observations",
+            "export",
+            "--reference",
+            reference_path,
+            "--archive",
+            archive_path,
+            "--archive-seal",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+    );
+    assert!(!wrong_seal.status.success());
+    assert!(String::from_utf8_lossy(&wrong_seal.stderr).contains("requested archive seal"));
+    assert!(wrong_seal.stdout.is_empty());
+    fs::OpenOptions::new()
+        .append(true)
+        .open(archive.join("db/nq.db"))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"changed archive"))
+        .unwrap();
+    let damaged = run(
+        nq,
+        &config_path,
+        &[
+            "observations",
+            "export",
+            "--reference",
+            reference_path,
+            "--archive",
+            archive_path,
+            "--archive-seal",
+            seal,
+        ],
+    );
+    assert!(!damaged.status.success());
+    assert!(String::from_utf8_lossy(&damaged.stderr).contains("db/nq.db"));
+    assert!(damaged.stdout.is_empty());
     let projected_at = chrono::DateTime::parse_from_rfc3339(&indexed_at)
         .unwrap()
         .with_timezone(&chrono::Utc);

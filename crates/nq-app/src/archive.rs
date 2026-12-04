@@ -956,8 +956,22 @@ fn inject_staging_fault(fault: StagingFault, db: &Path) {
 /// Returns an error if the archive metadata, seal, manifest, per-file digests,
 /// file set, or (when the source was openable) the preserved database fail to
 /// verify, or if the archive format is unrecognized.
-#[allow(clippy::too_many_lines)]
 pub fn verify_archive(archive: &Path) -> Result<VerifyReport> {
+    let (report, _) = verify_archive_with_store(archive, None)?;
+    Ok(report)
+}
+
+/// Open an explicitly selected archive for historical custody reads.
+pub(crate) fn open_verified_history(archive: &Path, expected_seal: &str) -> Result<Store> {
+    let (_, store) = verify_archive_with_store(archive, Some(expected_seal))?;
+    store.context("archive has no readable historical database")
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_archive_with_store(
+    archive: &Path,
+    expected_seal: Option<&str>,
+) -> Result<(VerifyReport, Option<Store>)> {
     require_physical_directory(archive, "archive root")?;
     for control in [ARCHIVE_FILE, SEAL_FILE, MANIFEST_FILE] {
         require_regular_file(&archive.join(control), control)?;
@@ -983,6 +997,9 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport> {
     let seal = fs::read(archive.join(SEAL_FILE)).context("read seal")?;
     if seal != sha256_bytes(&metadata_bytes).as_bytes() {
         bail!("archive seal does not match ARCHIVE.json");
+    }
+    if expected_seal.is_some_and(|expected| seal != expected.as_bytes()) {
+        bail!("requested archive seal does not match the selected archive");
     }
 
     // These fields are duplicated projections of the exact verifier identity.
@@ -1078,7 +1095,7 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport> {
                 metadata.complete_history,
                 metadata.retention.as_ref(),
             )?;
-            Some((counts, retention))
+            Some((counts, retention, store))
         }
         (true, Err(error)) => {
             return Err(error).context(
@@ -1100,12 +1117,12 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport> {
             None
         }
     };
-    let (historical_counts, historical_retention) = match historical_counts {
-        Some((counts, retention)) => (Some(counts), Some(retention)),
-        None => (None, None),
+    let (historical_counts, historical_retention, historical_store) = match historical_counts {
+        Some((counts, retention, store)) => (Some(counts), Some(retention), Some(store)),
+        None => (None, None, None),
     };
 
-    Ok(VerifyReport {
+    let report = VerifyReport {
         archive: archive.to_path_buf(),
         archive_format: metadata.archive_format,
         archive_seal: String::from_utf8(seal).context("archive seal is not UTF-8")?,
@@ -1183,7 +1200,8 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport> {
             .map(|retention| retention.generation == 0),
         historical_retention,
         grants_authority: false,
-    })
+    };
+    Ok((report, historical_store))
 }
 
 fn enumerate_relative(root: &Path, dir: &Path) -> Result<Vec<String>> {
