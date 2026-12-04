@@ -443,6 +443,12 @@ pub enum ObservationsCommand {
         /// Expected seal from the archive custody record.
         #[arg(long, requires = "archive")]
         archive_seal: Option<String>,
+        /// Retained JSON output from a successful full archive-verify.
+        #[arg(long, requires_all = ["archive", "verification_receipt_digest"])]
+        verification_receipt: Option<PathBuf>,
+        /// Expected digest of the exact receipt bytes, from trusted custody.
+        #[arg(long, requires = "verification_receipt")]
+        verification_receipt_digest: Option<String>,
     },
 }
 
@@ -3217,23 +3223,39 @@ fn observations_command(config_path: &Path, command: &ObservationsCommand) -> Re
         reference,
         archive,
         archive_seal,
+        verification_receipt,
+        verification_receipt_digest,
     } = command;
     let bytes = crate::bounded_input::read(reference, 65_536)?;
     let document = nq_protocol::decode_json_document(&bytes, 65_536)?;
     let evidence: nq_core::observation_export::ObservationReferenceV1 =
         serde_json::from_value(document)?;
-    let store = match (archive, archive_seal) {
-        (Some(path), Some(seal)) => crate::archive::open_verified_history(path, seal)?,
-        (None, None) => {
-            let config = NqConfig::load(config_path)?;
-            Store::open_read_only(&config.database_path)?
-        }
-        _ => bail!("archive and archive seal must be supplied together"),
+    let evidence = evidence.into();
+    let export = |store: &Store| {
+        Ok(nq_core::observation_export::export_admitted_observation(
+            store, &evidence,
+        )?)
     };
-    print_value(
-        &nq_core::observation_export::export_admitted_observation(&store, &evidence.into())?,
-        true,
-    )
+    let observation = match (
+        archive,
+        archive_seal,
+        verification_receipt,
+        verification_receipt_digest,
+    ) {
+        (Some(path), Some(seal), Some(receipt), Some(digest)) => {
+            crate::archive::reopen_verified_history(path, seal, receipt, digest)?.query(export)?
+        }
+        (Some(path), Some(seal), None, None) => {
+            crate::archive::open_verified_history(path, seal)?.query(export)?
+        }
+        (None, None, None, None) => {
+            let config = NqConfig::load(config_path)?;
+            let store = Store::open_read_only(&config.database_path)?;
+            export(&store)?
+        }
+        _ => bail!("archive options or verification receipt options are incomplete"),
+    };
+    print_value(&observation, true)
 }
 
 fn evaluations_command(config_path: &Path, command: &EvaluationsCommand) -> Result<()> {

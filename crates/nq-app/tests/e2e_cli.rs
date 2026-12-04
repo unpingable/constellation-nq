@@ -214,6 +214,78 @@ max_file_bytes = 67108864
         ],
     ));
     assert_eq!(historical, exported);
+    let receipt = run(
+        archived_nq.to_str().unwrap(),
+        &root.join("missing-live-config.toml"),
+        &["--json", "admin", "archive-verify", archive_path],
+    );
+    assert!(
+        receipt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&receipt.stderr)
+    );
+    let receipt_path = root.join("archive-verification.json");
+    fs::write(&receipt_path, &receipt.stdout).unwrap();
+    let receipt_digest = nq_protocol::sha256_bytes(&receipt.stdout).to_string();
+    let mut receipt_args = [
+        "observations",
+        "export",
+        "--reference",
+        reference_path,
+        "--archive",
+        archive_path,
+        "--archive-seal",
+        seal,
+        "--verification-receipt",
+        receipt_path.to_str().unwrap(),
+        "--verification-receipt-digest",
+        &receipt_digest,
+    ];
+    let reopened = success(run(
+        archived_nq.to_str().unwrap(),
+        &root.join("missing-live-config.toml"),
+        &receipt_args,
+    ));
+    assert_eq!(reopened, exported);
+
+    let incorrect_digest = nq_protocol::sha256_bytes(b"untrusted receipt").to_string();
+    receipt_args[11] = &incorrect_digest;
+    let receipt_refusal = run(nq, &config_path, &receipt_args);
+    assert!(!receipt_refusal.status.success());
+    assert!(receipt_refusal.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&receipt_refusal.stderr).contains("receipt digest"));
+    for (field, replacement, expected_error) in [
+        (
+            "archive_seal",
+            serde_json::json!(incorrect_digest),
+            "does not certify",
+        ),
+        (
+            "database_digest",
+            serde_json::json!(incorrect_digest),
+            "disagrees with the sealed database",
+        ),
+        (
+            "historical_database_verified",
+            serde_json::json!(false),
+            "does not certify",
+        ),
+    ] {
+        let mut changed: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+        changed[field] = replacement;
+        let changed = serde_json::to_vec(&changed).unwrap();
+        fs::write(&receipt_path, &changed).unwrap();
+        let pinned = nq_protocol::sha256_bytes(&changed).to_string();
+        let mut changed_args = receipt_args;
+        changed_args[11] = &pinned;
+        let refused = run(nq, &config_path, &changed_args);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(expected_error));
+    }
+    fs::write(&receipt_path, &receipt.stdout).unwrap();
+    receipt_args[11] = &receipt_digest;
+
     let wrong_seal = run(
         nq,
         &config_path,
@@ -253,6 +325,11 @@ max_file_bytes = 67108864
     assert!(!damaged.status.success());
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("db/nq.db"));
     assert!(damaged.stdout.is_empty());
+    let damaged_reuse = run(nq, &config_path, &receipt_args);
+    assert!(!damaged_reuse.status.success());
+    assert!(damaged_reuse.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&damaged_reuse.stderr).contains("db/nq.db"));
+
     let projected_at = chrono::DateTime::parse_from_rfc3339(&indexed_at)
         .unwrap()
         .with_timezone(&chrono::Utc);

@@ -2282,9 +2282,30 @@ impl Store {
     /// Open a sealed archive database through SQLite's immutable URI mode.
     /// SQLite neither consults nor creates journal/WAL sidecars for this handle.
     pub fn open_immutable(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let store = Self::connect_immutable(path.as_ref())?;
+        store.validate()?;
+        Ok(store)
+    }
+
+    /// Open an already verified archive for targeted historical reads.
+    ///
+    /// The caller must authenticate the whole file against a trusted full
+    /// verification result and keep the archive bytes and pathname stable
+    /// throughout the read. This opener checks schema identity and shape.
+    /// It creates no validation watermark and permits no writes.
+    ///
+    /// # Errors
+    /// Refuses if the archive cannot be opened or its schema does not match.
+    pub fn open_immutable_for_verified_history(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let store = Self::connect_immutable(path.as_ref())?;
+        store.validate_identity()?;
+        store.validate_shape()?;
+        Ok(store)
+    }
+
+    fn connect_immutable(path: &Path) -> Result<Self, StoreError> {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-        let path = path.as_ref();
         if !path.is_file() || std::fs::metadata(path)?.len() == 0 {
             return Err(StoreError::NotInitialized(path.to_path_buf()));
         }
@@ -2307,15 +2328,13 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        let store = Self {
+        Ok(Self {
             connection,
             path: Some(canonical_path),
             schema_mode: StoreSchemaMode::Current,
             validation: ValidationState::default(),
             capacity: None,
-        };
-        store.validate()?;
-        Ok(store)
+        })
     }
 
     /// Open the exact qualified v0.1.0 schema-v3 store read-only so the

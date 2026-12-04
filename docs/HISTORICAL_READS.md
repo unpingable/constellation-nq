@@ -161,10 +161,38 @@ Use the preserved binary from an archive created with a version supporting
 this command. Keep the archive in stable, read-only custody during the query.
 The command verifies the selected archive and reads the observation from that
 database. It returns the same historical-custody record as a live-store
-export, without loading the live configuration. Each explicit archive query
-runs full verification of the selected archive. Ordinary exports consult only
+export, without loading the live configuration. Ordinary exports consult only
 the configured live store. A seal cannot recover source bytes already expired
 before the archive was created.
+
+To reuse semantic verification, capture the JSON from a successful independent
+`archive-verify` run by the archive's trusted binary:
+
+```sh
+/path/to/archive/bin/nq --json admin archive-verify /path/to/archive > verified.json
+sha256sum verified.json
+```
+
+Require success before recording the receipt digest. Retain that digest
+(`sha256:` plus the printed hex) and the expected archive seal in trusted
+custody independent of the archive and receipt file. A digest supplied beside
+an untrusted receipt does not establish who performed verification.
+
+```sh
+/path/to/archive/bin/nq observations export --reference reference.json \
+  --archive /path/to/archive --archive-seal "$archive_seal" \
+  --verification-receipt verified.json \
+  --verification-receipt-digest "$trusted_receipt_digest"
+```
+
+This path checks the receipt, seals, file set, all manifest content and exact
+verifier identity. It then checks the schema and the requested observation's
+admission chain without replaying the archive's historical semantics. It still
+reads every manifested byte to authenticate the files. Copying or restoring the
+identical archive preserves receipt applicability. A different archive seal,
+database digest, verifier, or retention boundary causes refusal. Keep the
+archived files and their path stable during verification and reads. The
+independent `archive-verify` command always rechecks the full history.
 
 Keep the archive and matching inspection configuration while they are needed for
 recovery or investigation. Removing disposable inspection outputs does not remove

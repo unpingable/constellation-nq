@@ -11,7 +11,8 @@
 //! authority (the beta-1 historical-admission guarantee).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -173,7 +174,8 @@ pub struct ArchiveReport {
 }
 
 /// Outcome of archive verification. Carries integrity facts only; never standing.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyReport {
     /// The verified archive directory.
     pub archive: PathBuf,
@@ -749,11 +751,10 @@ fn write_manifest(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Verify the manifest lines against the on-disk content files. Returns the set
-/// of relative paths the manifest claims to cover.
-fn check_manifest(root: &Path) -> Result<Vec<String>> {
-    let manifest = fs::read_to_string(root.join(MANIFEST_FILE)).context("read manifest")?;
-    let mut covered = Vec::new();
+/// Verify exact manifest coverage and return the checked database digest.
+fn check_manifest(root: &Path, manifest: &str) -> Result<String> {
+    let mut covered = 0;
+    let mut database_digest = None;
     for (index, line) in manifest.lines().enumerate() {
         let (hex, relative) = line
             .split_once("  ")
@@ -776,16 +777,19 @@ fn check_manifest(root: &Path) -> Result<Vec<String>> {
         if actual != format!("sha256:{hex}") {
             bail!("content file {relative} does not match its manifest digest");
         }
-        covered.push(relative.to_owned());
+        covered += 1;
+        if relative == "db/nq.db" {
+            database_digest = Some(actual);
+        }
     }
-    if covered.len() != CONTENT_FILES.len() {
+    if covered != CONTENT_FILES.len() {
         bail!(
             "manifest covers {} content files, required exact coverage is {}",
-            covered.len(),
+            covered,
             CONTENT_FILES.len()
         );
     }
-    Ok(covered)
+    database_digest.context("manifest lacks the database digest")
 }
 
 /// Create a sealed cold archive of the configured live store.
@@ -962,16 +966,111 @@ pub fn verify_archive(archive: &Path) -> Result<VerifyReport> {
 }
 
 /// Open an explicitly selected archive for historical custody reads.
-pub(crate) fn open_verified_history(archive: &Path, expected_seal: &str) -> Result<Store> {
+pub(crate) fn open_verified_history(
+    archive: &Path,
+    expected_seal: &str,
+) -> Result<VerifiedHistory> {
     let (_, store) = verify_archive_with_store(archive, Some(expected_seal))?;
     store.context("archive has no readable historical database")
 }
 
-#[allow(clippy::too_many_lines)]
-fn verify_archive_with_store(
+/// Reuse a full verification result pinned independently of the archive.
+pub(crate) fn reopen_verified_history(
     archive: &Path,
-    expected_seal: Option<&str>,
-) -> Result<(VerifyReport, Option<Store>)> {
+    expected_seal: &str,
+    receipt_path: &Path,
+    expected_receipt_digest: &str,
+) -> Result<VerifiedHistory> {
+    let bytes = crate::bounded_input::read(receipt_path, 65_536)
+        .context("read archive verification receipt")?;
+    if sha256_bytes(&bytes) != expected_receipt_digest {
+        bail!("verification receipt digest does not match the expected digest");
+    }
+    let receipt: VerifyReport =
+        serde_json::from_slice(&bytes).context("parse archive verification receipt")?;
+    if receipt.archive_seal != expected_seal
+        || receipt.archive_format != ARCHIVE_FORMAT
+        || !receipt.integrity_verified
+        || receipt.historical_database_verified != Some(true)
+        || receipt.historical_admitted_report_semantics_verified != Some(true)
+        || receipt.historical_retention.is_none()
+        || receipt.grants_authority
+    {
+        bail!(
+            "verification receipt does not certify the requested archive's historical observations"
+        );
+    }
+    let checked = check_archive_integrity(archive, Some(expected_seal))?;
+    if receipt.database_digest != checked.database_digest
+        || !checked.metadata.source_openable
+        || receipt.historical_retention != checked.metadata.retention
+        || receipt.historical_complete_history != checked.metadata.complete_history
+    {
+        bail!("verification receipt disagrees with the sealed database or its retention boundary");
+    }
+    let store = Store::open_immutable_for_verified_history(&checked.database.path)
+        .context("reopen verified archived database for observation retrieval")?;
+    Ok(VerifiedHistory {
+        store,
+        database: checked.database,
+    })
+}
+
+pub(crate) struct VerifiedHistory {
+    store: Store,
+    database: CheckedDatabase,
+}
+
+impl VerifiedHistory {
+    pub(crate) fn query<T>(&self, read: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let value = read(&self.store)?;
+        self.database.require_unchanged()?;
+        Ok(value)
+    }
+}
+
+// Detect ordinary concurrent modifications and pathname replacement. Stable
+// read-only custody is still required while checking and querying an archive.
+struct CheckedDatabase {
+    path: PathBuf,
+    stamp: fs::Metadata,
+}
+
+impl CheckedDatabase {
+    fn require_unchanged(&self) -> Result<()> {
+        let stamp = require_regular_file(&self.path, "archived db/nq.db")?;
+        let before = &self.stamp;
+        if (
+            stamp.dev(),
+            stamp.ino(),
+            stamp.len(),
+            stamp.mtime(),
+            stamp.mtime_nsec(),
+            stamp.ctime(),
+            stamp.ctime_nsec(),
+        ) != (
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) {
+            bail!("archived db/nq.db changed during verification or retrieval");
+        }
+        Ok(())
+    }
+}
+
+struct CheckedArchive {
+    metadata: ArchiveMetadata,
+    seal: String,
+    database_digest: String,
+    database: CheckedDatabase,
+}
+
+fn check_archive_integrity(archive: &Path, expected_seal: Option<&str>) -> Result<CheckedArchive> {
     require_physical_directory(archive, "archive root")?;
     for control in [ARCHIVE_FILE, SEAL_FILE, MANIFEST_FILE] {
         require_regular_file(&archive.join(control), control)?;
@@ -1025,19 +1124,29 @@ fn verify_archive_with_store(
             "archive schema artifact digest is not supported by this verifier; use the archive's own bin/nq"
         );
     }
-    // ARCHIVE.json binds the manifest.
-    if metadata.manifest_sha256 != sha256_file(&archive.join(MANIFEST_FILE))? {
+    let database_path = archive.join("db/nq.db");
+    let database = CheckedDatabase {
+        stamp: require_regular_file(&database_path, "archived db/nq.db")?,
+        path: database_path,
+    };
+    // Hash and parse the same manifest bytes.
+    const MAX_MANIFEST_BYTES: usize = 4096;
+    let mut manifest = Vec::new();
+    fs::File::open(archive.join(MANIFEST_FILE))
+        .context("open manifest")?
+        .take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut manifest)
+        .context("read manifest")?;
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        bail!("archive manifest exceeds its byte bound");
+    }
+    if metadata.manifest_sha256 != sha256_bytes(&manifest) {
         bail!("MANIFEST.sha256 does not match the sealed manifest digest");
     }
-    // The manifest binds every content file (missing/substituted/corrupt refuse).
-    let covered = check_manifest(archive)?;
-    let required_coverage = CONTENT_FILES
-        .iter()
-        .map(|relative| (*relative).to_owned())
-        .collect::<Vec<_>>();
-    if covered != required_coverage {
-        bail!("manifest does not provide exact required content coverage");
-    }
+    let database_digest = check_manifest(
+        archive,
+        std::str::from_utf8(&manifest).context("manifest is not UTF-8")?,
+    )?;
 
     // The archived verifier must be the exact tool identity sealed in archive
     // metadata *and* the exact verifier executing now. Comparing only two
@@ -1064,7 +1173,10 @@ fn verify_archive_with_store(
     }
 
     // No unmanifested file may be present (insertion detection).
-    let mut expected: Vec<String> = required_coverage;
+    let mut expected: Vec<String> = CONTENT_FILES
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
     expected.extend([SEAL_FILE, ARCHIVE_FILE, MANIFEST_FILE].map(str::to_owned));
     expected.push("db".to_owned());
     expected.push("bin".to_owned());
@@ -1079,6 +1191,26 @@ fn verify_archive_with_store(
         bail!("archive contains an unmanifested entry: {extra}");
     }
 
+    Ok(CheckedArchive {
+        metadata,
+        seal: String::from_utf8(seal).context("archive seal is not UTF-8")?,
+        database_digest,
+        database,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_archive_with_store(
+    archive: &Path,
+    expected_seal: Option<&str>,
+) -> Result<(VerifyReport, Option<VerifiedHistory>)> {
+    let CheckedArchive {
+        metadata,
+        seal,
+        database_digest,
+        database,
+    } = check_archive_integrity(archive, expected_seal)?;
+
     // Historical database verification independently attempts a strictly
     // read-only open of the self-contained archived DB (never the live store).
     // The sealed source_openable flag cannot be downgraded to bypass semantic
@@ -1086,7 +1218,7 @@ fn verify_archive_with_store(
     // refuses as a metadata contradiction.
     let historical_counts = match (
         metadata.source_openable,
-        Store::open_immutable(archive.join("db/nq.db")),
+        Store::open_immutable(&database.path),
     ) {
         (true, Ok(store)) => {
             let counts = validate_historical_semantics(&store)?;
@@ -1125,8 +1257,8 @@ fn verify_archive_with_store(
     let report = VerifyReport {
         archive: archive.to_path_buf(),
         archive_format: metadata.archive_format,
-        archive_seal: String::from_utf8(seal).context("archive seal is not UTF-8")?,
-        database_digest: sha256_file(&archive.join("db/nq.db"))?,
+        archive_seal: seal,
+        database_digest,
         integrity_verified: true,
         historical_database_verified: historical_counts.as_ref().map(|_| true),
         historical_admitted_report_semantics_verified: historical_counts.as_ref().map(|_| true),
@@ -1201,7 +1333,11 @@ fn verify_archive_with_store(
         historical_retention,
         grants_authority: false,
     };
-    Ok((report, historical_store))
+    database.require_unchanged()?;
+    Ok((
+        report,
+        historical_store.map(|store| VerifiedHistory { store, database }),
+    ))
 }
 
 fn enumerate_relative(root: &Path, dir: &Path) -> Result<Vec<String>> {
@@ -2447,6 +2583,22 @@ mod tests {
             validate_notification_delivery_history(&store).expect("valid notification baseline"),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn checked_database_refuses_replacement_with_identical_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db");
+        let replacement = root.path().join("replacement");
+        fs::write(&path, b"same bytes").unwrap();
+        fs::write(&replacement, b"same bytes").unwrap();
+        let database = CheckedDatabase {
+            stamp: fs::metadata(&path).unwrap(),
+            path,
+        };
+        database.require_unchanged().unwrap();
+        fs::rename(replacement, &database.path).unwrap();
+        assert!(database.require_unchanged().is_err());
     }
 
     #[test]
