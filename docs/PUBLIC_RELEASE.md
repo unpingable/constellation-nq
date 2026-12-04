@@ -1,5 +1,34 @@
 # Constellation NQ source and integration guide
 
+## NQ 0.2.6 integrated candidate
+
+The `dev/operator-beta` line combines maintained NQ packaging, the deployed
+Main and Ops performance changes, and replay-protected rollover. The candidate
+package revision is `0.2.6+integrated-candidate.1` for Jammy amd64. Its build
+receipt and accompanying deployment manifest pin the six executables, exact
+source, checksums and retained rollback inputs.
+
+- Status export keeps bounded evaluation and status checks, including the
+  indexed finding-event join. It preserves the status wire contract.
+- Audited current-evidence paths for supported profiles select the evidence
+  used by the current check and avoid duplicating report preparation. The
+  existing guarded historical path remains available when proof is insufficient.
+- Ordinary expiry skips redundant candidate revalidation where its exact
+  source proof permits it. Qualified expiry moves the full baseline
+  foreign-key check outside the writer lock and reconciles the read snapshot at
+  writer admission. Full validation reuses provider proofs within its pinned
+  snapshot and retains the complete independent validation path.
+- A replay-protected successor denies intake until the exact predecessor
+  index is authenticated and activated. Sealed archives remain independently
+  verifiable. Explicit historical reads can retrieve and verify individual
+  observations using the archived evidence and the archive seal.
+
+Package installation is inert. Keep the Main native admission and the Ops
+generation migration as separate changes. See the
+[integrated migration procedure](ROLLOVER.md#integrated-candidate-migration)
+and [historical reads](HISTORICAL_READS.md). Field acceptance and activation
+require their own results and owner decision.
+
 ## NQ 0.2.6 bounded-history retention candidate
 
 The source tree is version 0.2.6, an unreleased candidate: bounded history

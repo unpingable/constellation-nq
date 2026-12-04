@@ -29,6 +29,11 @@ pub mod capacity;
 pub mod operation_timing;
 mod full_validation;
 pub use full_validation::FullValidation;
+mod prepared_evidence;
+pub use prepared_evidence::PreparedEvidenceSnapshot;
+use prepared_evidence::PreparedSource;
+mod current_evidence;
+pub use current_evidence::PreparedCurrentEvidenceSnapshot;
 mod history_scope;
 mod retention;
 mod replay_index;
@@ -1941,6 +1946,7 @@ pub struct Store {
     schema_mode: StoreSchemaMode,
     predecessor_index: std::cell::OnceCell<replay_index::ReplayIndex>,
     validation: ValidationState,
+    prepared_handle: std::sync::Arc<()>,
 }
 
 /// What this handle has proven about history, and through which frontier.
@@ -1983,6 +1989,8 @@ struct ValidationState {
     /// Lazily built index, by run, of the evaluations beyond one reference
     /// frontier (the rowid bound it starts after, and the index).
     run_evaluations_beyond: std::cell::RefCell<Option<(i64, history_scope::RunEvaluations)>>,
+    /// An uncovered relation owned only by the current read snapshot.
+    snapshot_run_evaluations: std::cell::RefCell<Option<history_scope::RunEvaluationSnapshot>>,
 }
 
 impl Default for ValidationState {
@@ -2000,6 +2008,7 @@ impl Default for ValidationState {
             certified: std::cell::RefCell::new(None),
             run_evaluations: std::cell::RefCell::new(None),
             run_evaluations_beyond: std::cell::RefCell::new(None),
+            snapshot_run_evaluations: std::cell::RefCell::new(None),
         }
     }
 }
@@ -2112,6 +2121,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: Some(envelope),
         };
         store.validate()?;
@@ -2450,6 +2460,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         inspection.validate_identity()?;
@@ -2478,6 +2489,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: Some(envelope),
         };
         if let Some(full) = require_full {
@@ -2526,6 +2538,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         store.validate_on_open(false)?;
@@ -2554,6 +2567,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         store.validate_identity()?;
@@ -2625,6 +2639,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         })
     }
@@ -2652,6 +2667,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         store.validate_v3_upgrade_source()?;
@@ -2682,6 +2698,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         validate_v4_upgrade_source_connection(&store.connection)?;
@@ -2738,6 +2755,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         store.validate()?;
@@ -2859,6 +2877,7 @@ impl Store {
             certified: std::cell::RefCell::new(certified),
             run_evaluations: std::cell::RefCell::new(None),
             run_evaluations_beyond: std::cell::RefCell::new(None),
+            snapshot_run_evaluations: std::cell::RefCell::new(None),
         })
     }
 
@@ -4310,11 +4329,16 @@ impl Store {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| StoreError::Invariant("artifact sequence cursor overflowed".into()))?;
-        let mut statement = self.connection.prepare(
+        let range = if after_sequence.is_some() {
+            "artifact_sequence > ?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let mut statement = self.connection.prepare(&format!(
             "SELECT artifact_id FROM diagnostic_artifact_commitments
-             WHERE ?1 IS NULL OR artifact_sequence > ?1
-             ORDER BY artifact_sequence LIMIT ?2",
-        )?;
+             WHERE {range}
+             ORDER BY artifact_sequence LIMIT ?2"
+        ))?;
         let artifact_ids = statement
             .query_map(params![after_sequence, limit], |row| {
                 row.get::<_, String>(0)
@@ -4652,7 +4676,81 @@ impl Store {
             &CollectionReceipt,
         ) -> Result<AdmittedCollectionCompletion<T>, E>,
     {
+        self.commit_admitted_collection_inner(collection, None, validate, |view, receipt, _| {
+            build(view, receipt)
+        })
+    }
+
+    /// The same atomic admitted commit with one consumed prepared source.
+    /// Resolve its handle, generation and pre-read stamp after `validate` and
+    /// immediately before insertion; changed stamps reconcile exact full source.
+    pub fn commit_admitted_collection_prepared_validated<T, E, P, F>(
+        &mut self,
+        collection: &CollectionInput,
+        prepared: PreparedEvidenceSnapshot,
+        validate: P,
+        build: F,
+    ) -> Result<ProviderIntakeCommit<T>, E>
+    where
+        E: From<StoreError>,
+        P: FnOnce(&Self, &HistoryFrontier) -> Result<(), E>,
+        F: FnOnce(&AdmittedCollectionView<'_, '_>, &CollectionReceipt, EvidenceSnapshot)
+            -> Result<AdmittedCollectionCompletion<T>, E>,
+    {
+        self.commit_admitted_collection_inner(
+            collection, Some(PreparedSource::Full(prepared)), validate,
+            |view, receipt, snapshot| {
+                let snapshot = snapshot.ok_or_else(|| E::from(StoreError::Invariant(
+                    "prepared collection lost its resolved snapshot".into(),
+                )))?;
+                build(view, receipt, snapshot)
+            },
+        )
+    }
+
+    /// Ordinary admitted completion with a separately scoped current-evidence
+    /// proof. Unreferenced older bytes are outside that proof. Diagnostic
+    /// artifacts require the existing complete-source path and are refused.
+    pub fn commit_admitted_collection_current_prepared_validated<T, E, P, F>(
+        &mut self,
+        collection: &CollectionInput,
+        prepared: PreparedCurrentEvidenceSnapshot,
+        validate: P,
+        build: F,
+    ) -> Result<ProviderIntakeCommit<T>, E>
+    where
+        E: From<StoreError>,
+        P: FnOnce(&Self, &HistoryFrontier) -> Result<(), E>,
+        F: FnOnce(&AdmittedCollectionView<'_, '_>, &CollectionReceipt, EvidenceSnapshot)
+            -> Result<AdmittedCollectionCompletion<T>, E>,
+    {
+        self.commit_admitted_collection_inner(
+            collection, Some(PreparedSource::Current(Box::new(prepared))), validate,
+            |view, receipt, snapshot| {
+                let snapshot = snapshot.ok_or_else(|| E::from(StoreError::Invariant(
+                    "current prepared collection lost its resolved snapshot".into(),
+                )))?;
+                build(view, receipt, snapshot)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep the original atomic rollback boundary in one body.
+    fn commit_admitted_collection_inner<T, E, P, F>(
+        &mut self,
+        collection: &CollectionInput,
+        prepared: Option<PreparedSource>,
+        validate: P,
+        build: F,
+    ) -> Result<ProviderIntakeCommit<T>, E>
+    where
+        E: From<StoreError>,
+        P: FnOnce(&Self, &HistoryFrontier) -> Result<(), E>,
+        F: FnOnce(&AdmittedCollectionView<'_, '_>, &CollectionReceipt, Option<EvidenceSnapshot>)
+            -> Result<AdmittedCollectionCompletion<T>, E>,
+    {
         let _timing = operation_timing::PhaseTiming::start("store.admitted_commit");
+        let current_only = prepared.as_ref().is_some_and(PreparedSource::is_current);
         validate_collection(collection).map_err(E::from)?;
         if !is_admitted_collection(collection) {
             return Err(E::from(StoreError::Invariant(
@@ -4690,20 +4788,44 @@ impl Store {
         validate(self, &bounds)?;
         drop(prevalidation_timing);
         let insertion_timing = operation_timing::PhaseTiming::start("store.collection_insert");
+        // The proof is checked after validate, immediately before our first
+        // insertion. No caller-supplied changed flag or reusable stamp escapes.
+        let prepared = prepared.map(|proof| {
+            proof.require_instance(&collection.run.instance_id)?;
+            proof.resolve(self, &transaction)
+        })
+            .transpose().map_err(E::from)?;
         let receipt = insert_collection(&transaction, collection).map_err(E::from)?;
         if receipt.report_sequence.is_none() || receipt.semantic_digest.is_none() {
             return Err(E::from(StoreError::Invariant(
                 "admitted collection did not allocate its report identity".into(),
             )));
         }
+        let snapshot = prepared.map(|proof| {
+            let Some(SubmissionInput { disposition: SubmissionDisposition::Admitted(report), .. }) =
+                collection.submission.as_ref() else {
+                    return Err(StoreError::Invariant("prepared collection lacks its admitted report".into()));
+                };
+            proof.finish(&transaction, Some((
+                &collection.run.instance_id, &report.report_id,
+                receipt.report_sequence.ok_or_else(|| StoreError::Invariant(
+                    "prepared collection lacks its report sequence".into(),
+                ))?,
+            )))
+        }).transpose().map_err(E::from)?;
         drop(insertion_timing);
         let build_timing = operation_timing::PhaseTiming::start("store.admitted_build");
         let completion = {
             let view = AdmittedCollectionView {
                 transaction: &transaction,
             };
-            build(&view, &receipt)?
+            build(&view, &receipt, snapshot)?
         };
+        if current_only && completion.diagnostic_artifact.is_some() {
+            return Err(E::from(StoreError::Invariant(
+                "current-evidence preparation is ordinary only; diagnostic artifacts require complete source".into(),
+            )));
+        }
         drop(build_timing);
         let validation_timing = operation_timing::PhaseTiming::start("store.admitted_insert_validate");
         validate_admitted_completion(collection, &receipt, &completion).map_err(E::from)?;
@@ -5159,13 +5281,18 @@ impl Store {
         after_run_id: Option<&str>,
     ) -> Result<Vec<LegacyProviderIntakeGapRow>, StoreError> {
         validate_public_limit(limit)?;
-        let mut statement = self.connection.prepare(
+        let range = if after_run_id.is_some() {
+            "run_id > ?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let mut statement = self.connection.prepare(&format!(
             "SELECT run_id, source_schema_version, source_schema_artifact_digest,
                     limitation_code, detail_json, migrated_at
              FROM legacy_v3_watcher_run_intake_gaps
-             WHERE ?1 IS NULL OR run_id > ?1
-             ORDER BY run_id LIMIT ?2",
-        )?;
+             WHERE {range}
+             ORDER BY run_id LIMIT ?2"
+        ))?;
         statement
             .query_map(params![after_run_id, limit], |row| {
                 Ok(LegacyProviderIntakeGapRow {
@@ -5295,10 +5422,15 @@ impl Store {
         after_report_id: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
         validate_public_limit(limit)?;
+        let range = if after_report_id.is_some() {
+            "report_id > ?1"
+        } else {
+            "?1 IS NULL"
+        };
         let mut statement = self.connection.prepare(
             &format!(
                 "SELECT report_id FROM admitted_reports AS report
-             WHERE (?1 IS NULL OR report_id > ?1) AND {}
+             WHERE {range} AND {}
              ORDER BY report_id LIMIT ?2",
                 retention::full_source_condition(&self.connection, "report")?
             ),
@@ -5415,7 +5547,14 @@ impl Store {
         after_run_id: Option<&str>,
     ) -> Result<Vec<WatcherRunOutcomeRow>, StoreError> {
         validate_public_limit(limit)?;
-        let mut statement = self.connection.prepare(
+        // Keep the cursor a range constraint; a nullable OR scans the sorted
+        // index from its start again for every page of a full traversal.
+        let range = if after_run_id.is_some() {
+            "run.run_id > ?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let mut statement = self.connection.prepare(&format!(
             "SELECT run.run_id, run.request_id, run.instance_id, run.admission_id,
                     run.profile_id, run.profile_version, run.profile_digest,
                     admission.instance_id, admission.profile_id,
@@ -5427,10 +5566,10 @@ impl Store {
              FROM watcher_runs AS run
              LEFT JOIN admission_records AS admission
                ON admission.admission_id = run.admission_id
-             WHERE ?1 IS NULL OR run.run_id > ?1
+             WHERE {range}
              ORDER BY run.run_id
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        ))?;
         let rows = statement.query_map(params![after_run_id, limit], |row| {
             Ok(WatcherRunOutcomeRow {
                 run_id: row.get(0)?,
@@ -6979,6 +7118,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         store.validate_v3_upgrade_source()?;
@@ -7143,6 +7283,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         validate_v4_upgrade_source_connection(&store.connection)?;
@@ -7211,6 +7352,7 @@ impl Store {
 
     /// Explicit public schema-v5 to schema-v12 upgrade. It accepts the exact
     /// public v5 artifact only; unpublished lineage versions are not decoded.
+    #[allow(clippy::too_many_lines)] // Keep this established upgrade's verification order together.
     pub fn upgrade_v5_to_v12(
         path: impl AsRef<Path>,
         receipt: &UpgradeReceiptInput,
@@ -7259,6 +7401,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         let transaction = store
@@ -7426,6 +7569,7 @@ impl Store {
             schema_mode: StoreSchemaMode::LegacyUpgradeV14,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: Some(maintenance_envelope),
         };
         store.validate()?;
@@ -7579,6 +7723,7 @@ impl Store {
             schema_mode: StoreSchemaMode::Current,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: Some(envelope),
         };
         store.validate()?;
@@ -7663,6 +7808,7 @@ impl Store {
             schema_mode: StoreSchemaMode::LegacyUpgradeV13,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
             capacity: None,
         };
         store.validate()?;
@@ -7816,6 +7962,70 @@ impl Store {
             &HistoryFrontier,
         ) -> Result<(Vec<EvaluationCommitInput>, T), E>,
     {
+        self.commit_evaluations_inner(None, |_, _| Ok(()), |store, view, bounds, _| {
+            build(store, view, bounds)
+        })
+    }
+
+    /// Resolve one prepared source inside the original guarded transaction,
+    /// after `validate` and before detector construction or evaluation insertion.
+    /// `build` receives current metadata and citations with that resolved source.
+    pub fn commit_evaluations_prepared_validated<T, E, P, F>(
+        &mut self,
+        prepared: PreparedEvidenceSnapshot,
+        validate: P,
+        build: F,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+        P: FnOnce(&Self, &HistoryFrontier) -> Result<(), E>,
+        F: FnOnce(&Self, &AdmittedCollectionView<'_, '_>, &HistoryFrontier, EvidenceSnapshot)
+            -> Result<(Vec<EvaluationCommitInput>, T), E>,
+    {
+        self.commit_evaluations_inner(Some(PreparedSource::Full(prepared)), validate, |store, view, bounds, snapshot| {
+            let snapshot = snapshot.ok_or_else(|| E::from(StoreError::Invariant(
+                "prepared evaluation lost its resolved snapshot".into(),
+            )))?;
+            build(store, view, bounds, snapshot)
+        })
+    }
+
+    /// Resolve the separately scoped current-question source under the same
+    /// writer guard. The full prepared-evidence API retains its old contract.
+    pub fn commit_evaluations_current_prepared_validated<T, E, P, F>(
+        &mut self,
+        prepared: PreparedCurrentEvidenceSnapshot,
+        validate: P,
+        build: F,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+        P: FnOnce(&Self, &HistoryFrontier) -> Result<(), E>,
+        F: FnOnce(&Self, &AdmittedCollectionView<'_, '_>, &HistoryFrontier, EvidenceSnapshot)
+            -> Result<(Vec<EvaluationCommitInput>, T), E>,
+    {
+        self.commit_evaluations_inner(Some(PreparedSource::Current(Box::new(prepared))), validate,
+            |store, view, bounds, snapshot| {
+                let snapshot = snapshot.ok_or_else(|| E::from(StoreError::Invariant(
+                    "current prepared evaluation lost its resolved snapshot".into(),
+                )))?;
+                build(store, view, bounds, snapshot)
+            },
+        )
+    }
+
+    fn commit_evaluations_inner<T, E, P, F>(
+        &mut self,
+        prepared: Option<PreparedSource>,
+        validate: P,
+        build: F,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+        P: FnOnce(&Self, &HistoryFrontier) -> Result<(), E>,
+        F: FnOnce(&Self, &AdmittedCollectionView<'_, '_>, &HistoryFrontier, Option<EvidenceSnapshot>)
+            -> Result<(Vec<EvaluationCommitInput>, T), E>,
+    {
         let _timing = operation_timing::PhaseTiming::start("store.evaluation_commit");
         self.observe_retention_boundary().map_err(E::from)?;
         let validated = self.validation.store_validated.clone();
@@ -7823,11 +8033,15 @@ impl Store {
         let transaction = self.shared_immediate_transaction().map_err(E::from)?;
         let bounds = HistoryFrontier::capture_bounds(&transaction).map_err(E::from)?;
         let build_timing = operation_timing::PhaseTiming::start("store.evaluation_build");
+        validate(self, &bounds)?;
+        let snapshot = prepared.map(|proof| {
+            proof.resolve(self, &transaction)?.finish(&transaction, None)
+        }).transpose().map_err(E::from)?;
         let (evaluations, value) = {
             let view = AdmittedCollectionView {
                 transaction: &transaction,
             };
-            build(self, &view, &bounds)?
+            build(self, &view, &bounds, snapshot)?
         };
         drop(build_timing);
         let validation_timing = operation_timing::PhaseTiming::start("store.evaluation_insert_validate");
@@ -7882,8 +8096,9 @@ impl Store {
         })
     }
 
-    /// Run a read in one deferred SQLite transaction without capturing a
-    /// history frontier. The first database read establishes the snapshot.
+    /// Run a read in one deferred SQLite transaction. Current-schema stores
+    /// pin the evaluation tail for lookups within this snapshot. Legacy
+    /// upgrade verification uses the tables and bounds selected by its reader.
     pub fn with_read_transaction<T, E>(
         &self,
         read: impl FnOnce(&Self) -> Result<T, E>,
@@ -7894,9 +8109,19 @@ impl Store {
         let snapshot = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)
             .map_err(StoreError::from)
             .map_err(E::from)?;
-        let value = read(self)?;
-        drop(snapshot);
-        Ok(value)
+        let _run_evaluations = if self.schema_mode == StoreSchemaMode::Current {
+            let through = snapshot
+                .query_row("SELECT MAX(rowid) FROM evaluation_runs", [], |row| {
+                    row.get::<_, Option<i64>>(0)
+                })
+                .map_err(StoreError::from)
+                .map_err(E::from)?
+                .unwrap_or(i64::MIN);
+            Some(history_scope::RunEvaluationSnapshotGuard::capture(self, through))
+        } else {
+            None
+        };
+        read(self)
     }
 
     /// Read the complete stable finding projection in opaque finding-id order.
@@ -10751,20 +10976,38 @@ const EXPIRED_CITATIONS_SQL: &str = "SELECT DISTINCT report.report_sequence, rep
                  WHERE report.instance_id = ?1 AND report.source_expired = 1
                  ORDER BY report.report_sequence";
 
-fn evidence_snapshot_from_connection(
+const ADMITTED_REPORT_COLUMNS: &str = "report_sequence, report_id, instance_id, profile_id,
+    profile_version, profile_digest, observed_at, received_at, report_status,
+    canonical_json, semantic_digest";
+
+fn decode_admitted_report(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedReportRow> {
+    Ok(AdmittedReportRow {
+        report_sequence: row.get(0)?,
+        report_id: row.get(1)?,
+        instance_id: row.get(2)?,
+        profile_id: row.get(3)?,
+        profile_version: row.get(4)?,
+        profile_digest: row.get(5)?,
+        observed_at: row.get(6)?,
+        received_at: row.get(7)?,
+        report_status: row.get(8)?,
+        canonical_json: row.get(9)?,
+        semantic_digest: row.get(10)?,
+    })
+}
+
+fn evidence_snapshot_metadata_from_connection(
     connection: &Connection,
     instance_ids: &[String],
-) -> Result<EvidenceSnapshot, StoreError> {
-    let mut instances = BTreeSet::new();
-    instances.extend(instance_ids.iter().cloned());
+) -> Result<(Vec<EvaluationWatermark>, Vec<AdmittedReportRow>), StoreError> {
+    let instances: BTreeSet<_> = instance_ids.iter().collect();
     let mut watermarks = Vec::with_capacity(instances.len());
-    let mut reports = Vec::new();
     let mut expired_citations = Vec::new();
     for instance_id in instances {
         let max_report_sequence: i64 = connection.query_row(
             "SELECT COALESCE(MAX(report_sequence), 0)
              FROM admitted_reports WHERE instance_id = ?1",
-            [&instance_id],
+            [instance_id],
             |row| row.get(0),
         )?;
         let watermark_received_at = if max_report_sequence == 0 {
@@ -10782,60 +11025,37 @@ fn evidence_snapshot_from_connection(
             max_report_sequence,
             watermark_received_at,
         });
-
-        // Source-expired reports are retained identities, not evidence.
-        let mut statement = connection.prepare(&format!(
-            "SELECT report_sequence, report_id, instance_id, profile_id,
-                    profile_version, profile_digest, observed_at, received_at,
-                    report_status, canonical_json, semantic_digest
-             FROM admitted_reports AS report
-             WHERE instance_id = ?1 AND report_sequence <= ?2 AND {}
-             ORDER BY report_sequence",
-            retention::full_source_condition(connection, "report")?
-        ))?;
-        let rows = statement.query_map(params![instance_id, max_report_sequence], |row| {
-            Ok(AdmittedReportRow {
-                report_sequence: row.get(0)?,
-                report_id: row.get(1)?,
-                instance_id: row.get(2)?,
-                profile_id: row.get(3)?,
-                profile_version: row.get(4)?,
-                profile_digest: row.get(5)?,
-                observed_at: row.get(6)?,
-                received_at: row.get(7)?,
-                report_status: row.get(8)?,
-                canonical_json: row.get(9)?,
-                semantic_digest: row.get(10)?,
-            })
-        })?;
-        reports.extend(rows.collect::<Result<Vec<_>, _>>()?);
         if retention::holes_schema(connection)? {
-            let mut statement = connection.prepare(
-                EXPIRED_CITATIONS_SQL,
-            )?;
-            let rows = statement.query_map([&instance_id], |row| {
-                Ok(AdmittedReportRow {
-                    report_sequence: row.get(0)?,
-                    report_id: row.get(1)?,
-                    instance_id: row.get(2)?,
-                    profile_id: row.get(3)?,
-                    profile_version: row.get(4)?,
-                    profile_digest: row.get(5)?,
-                    observed_at: row.get(6)?,
-                    received_at: row.get(7)?,
-                    report_status: row.get(8)?,
-                    canonical_json: row.get(9)?,
-                    semantic_digest: row.get(10)?,
-                })
-            })?;
-            expired_citations.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            let mut statement = connection.prepare(EXPIRED_CITATIONS_SQL)?;
+            expired_citations.extend(statement.query_map([instance_id], decode_admitted_report)?
+                .collect::<Result<Vec<_>, _>>()?);
         }
     }
-    Ok(EvidenceSnapshot {
-        watermarks,
-        reports,
-        expired_citations,
-    })
+    Ok((watermarks, expired_citations))
+}
+
+fn evidence_snapshot_from_connection(
+    connection: &Connection,
+    instance_ids: &[String],
+) -> Result<EvidenceSnapshot, StoreError> {
+    let (watermarks, expired_citations) =
+        evidence_snapshot_metadata_from_connection(connection, instance_ids)?;
+    let instances: BTreeSet<_> = instance_ids.iter().collect();
+    let mut reports = Vec::new();
+    for instance_id in instances {
+        // Source-expired reports are retained identities, not detector evidence.
+        let mut statement = connection.prepare(&format!(
+            "SELECT {ADMITTED_REPORT_COLUMNS} FROM admitted_reports AS report
+             WHERE instance_id = ?1 AND report_sequence <= ?2 AND {}
+             ORDER BY report_sequence",
+            retention::full_source_condition(connection, "report")?,
+        ))?;
+        let watermark = watermarks.iter().find(|mark| &mark.instance_id == instance_id)
+            .ok_or_else(|| StoreError::Invariant("evidence snapshot lacks instance watermark".into()))?;
+        reports.extend(statement.query_map(params![instance_id, watermark.max_report_sequence],
+            decode_admitted_report)?.collect::<Result<Vec<_>, _>>()?);
+    }
+    Ok(EvidenceSnapshot { watermarks, reports, expired_citations })
 }
 
 fn finding_snapshots_from_connection(
@@ -15564,6 +15784,16 @@ mod tests {
 
     use super::*;
 
+    mod prepared_evidence_tests {
+        use super::*;
+        include!("prepared_evidence_tests.rs");
+    }
+
+    mod history_paging_tests {
+        use super::*;
+        include!("history_paging_tests.rs");
+    }
+
     const TIME: &str = "2026-07-16T12:00:00.000Z";
     const ADMISSION_A: &str = "00000000-0000-4000-8000-000000000000";
     const BINDING_A: &str = "00000000-0000-4000-8000-000000000001";
@@ -16413,6 +16643,169 @@ mod tests {
         boundary
     }
 
+    // Real Store admission/expiry fixtures. These detector documents establish
+    // Store laws; they do not certify core profile semantics or CLI scheduling.
+    fn retention_window_fixture(path: &Path, tail: usize) -> Store {
+        let mut store = Store::initialize_with_capacity(path, 604800,
+            Some(if tail > 96 {512 * 1024 * 1024} else {128 * 1024 * 1024}), Some(1024 * 1024), Some(1024 * 1024)).unwrap();
+        store.append_genesis(&GenesisInput { genesis_id: "retention-window".into(),
+            legacy_manifest_digest: None, created_at: TIME.into(), detail: document(json!({})) }).unwrap();
+        let profile = append_fixture_descriptor(&mut store);
+        for i in 0..3 { commit_ordinary_evaluated_for_crash(&mut store, &profile, &format!("window-old-{i}")); }
+        if tail > 96 { drop(store); store=Store::open(path).unwrap(); }
+        for i in 0..tail { commit_ordinary_evaluated_received(&mut store, &profile,
+            &format!("window-recent-{i}"), "2100-01-02T00:00:01Z"); }
+        let definition = document(json!({"schema":"nq.saved-check-definition/v1",
+            "reference":"sqlite.retention-window", "source_identity":"retention-window",
+            "currentness_seconds":60, "name":"retention-window", "sql_text":"SELECT 1 WHERE 0",
+            "mode":"non_empty", "threshold":null,"column":null,"description":null}));
+        store.install_saved_check(&SavedCheckDefinitionInput {
+            definition_id:"retention-window-check".into(),stable_reference:"sqlite.retention-window".into(),
+            definition_digest:definition.digest().into(),definition,installed_at:TIME.into() }).unwrap();
+        drop(store);
+        let store=Store::open(path).unwrap();
+        store.record_validation_watermark(SemanticCertification::NotEstablished,"fixture-engine-rules").unwrap().unwrap();
+        store
+    }
+
+    fn retention_window_expire(store: &mut Store) -> Result<RetentionResult,StoreError> {
+        store.expire_ordinary_before_promoting("2100-01-01T00:00:00Z","fixture-engine-rules",Some(3),
+            |s,_,_| { s.validate()?; Ok::<_,StoreError>(SemanticCertification::NotEstablished) },
+            Some(|s:&Store,c:&ExpiryCandidates| {
+                for id in &c.report_ids { s.verify_admitted_snapshot(id)
+                    .map_err(|e|StoreError::Integrity(e.to_string()))?; }
+                for id in &c.intake_ids { s.provider_intake_raw_bytes(id)?; }
+                Ok(())
+            }))
+    }
+
+    #[test]
+    fn retention_baseline_fk_preparation_does_not_exclude_saved_check_writer() {
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("retention-window.db");
+        let mut store=retention_window_fixture(&path,12);
+        let before=store.retention_boundary().unwrap();let writer_path=path.clone();
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("baseline_foreign_key_check",Box::new(move |_| {
+            let began=std::time::Instant::now();
+            let result=std::thread::spawn(move || {
+                let mut writer=Store::open(&writer_path)?;
+                let detail=document(json!({"binding":{"fixture":"retention-window"}}));
+                assert!(writer.claim_saved_check_evaluation("retention-window-check","during-baseline-fk",TIME,&detail)?);
+                writer.append_saved_check_event(&SavedCheckEventInput { definition_id:"retention-window-check".into(),
+                    event_number:0,occurred_at:TIME.into(),outcome:"passed".into(),detail,
+                    evaluation_id:Some("during-baseline-fk".into()) })?;
+                Ok::<_,StoreError>(())
+            }).join().unwrap();
+            eprintln!("RETENTION_WRITER_RESULT elapsed_ms={} passed={}",began.elapsed().as_millis(),result.is_ok());
+            assert!(result.is_ok(),"baseline referential preparation excluded actual saved-check admission: {result:?}");
+            Ok(())
+        }))));
+        let error=retention_window_expire(&mut store).expect_err("concurrent saved-check commit invalidates prepared source");
+        assert!(matches!(error,StoreError::Refused(Refusal::HistoryChanged(_))),"{error}");
+        assert_eq!(store.retention_boundary().unwrap(),before);
+        assert_eq!(store.saved_check_event_by_evaluation_id("during-baseline-fk").unwrap().unwrap().outcome,"passed");
+    }
+
+    #[test]
+    fn retention_foreign_generation_during_baseline_refuses_second_retirement() {
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("foreign-retirement.db");
+        let mut store=retention_window_fixture(&path,12);let other=path.clone();
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("baseline_foreign_key_check",Box::new(move |_| {
+            std::thread::spawn(move || {
+                let mut writer=Store::open(other)?;
+                let retired=writer.expire_ordinary_before("2100-01-01T00:00:00Z")?;
+                assert_eq!(retired.boundary.generation,1);Ok::<_,StoreError>(())
+            }).join().unwrap()?;Ok(())
+        }))));
+        let error=retention_window_expire(&mut store).expect_err("foreign retirement invalidates preparation");
+        assert!(matches!(error,StoreError::Refused(Refusal::HistoryChanged(_))),"{error}");
+        assert_eq!(store.retention_boundary().unwrap().generation,1,"only the competing retirement committed");
+        store.validate().unwrap();
+    }
+
+    #[test]
+    fn retention_disabled_fk_connection_keeps_full_result_scan_and_rollback() {
+        use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("disabled-enforcement.db");
+        let mut store=retention_window_fixture(&path,12);let before=store.retention_boundary().unwrap();
+        store.connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("baseline_foreign_key_check",Box::new(move |_| {
+            observed.fetch_add(1,Ordering::SeqCst);let again=observed.clone();
+            retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("baseline_foreign_key_check",Box::new(move |c| {
+                again.fetch_add(1,Ordering::SeqCst);
+                c.execute_batch("INSERT INTO evaluation_watermarks VALUES('fallback-missing','fixture-a',0,NULL)")?;Ok(())
+            }))));Ok(())
+        }))));
+        let error=retention_window_expire(&mut store).expect_err("disabled enforcement requires explicit resulting FK check");
+        assert!(matches!(&error,StoreError::Integrity(t) if t.contains("surviving foreign-key references")),"{error}");
+        assert_eq!(calls.load(Ordering::SeqCst),2,"baseline plus original full resulting check");
+        assert_eq!(store.retention_boundary().unwrap(),before);
+        assert_eq!(store.connection.query_row("SELECT COUNT(*) FROM evaluation_watermarks WHERE evaluation_id='fallback-missing'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        store.connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();store.validate().unwrap();
+    }
+
+    #[test]
+    fn retention_real_held_guard_keeps_five_second_refusal() {
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("real-held-guard.db");
+        let mut store=retention_window_fixture(&path,12);
+        let contender=path.clone();
+        store.commit_evaluations_validated::<_,StoreError,_>(|_,_,_| {
+            let began=std::time::Instant::now();
+            let error=std::thread::spawn(move || Store::open(contender).map(|_|())).join().unwrap()
+                .expect_err("the actual guarded transaction excludes another writable opener");
+            assert!(matches!(error,StoreError::Refused(Refusal::Contention(ref t)) if t.contains("concurrent writer owns operation guard after bounded wait")));
+            assert!(began.elapsed()>=std::time::Duration::from_secs(5));
+            Ok((Vec::new(),()))
+        }).unwrap();
+    }
+
+    #[test]
+    fn retention_whole_operation_work_with_unchanged_tail() {
+        let scales=std::env::var("NQ_RETENTION_WORK_SCALES").ok().map(|x|x.split(',')
+            .map(|s|s.parse::<usize>().unwrap()).collect::<Vec<_>>()).unwrap_or_else(||vec![12,96]);
+        assert!(!scales.is_empty() && scales.iter().all(|n|*n<=16384));
+        for tail in scales {
+            let root=tempfile::tempdir().unwrap();let path=root.path().join("measured-expiry.db");
+            let mut store=retention_window_fixture(&path,tail);
+            let counting=std::env::var("NQ_RETENTION_WORK_COUNT").as_deref()!=Ok("0");
+            if counting { history_scope::start_sql_work_count();store.count_sql_work_on_this_handle(); }
+            let started=std::time::Instant::now();let result=retention_window_expire(&mut store).unwrap();
+            let elapsed=started.elapsed();let work=history_scope::stop_sql_work_count().unwrap_or(0);
+            assert!(result.deleted_rows>0);assert_eq!(result.boundary.report_floor,3);
+            assert_eq!(store.connection.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            store.validate().unwrap();
+            eprintln!("RETENTION_WHOLE_WORK tail={tail} counting={counting} sql_ticks={work} elapsed_us={} deleted_rows={}",elapsed.as_micros(),result.deleted_rows);
+        }
+    }
+
+    #[test]
+    fn retention_malformed_baseline_and_surviving_reference_never_commit() {
+        for malformed in [true,false] {
+            let root=tempfile::tempdir().unwrap();let path=root.path().join("refused-expiry.db");
+            let mut store=retention_window_fixture(&path,12);let before=store.retention_boundary().unwrap();
+            let reports:i64=store.connection.query_row("SELECT COUNT(*) FROM admitted_reports",[],|r|r.get(0)).unwrap();
+            let orphan="INSERT INTO evaluation_watermarks VALUES('missing-evaluation','fixture-a',0,NULL)";
+            if malformed {
+                let c=Connection::open(&path).unwrap();c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();c.execute_batch(orphan).unwrap();
+            } else {
+                retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("commit_boundary",Box::new(move |c| {
+                    c.execute_batch(orphan)?;Ok(())
+                }))));
+            }
+            let error=retention_window_expire(&mut store).expect_err("an orphan cannot commit expiry");
+            if malformed {
+                assert!(matches!(&error,StoreError::Integrity(t) if t.contains("foreign-key violations")),"{error}");
+            } else {
+                assert!(matches!(&error,StoreError::Sqlite(rusqlite::Error::SqliteFailure(code,_))
+                    if code.extended_code==rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),"actual deferred FK commit must reject: {error}");
+            }
+            assert_eq!(store.retention_boundary().unwrap(),before);
+            assert_eq!(store.connection.query_row("SELECT COUNT(*) FROM admitted_reports",[],|r|r.get::<_,i64>(0)).unwrap(),reports);
+            if !malformed { assert_eq!(store.connection.query_row("SELECT COUNT(*) FROM evaluation_watermarks WHERE evaluation_id='missing-evaluation'",[],|r|r.get::<_,i64>(0)).unwrap(),0);store.validate().unwrap(); }
+            eprintln!("RETENTION_FK_NEGATIVE malformed_baseline={malformed} refused=true error={error}");
+        }
+    }
+
     fn sidecar(path: &Path) -> ValidationWatermark {
         serde_json::from_slice(&std::fs::read(history_scope::watermark_path(path)).unwrap()).unwrap()
     }
@@ -16744,6 +17137,156 @@ mod tests {
             |_| Ok(true),
         ).unwrap();
         assert!(result.watermark.is_some(), "the next stable pass includes recovery");
+    }
+
+    #[test]
+    fn read_snapshot_admitted_run_lookups_do_not_rescan_the_tail() {
+        let mut measured = Vec::new();
+        for tail in [12usize, 96] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("admitted-run-tail.db");
+            certified_crash_fixture(&path);
+            let profile = fixture_descriptor_digest();
+            let reader = Store::open_read_only(&path).unwrap();
+            let mut writer = Store::open(&path).unwrap();
+            for index in 0..tail {
+                commit_ordinary_evaluated_received(
+                    &mut writer,
+                    &profile,
+                    &format!("tail-{index}"),
+                    TIME,
+                );
+            }
+            drop(writer);
+            let frontier = reader
+                .validated_history_frontier()
+                .expect("applied watermark");
+            assert_eq!(
+                frontier.evaluation_sequence, 3,
+                "the covered prefix stays fixed"
+            );
+            assert_eq!(
+                reader.open_frontier().unwrap().evaluation_sequence,
+                3,
+                "the status reader opened before the writer added the tail"
+            );
+            start_sql_work_count();
+            reader.count_sql_work_on_this_handle();
+            reader
+                .with_read_transaction(|store| {
+                    for index in 0..tail {
+                        let row = store
+                            .admitted_collection_for_run(&format!("run-tail-{index}"))?
+                            .expect("genuinely admitted collection");
+                        assert_eq!(row.evaluations, 1);
+                    }
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+            let work = stop_sql_work_count().expect("SQL work counter");
+            assert!(work > 0);
+            eprintln!("{tail} admitted run lookups: {work} SQLite operations");
+            measured.push(work);
+        }
+        assert!(
+            measured[1] <= measured[0] * 12,
+            "eight times the admitted-run tail must not cause quadratic lookup work: {measured:?}"
+        );
+    }
+
+    #[test]
+    fn read_snapshot_run_relations_include_post_open_commits_and_exclude_later_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("snapshot-run-relations.db");
+        certified_crash_fixture(&path);
+        let reader = Store::open_read_only(&path).unwrap();
+        let profile = fixture_descriptor_digest();
+        {
+            let mut writer = Store::open(&path).unwrap();
+            commit_ordinary_evaluated_received(&mut writer, &profile, "before-snapshot", TIME);
+        }
+        reader
+            .with_read_snapshot(|store, bounds| {
+                assert!(
+                    bounds.evaluation_sequence
+                        > store
+                            .store_validated_frontier()
+                            .unwrap()
+                            .evaluation_sequence,
+                    "the snapshot includes a commit after this reader opened"
+                );
+                for id in ["run-before-snapshot", "run-crash-a"] {
+                    let scalar = store
+                        .connection
+                        .prepare(&run_evaluations_sql("rowid", None))?
+                        .query_map([id], |row| row.get::<_, i64>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    assert!(!scalar.is_empty());
+                    assert_eq!(
+                        store.run_evaluation_rowids(id)?,
+                        scalar,
+                        "both newly visible and covered runs retain their complete ordered set"
+                    );
+                }
+                let mut writer = Store::open(&path)?;
+                commit_ordinary_evaluated_received(&mut writer, &profile, "during-snapshot", TIME);
+                assert!(
+                    store
+                        .run_evaluation_rowids("run-during-snapshot")?
+                        .is_empty(),
+                    "a later committed run is outside the captured snapshot"
+                );
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        assert_eq!(
+            reader
+                .run_evaluation_rowids("run-during-snapshot")
+                .unwrap()
+                .len(),
+            1,
+            "the next read includes the commit without inheriting a stale snapshot relation"
+        );
+    }
+
+    #[test]
+    fn read_snapshot_run_relations_are_released_after_error_and_unwind() {
+        for unwind in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("snapshot-run-recovery.db");
+            certified_crash_fixture(&path);
+            let reader = Store::open_read_only(&path).unwrap();
+            let profile = fixture_descriptor_digest();
+            {
+                let mut writer = Store::open(&path).unwrap();
+                commit_ordinary_evaluated_received(&mut writer, &profile, "before-error", TIME);
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reader.with_read_snapshot(|store, _| {
+                    assert_eq!(store.run_evaluation_rowids("run-before-error")?.len(), 1);
+                    if unwind {
+                        panic!("fixture snapshot unwind");
+                    }
+                    Err::<(), _>(StoreError::Invariant("fixture snapshot error".into()))
+                })
+            }));
+            assert_eq!(result.is_err(), unwind);
+            if let Ok(error) = result {
+                assert!(error.is_err());
+            }
+            {
+                let mut writer = Store::open(&path).unwrap();
+                commit_ordinary_evaluated_received(&mut writer, &profile, "after-error", TIME);
+            }
+            assert_eq!(
+                reader
+                    .run_evaluation_rowids("run-after-error")
+                    .unwrap()
+                    .len(),
+                1,
+                "failed read snapshots release both transaction and snapshot-only relation"
+            );
+        }
     }
 
     #[test]
@@ -18376,6 +18919,71 @@ mod tests {
         Ok(receipt)
     }
 
+    #[test]
+    fn scoped_admitted_runs_do_not_rescan_the_uncovered_evaluation_tail() {
+        let mut measured = Vec::new();
+        for rounds in [12usize, 96] {
+            let (mut store, profile_digest) = configured_store();
+            let frontier = HistoryFrontier::capture_bounds(&store.connection)
+                .expect("capture the certified prefix bounds");
+            // Real accepted store fixtures: independent evaluations coexist
+            // with admitted runs whose declared detector suite is empty.
+            // Each run still has to prove its exact (empty) evaluation set.
+            seed_association_history(&mut store, &profile_digest, rounds);
+            for index in 0..rounds {
+                let suffix = format!("uncovered-tail-{index}");
+                commit_admitted(
+                    &mut store,
+                    "fixture-a",
+                    &suffix,
+                    &profile_digest,
+                    document(json!({"tail": index})),
+                    format!("tail {index}\n").into_bytes(),
+                );
+            }
+            let before = logical_state_digest(&store.connection, b"scoped-tail-test")
+                .expect("original logical bytes");
+            let scope = Scope::after(&frontier);
+            let runs = run_result_scope(scope);
+            let mut covered = RunEvaluationIndex::new(scope);
+            start_sql_work_count();
+            history_scope::install_sql_work_counter(&store.connection);
+            validate_admitted_evaluation_closures(&store.connection, scope, &runs, &mut covered)
+                .expect("exact admitted detector and evaluator closure");
+            let closures = stop_sql_work_count().expect("count closure SQL work");
+            start_sql_work_count();
+            validate_admitted_run_result_documents(&store.connection, scope, &runs, &mut covered)
+                .expect("exact canonical admitted result documents");
+            let documents = stop_sql_work_count().expect("count document SQL work");
+            assert_eq!(
+                before,
+                logical_state_digest(&store.connection, b"scoped-tail-test")
+                    .expect("unchanged logical bytes"),
+                "read validation must preserve every stored byte"
+            );
+            eprintln!(
+                "{rounds} uncovered rounds: closures={closures}, documents={documents} SQL operations"
+            );
+            measured.push((closures, documents));
+        }
+        let [(small_closures, small_documents), (large_closures, large_documents)] =
+            measured.as_slice()
+        else {
+            unreachable!("two tail sizes")
+        };
+        assert!(*small_closures > 0 && *small_documents > 0);
+        // Eight times as many runs and evaluations permits sorting/constant
+        // work, but not a fresh tail scan for every admitted run.
+        assert!(
+            *large_closures <= small_closures * 16,
+            "admitted closure work rescans the uncovered tail per run: {measured:?}"
+        );
+        assert!(
+            *large_documents <= small_documents * 16,
+            "canonical result work rescans the uncovered tail per run: {measured:?}"
+        );
+    }
+
     fn commit_diagnostic_artifact_fixture(
         store: &mut Store,
         suffix: &str,
@@ -18386,6 +18994,18 @@ mod tests {
         Sha256Digest,
         Result<ProviderIntakeCommit<()>, StoreError>,
     ) {
+        diagnostic_artifact_fixture_with_current_proof(
+            store, suffix, profile_digest, artifact_evaluation_id, false,
+        )
+    }
+
+    fn diagnostic_artifact_fixture_with_current_proof(
+        store: &mut Store,
+        suffix: &str,
+        profile_digest: &str,
+        artifact_evaluation_id: &str,
+        current_only: bool,
+    ) -> (String, Sha256Digest, Result<ProviderIntakeCommit<()>, StoreError>) {
         let detector_digest = digest(&format!("diagnostic-detector-{suffix}"));
         let evaluator_digest = typed_digest(&format!("diagnostic-evaluator-{suffix}"));
         let mut identity = fixture_identity();
@@ -18436,7 +19056,7 @@ mod tests {
             "completed_at": TIME,
             "fixture": suffix,
         }));
-        let result = store.commit_admitted_collection(&collection, |_view, receipt| {
+        let build = |_view: &AdmittedCollectionView<'_, '_>, receipt: &CollectionReceipt| {
             let report_sequence = receipt.report_sequence.expect("pending report sequence");
             Ok::<_, StoreError>(AdmittedCollectionCompletion {
                 value: (),
@@ -18493,7 +19113,23 @@ mod tests {
                     observed_at: TIME.to_owned(),
                 },
             })
-        });
+        };
+        let result = if current_only {
+            let lineage = EvaluationFindingLineage {
+                instance_id: "fixture-a".into(), detector_id: "fixture.detector".into(),
+                detector_version: "1".into(), detector_digest: detector_digest.clone(),
+                profile_id: "fixture.health".into(), profile_version: "1".into(),
+                profile_digest: profile_digest.into(), profile_semantic_id: digest("profile-semantic"),
+                subject_json: document(json!("fixture:fixture-a")).as_bytes().to_vec(),
+                condition_name: "fixture.detector".into(), basis_json: document(json!({})).as_bytes().to_vec(),
+            };
+            let proof = store.prepare_current_evidence_snapshot(&lineage).unwrap().unwrap();
+            store.commit_admitted_collection_current_prepared_validated(
+                &collection, proof, |_, _| Ok(()), |view, receipt, _| build(view, receipt),
+            )
+        } else {
+            store.commit_admitted_collection(&collection, build)
+        };
         (run_id, artifact_id, result)
     }
 
@@ -19300,6 +19936,26 @@ mod tests {
             })
             .expect("ordered admitted evaluation sequence commits");
         store.validate().expect("original sequence validates");
+        let frontier = HistoryFrontier::capture_bounds(&store.connection)
+            .expect("capture the already validated run and evaluations");
+        // An affected covered run still requires its complete original
+        // evaluation set, even when the uncovered evaluation tail is empty.
+        let scope = Scope::after(&frontier);
+        let mut covered = RunEvaluationIndex::new(scope);
+        validate_admitted_evaluation_closures(
+            &store.connection,
+            scope,
+            "1",
+            &mut covered,
+        )
+        .expect("covered run retains its exact detector/evaluator suite");
+        validate_admitted_run_result_documents(
+            &store.connection,
+            scope,
+            "1",
+            &mut covered,
+        )
+        .expect("covered run retains its exact ordered canonical result");
         store
             .backup_verified(&backup)
             .expect("ordered sequence creates a verified backup");
@@ -19608,6 +20264,8 @@ mod tests {
             document(json!({"fixture": "historical-partial-evaluation"})),
             b"historical partial evaluation".to_vec(),
         );
+        let frontier = HistoryFrontier::capture_bounds(&store.connection)
+            .expect("capture the covered run before the late evaluation");
         let report_sequence = receipt.report_sequence.expect("report sequence");
         store
             .connection
@@ -19643,6 +20301,17 @@ mod tests {
                 params!["evaluation-historical-partial", report_sequence, TIME],
             )
             .expect("historical writer appends the late watermark");
+        let scope = Scope::after(&frontier);
+        assert!(matches!(
+            validate_admitted_evaluation_closures(
+                &store.connection,
+                scope,
+                &run_result_scope(scope),
+                &mut RunEvaluationIndex::new(scope),
+            ),
+            Err(StoreError::Integrity(message))
+                if message.contains("detector suite identity")
+        ));
         assert!(matches!(
             store.validate(),
             Err(StoreError::Integrity(message))

@@ -792,7 +792,8 @@ A replaced database path or foreign sidecar refuses.
 A long read snapshot can retain WAL pages and cause the existing writer capacity
 or checkpoint admission to refuse; this is not an unconditional writer progress
 guarantee. Ordinary cold opens without an applicable watermark keep their
-existing serialized validation behavior.
+serialized store-open checks; their later engine semantic pass does not use
+this whole-operation read snapshot.
 
 ### Status and findings exports
 
@@ -918,6 +919,16 @@ not interrupted: the process exits after it finishes, which can follow the
 `stopped` record, and systemd's `TimeoutStopSec` (45 s in the packaged unit)
 bounds the wait, after which SIGKILL rolls back any open transaction.
 
+Qualified ordinary expiry verifies the complete baseline foreign-key closure
+in its existing read snapshot before common writer admission. The exact
+SQLite data version, append frontier and retention boundary must still match
+under the guarded transaction; a concurrent commit refuses that preparation.
+Foreign keys remain enabled and deferred during atomic repacking, and SQLite
+commit rejects a surviving reference. Unqualified Store-only expiry retains
+its full resulting foreign-key check. This moves one retained-history scan
+outside the writer guard; it does not bound total expiry runtime or the other
+planning, candidate-validation and mutation phases.
+
 ### Operational phase timing
 
 For a bounded investigation, the exact environment opt-in
@@ -943,7 +954,8 @@ includes selection and cloning. For `nq admin validate --full`, the
 `full_validation.snapshot_read` span includes `full_validation.store_checks`,
 `full_validation.semantic_checks` and `full_validation.history_certification`.
 Use their timings to distinguish Store checks, Core history validation and
-commitment calculation. Keep the exit status and publication result alongside
+commitment calculation. The Core phase breaks down into `full_validation.core_replay`,
+`full_validation.core_provider` and `full_validation.core_artifacts`. Keep the exit status and publication result alongside
 the timings. Within a pinned SQLite transaction, the admitted-run closure
 and result checks share the evaluation-to-run lookup. Each still reads and
 validates its exact evidence. Autocommit audits rebuild the lookup between
@@ -972,11 +984,14 @@ watermark and prints its commitment digest. An existing store has no
 watermark until its first engine open or explicit full validation; that first
 validation costs a full validation.
 
-The full engine semantic pass audits watcher-run history through status
-validation. This traversal checks run-result linkage, resource outcomes
-and profile identities for all retained runs before reopening status events.
-Explicit full validation still performs a whole-store audit inside its
-existing snapshot.
+The full engine semantic pass uses the status-history validator's complete
+watcher-run audit without repeating it in the outer orchestrator. Run-result
+linkage, resource outcomes, profile identities, and status/refusal correspondence
+remain checked. This removes one duplicate traversal from exhaustive engine
+paths, including an engine open without semantic certification and an expiry's
+full-validation fallback. It does not change certified warm collection or make
+whole-store validation constant-cost. The snapshot and change-reconciliation
+boundaries of each caller remain unchanged.
 
 ### Retention lookup allocation
 
@@ -987,7 +1002,7 @@ and status rows instead of enumerating the entire retained tail. The same lookup
 avoids scanning retained evaluations for each parent run deletion or repacking.
 The lookup is dropped before final validation and commit; a no-op plan rolls it
 back. The committed schema remains unchanged. Foreign-key enforcement and the
-full final foreign-key check still apply.
+baseline or resulting checks described above still apply.
 
 The lookup needs temporary main-database pages and can leave reusable free pages
 in the committed file. If an indexed attempt fails with a capacity or contention
@@ -1189,32 +1204,100 @@ is bounded by the new rows, the referenced closure, and the schema:
   acquisition, and on the reference machine 16 ms to 27 ms for such a `qualify`
   between 500 and 5,000 retained acquisitions (roughly 0.25 s at 100,000).
   Indexing these columns needs a schema change.
-- Each collection still decodes and re-checks every retained admitted report
-  of its instance to select its evaluation context. That is evaluation input,
-  not open validation; on the reference machine one `acquire-next-local` took
+- Full-input evaluation paths read every retained admitted report of their instance
+  and compare each immutable binding against the current configured context.
+  This is evaluation input, not open validation. Earlier cold-pass measurements
+  on the reference machine found one `acquire-next-local` took
   about 0.2 s, 0.6 s, and 2.1 to 2.6 s with 500, 2,000, and 5,000 retained
   acquisitions, about 0.45 ms per retained report. At that slope an
   acquisition reaches a 60-second bound at roughly 100,000 retained
-  acquisitions, about 70 to 80 days at one acquisition per minute.
-  Within one process, a report that was already reconstructed successfully
-  is reused instead of being decoded, canonicalized, hashed and validated
-  again. Reuse requires the complete stored row, including its canonical
-  bytes and every metadata field, to be equal to the row that produced the
-  earlier result, under the same compiled profile descriptor digest. A
-  changed or edited row is therefore reconstructed afresh and returns its
-  original refusal. Refusals are never reused. The memo is in memory only,
+  acquisitions, about 70 to 80 days at one acquisition per minute. These
+  measurements predate the scoped current-question path described below.
+  Within one process, successful immutable canonical/protocol context validation
+  and profile reconstruction share the existing bounded memo. Repeated selection
+  reuses validated binding fields, then compares every current watcher field;
+  it never reuses a previous match decision or present admission authority.
+  Reuse requires equality of every stored metadata field and the canonical
+  byte length, under the same compiled profile descriptor digest. The memo
+  retains a SHA-256 commitment instead of a second copy of the canonical body;
+  each candidate hit hashes the actual raw bytes again, without trusting the
+  stored semantic digest or canonicalizing edited bytes. This internal cache
+  binding depends on SHA-256 collision/second-preimage resistance, rather than
+  literal body equality. A mismatch runs the original validation and preserves
+  its refusal. Store prepared-source reconciliation and its fallback still use
+  literal byte equality; this cache supplies no current authority. Refusals are
+  never reused. Ordinary historical preparation computes one fresh raw-body
+  memo commitment for each profile-eligible row. Its private operation-local
+  selection retains the exact immutable cached reconstruction, when present,
+  until all context selectors have succeeded. Reconstruction then consumes
+  that result without hashing the same body again. Misses retain the original
+  canonical, protocol and profile validation; these validations can themselves
+  compute digests. Cache replacement or eviction between the two phases cannot
+  substitute another row's testimony. This removes redundant memo hashing,
+  not the complete source read or per-row selection.
+
+  For the specifically audited compiled I/O-pressure v1, memory-pressure v1
+  and systemd-unit v2/v3 semantic identities, ordinary non-diagnostic preparation
+  uses a separate current-question proof. It reads the absolute instance head
+  and the exact current finding lineage's cited reports. Full selected reports
+  receive canonical, protocol, current-context and cold profile validation;
+  compact citations retain their historical identity without becoming detector
+  testimony. The newest same-instance report alone enters the detector input,
+  including a failed or stale newest occurrence. The newly admitted report
+  participates in that same durable-sequence selection.
+  Systemd v2 keeps its existing manager-state testimony without a boot identity;
+  v3 retains its separate boot-bound contract. This eligibility change requires
+  no profile-version upgrade. A partial v2 report is still profile-refused before
+  admission and adds no detector evaluation. Selecting a candidate binary here
+  does not update another resident evaluator: each installed consumer still
+  needs its own pinned upgrade, admission and guarded deployment procedure.
+
+  The scoped proof does not establish the integrity of unreferenced older raw
+  bytes. The complete-source API and full audit retain that contract. A compact
+  absolute head, mismatching current context, or unknown compiled semantic or
+  detector identity selects the full path. Diagnostics and named successor
+  paths keep their existing full proof and snapshot restrictions.
+
+  This bounds historical detector-input copying for those four compiled laws,
+  not total collection cost. The selected head/citation closure can itself grow;
+  replay after cursor loss, full fallback and current-finding projection still
+  have broader costs. No whole-operation constant-cost claim follows.
+  Shared parsed payloads can outlive memo eviction until the current operation
+  releases its handles. The memo's estimate charges the Arc counter allocation
+  conservatively while retaining the existing report allowances; it remains
+  an estimated entry-retention budget, not a process RSS or operation peak bound.
+  A per-profile/per-instance memo membership index prunes entries outside the
+  currently selected full sources. It visits only that question's keys; a
+  previously established full cache may require one larger prune. Compact
+  citations need no parsed payload entry. Index strings and control storage
+  are charged conservatively within the existing estimate, including cleanup
+  on replacement, eviction and clear.
+  The memo is in memory only,
   is not persisted, and starts empty at every process start. A one-shot
-  command (`collect`, `acquire-next-local`) therefore pays the full
-  per-report cost above on its first pass. The long-lived daemon's
+  command starts with cold validation of its selected source closure. Full
+  fallback retains the per-report cost above. The long-lived daemon's
   collection engine benefits on later collections and sweeps. The memo is
   limited to an estimated 512 MiB of row weight. The estimate is not an exact
   allocation or RSS bound: it counts the row's variable fields and a fixed
-  per-entry allowance, not the validated report payload. A row heavier than
+  per-entry allowance, not the exact validated report payload. Added binding
+  strings, JSON storage and fixed optional-field slots (even when empty) are
+  explicitly included within that same estimate. Removing the retained body
+  subtracts only one body-length allowance from the previous estimate; both
+  reconstruction allowances and all other headroom remain. The commitment,
+  length and saved accounting word are added to the estimate. This does not
+  make the estimate an exact heap bound or establish that a deployed working
+  set fits. Raw-byte hashing still traverses each selected source on warm hits.
+  Full-input fallback also clones every selected detector report; the three
+  audited current-only laws share old parsed payloads and copy only their
+  selected historical detector input.
+  A row heavier than
   the limit is never stored, and the memo is cleared when it fills. When an
   instance's retained reports exceed the memo, repeated clearing can
-  eliminate most reuse. Each miss then also clones the row and the
-  reconstructed report. Phase timing (`core.profile_validation`) shows
-  whether reuse is effective. The memo changes no validation rule, profile,
+  eliminate most reuse. Entries retain row metadata, a body commitment and any
+  successful shared reconstruction within that budget. The opt-in `core.historical_snapshot`,
+  `core.historical_selection` and `core.historical_reconstruction` timings
+  separate source loading, selection and reconstruction; a combined preparation
+  duration alone does not attribute the cost or establish effective reuse. The memo changes no validation rule, profile,
   schema, `profile_semantic_id`, retention horizon or capacity policy.
   Before a
   store approaches that size, archive it (`nq admin archive`) and initialize a
@@ -1224,15 +1307,96 @@ is bounded by the new rows, the referenced closure, and the schema:
   `profile_semantic_id`) refuses the old store and cannot archive it, and a
   refused writable open still checkpoints the WAL. The sealed archive is the
   provenance link between the retired generation and the new store.
+- Ordinary collection and freshness sweeps prepare context selection
+  and report reconstruction before taking the common writer guard. The guarded
+  transaction rechecks the captured retention generation. A consumed Store-owned
+  proof binds its prepared source to its originating handle and
+  pre-read SQLite data version, total-change counter and schema cookie. If those
+  stamps still match after guarded validation, the existing source vector moves
+  into the transaction's resolved snapshot. For a complete-source proof, a
+  changed stamp or different handle rereads the complete current source and
+  compares exact ordered membership and bytes. For a current-question proof,
+  it reselects the absolute head and the exact lineage's current citations,
+  comparing full bytes and compact metadata literally. A finding citation
+  replacement is observed even when no report was appended. An unrelated commit
+  or rollback can therefore reconcile and succeed.
+  The newly inserted report is read by its exact instance, report identity and
+  receipt sequence; its watermark and finding construction remain in the
+  current transaction. A changed same-instance absolute head refuses,
+  including an appended report outside the matching profile/context; an append
+  for another instance alone does not. This is conservative optimistic admission,
+  not a fairness or latency guarantee. The five-second guard refusal and the
+  existing memo budget remain unchanged. `core.historical_preparation` records
+  the preparation cost. Its source vector, matching indices and reconstructed
+  reports belong to one operation. Selection borrows canonical source rows
+  rather than cloning their bodies. Prepared matching indices are resolved
+  only against the Store proof's ordered source; finding and citation consumers
+  then borrow those resolved rows. Cold local-successor context checks also
+  borrow selected rows. This does not skip raw-byte hashing, canonical/protocol
+  validation or reconciliation within the selected proof's scope. A complete
+  proof still checks all retained source; ordinary current support checks its
+  selected head and citation closure. Prepared
+  evaluations retain an additional
+  report copy only for diagnostic artifact emission; ordinary collection and
+  freshness sweeps do not keep that unused diagnostic copy. This reduces
+  temporary report copies, without an RSS bound or measured reduction claim.
+  Complete history walks page report identities, watcher outcomes, diagnostic
+  commitments and legacy intake gaps with indexed cursor ranges. A later page
+  seeks past its cursor instead of scanning the already-consumed prefix again.
+  Filters, ordering, page limits and refusal behavior are unchanged. Full
+  validation still visits all required rows; neither a bounded response page
+  nor this query correction establishes a whole-operation time or resource bound.
+  Named local successors select the guarded post-insertion context once,
+  sharing the borrowed matching rows between their retained-prior witness
+  check and evaluation. Their separate pre-dispatch prior-history check and
+  complete raw-source validation remain. Exact-current detector selection
+  still reconstructs only the newly admitted report; this change removes a
+  duplicate context traversal, without narrowing diagnostic integrity or
+  establishing a whole-operation time or resource bound.
+- Store also exposes a separate opt-in `PreparedCurrentEvidenceSnapshot` for
+  ordinary current questions. `prepare_current_evidence_snapshot` captures the
+  absolute instance head, including compact rows as an append sentinel, and the
+  exact finding lineage's current citation closure. A compact absolute head
+  returns `None` for complete-source fallback. The caller still owns eligibility
+  of the exact compiled detector law, canonical context/profile validation and
+  fallback. Core selects it only for the audited ordinary laws described above;
+  diagnostic and complete-source fallback paths keep the full proof.
+  Its two `*_current_prepared_validated` commit methods consume this distinct
+  proof under the existing writer guard. Retention-generation changes refuse.
+  Changed handle/stamp paths reselect both the absolute head and current
+  citation membership, comparing selected report bodies, metadata, compact
+  citation identities and ordered references literally. Missing citation
+  targets or mismatched digests refuse. A same-instance append changes the
+  absolute sentinel even if its context differs; an unrelated change or an
+  operator update retaining identical support may succeed. An admitted commit
+  adds only its exact new occurrence, and refuses a diagnostic artifact.
+  Unreferenced older report bytes are explicitly outside this new proof:
+  changing them need not conflict here. `PreparedEvidenceSnapshot`, its full
+  commit APIs and the complete administrative audit keep their existing
+  historical-integrity obligations. This does not skip those independent
+  integrity checks or narrow their claims. Current-finding pointer selection
+  still depends on the number of current lineages, and replay/open work is
+  unchanged; no whole-operation CPU, RSS, latency or constant-cost guarantee
+  follows from selecting fewer evidence bodies.
+- Each scoped admitted-run validator groups the uncovered evaluations by run
+  once, then reads each newly appended run's exact evaluation rows by rowid.
+  A covered run selected by newly linked history still reopens its complete
+  evaluation set. This changes neither validation membership nor refusal rules,
+  and does not refresh the watermark or remove the remaining lookups below.
 - The certified status export reopens each lineage's newest evaluation,
   which joins the same unindexed `refusals.evaluation_id` and
   `finding_events.evaluation_id`: one SQL scan of those tables per lineage
   head, without decoding. A current instance status whose run the watermark
   already covers builds the evaluations-by-run index above once. The
   notification delivery summary groups retained delivery custody.
+  Within one read snapshot, newly admitted run lookups share one scan of
+  uncovered evaluations through its captured upper bound, including commits
+  since the handle opened. This relation is discarded on snapshot exit,
+  including errors; covered runs retain their complete lookup.
 - Full validation is linear in history apart from those lookups: about 7 s,
   27 s, and 81 s at those sizes, and 3.5 s on a 208-acquisition production
-  store copy.
+  store copy. Those retained timings predate removal of the duplicate
+  watcher-run audit; they are not a timing bound for the current path.
 
 The `hot_path_work_does_not_grow_with_covered_history` test counts every
 SQLite virtual-machine operation and asserts that a read-only open plus

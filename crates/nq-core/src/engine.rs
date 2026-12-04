@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -3618,115 +3619,161 @@ impl CollectionEngine {
                             submission: Some(submission),
                         };
                         ensure_replay_cursor(&self.store, &mut self.replay)?;
+                        let (prepared_snapshot, history) = if local_successor_acquisition_id.is_none() {
+                            let (source, history) = if emit_diagnostic {
+                                let (source, history) = PreparedHistoricalReports::prepare(
+                                    &mut self.store, watcher, profile,
+                                )?;
+                                (PreparedHistoricalSource::Full(source), history)
+                            } else {
+                                PreparedHistoricalReports::prepare_ordinary(&mut self.store, watcher, profile)?
+                            };
+                            (Some(source), Some(history))
+                        } else {
+                            (None, None)
+                        };
+                        let generation = history.as_ref().map(|history| history.generation);
                         let replay = &mut self.replay;
-                        let committed = self.store.commit_admitted_collection_validated(
-                            &collection,
-                            |store, bounds| advance_engine_cursor(store, replay, bounds),
-                            |view, receipt| {
-                                let snapshot = view.evidence_snapshot(std::slice::from_ref(
+                        let validate = |store: &Store, bounds: &nq_store::HistoryFrontier| {
+                            if let Some(generation) = generation {
+                                PreparedHistoricalReports::require_generation(store, generation)?;
+                            }
+                            advance_engine_cursor(store, replay, bounds)
+                        };
+                        let build = |view: &nq_store::AdmittedCollectionView<'_, '_>,
+                                     receipt: &nq_store::CollectionReceipt,
+                                     snapshot: Option<EvidenceSnapshot>| {
+                            let snapshot = match snapshot {
+                                Some(snapshot) => snapshot,
+                                None => view.evidence_snapshot(std::slice::from_ref(
                                     &watcher.instance_id,
-                                ))?;
-                                if emit_diagnostic {
-                                    if local_successor_acquisition_id.is_some() {
-                                        require_successor_diagnostic_snapshot(&snapshot, watcher, descriptor_digest.as_str(), &report_id)?;
-                                    } else {
-                                        require_fresh_diagnostic_snapshot(&snapshot, watcher, descriptor_digest.as_str(), &report_id)?;
-                                    }
+                                ))?,
+                            };
+                            let matching_context = if emit_diagnostic {
+                                if local_successor_acquisition_id.is_some() {
+                                    Some(require_successor_diagnostic_snapshot(
+                                        &snapshot,
+                                        watcher,
+                                        descriptor_digest.as_str(),
+                                        &report_id,
+                                    )?)
+                                } else {
+                                    require_fresh_diagnostic_snapshot(&snapshot, watcher, descriptor_digest.as_str(), &report_id)?;
+                                    None
                                 }
-                                let current_findings = view.finding_snapshots()?;
-                                let prepared = prepare_instance_evaluations(
-                                    watcher,
-                                    profile,
-                                    Some(&run_id),
-                                    &snapshot,
-                                    &current_findings,
-                                    &evaluator_artifact_digest,
-                                    if local_successor_acquisition_id.is_some() {
-                                        EvaluationReportSelection::ExactCurrent(&report_id)
-                                    } else {
-                                        EvaluationReportSelection::AllMatching
-                                    },
-                                )?;
-                                let (diagnostic_artifact_id, diagnostic_artifact) =
-                                    if let Some(context) = diagnostic_context.as_ref() {
-                                        let [evaluation] = prepared.as_slice() else {
-                                            return Err(EngineError::Invariant(
-                                                "diagnostic execution requires exactly one prepared evaluation"
-                                                    .into(),
-                                            ));
-                                        };
-                                        let artifact = context.finish(
-                                            &evaluation.envelope,
-                                            &evaluation.detector_reports,
-                                        )?;
-                                        let artifact_id = artifact.artifact_id.0.clone();
-                                        let canonical_bytes =
-                                            CanonicalDocument::from_canonical_bytes(
-                                                artifact.canonical_bytes().map_err(|error| {
-                                                    EngineError::Canonical(error.to_string())
-                                                })?,
-                                            )?;
-                                        (
-                                            Some(artifact_id.clone()),
-                                            Some(DiagnosticArtifactCommitInput {
-                                                artifact_id,
-                                                contract_schema:
-                                                    DIAGNOSTIC_EXECUTION_V2_SCHEMA.to_owned(),
-                                                canonical_bytes,
-                                                local_origin:
-                                                    DiagnosticArtifactLocalOriginInput {
-                                                        run_id: run_id.clone(),
-                                                        evaluation_id: Some(
-                                                            evaluation
-                                                                .envelope
-                                                                .evaluation_id
-                                                                .clone(),
-                                                        ),
-                                                        completed_at: timestamp(
-                                                            artifact.completed_at,
-                                                        ),
-                                                    },
-                                            }),
-                                        )
-                                    } else {
-                                        (None, None)
-                                    };
-                                let evaluations = prepared
-                                    .iter()
-                                    .map(|prepared| prepared.envelope.clone())
-                                    .collect();
-                                let outcome = CollectionOutcome::admitted(
-                                    watcher.instance_id.clone(),
-                                    run_id.clone(),
-                                    report_id.clone(),
-                                    report_status.clone(),
-                                    receipt.semantic_digest.clone().ok_or_else(|| {
-                                        EngineError::Invariant(
-                                            "admitted collection returned no semantic digest"
+                            } else {
+                                None
+                            };
+                            let current_findings = view.finding_snapshots()?;
+                            let prepared = prepare_instance_evaluations_with_history(
+                                watcher,
+                                profile,
+                                Some(&run_id),
+                                &snapshot,
+                                &current_findings,
+                                &evaluator_artifact_digest,
+                                if local_successor_acquisition_id.is_some() {
+                                    EvaluationReportSelection::ExactCurrent(&report_id)
+                                } else {
+                                    EvaluationReportSelection::AllMatching
+                                },
+                                history.map(|history| (history, Some(report_id.as_str()))),
+                                matching_context,
+                                diagnostic_context.is_some(),
+                            )?;
+                            let (diagnostic_artifact_id, diagnostic_artifact) =
+                                if let Some(context) = diagnostic_context.as_ref() {
+                                    let [evaluation] = prepared.as_slice() else {
+                                        return Err(EngineError::Invariant(
+                                            "diagnostic execution requires exactly one prepared evaluation"
                                                 .into(),
-                                        )
-                                    })?,
-                                    evaluations,
-                                );
-                                validate_provider_input_downstream_correspondence(
-                                    &collection.intake,
-                                    &outcome,
-                                )?;
-                                Ok::<_, EngineError>(AdmittedCollectionCompletion {
-                                    status: instance_status_event(watcher, &outcome)?,
-                                    evaluations: prepared
-                                        .into_iter()
-                                        .map(|prepared| prepared.commit)
-                                        .collect(),
-                                    diagnostic_artifact,
-                                    value: CollectionExecution {
-                                        outcome,
-                                        diagnostic: None,
-                                        diagnostic_artifact_id,
-                                    },
-                                })
-                            },
-                        )?;
+                                        ));
+                                    };
+                                    let artifact = context.finish(
+                                        &evaluation.envelope,
+                                        &evaluation.detector_reports,
+                                    )?;
+                                    let artifact_id = artifact.artifact_id.0.clone();
+                                    let canonical_bytes =
+                                        CanonicalDocument::from_canonical_bytes(
+                                            artifact.canonical_bytes().map_err(|error| {
+                                                EngineError::Canonical(error.to_string())
+                                            })?,
+                                        )?;
+                                    (
+                                        Some(artifact_id.clone()),
+                                        Some(DiagnosticArtifactCommitInput {
+                                            artifact_id,
+                                            contract_schema:
+                                                DIAGNOSTIC_EXECUTION_V2_SCHEMA.to_owned(),
+                                            canonical_bytes,
+                                            local_origin:
+                                                DiagnosticArtifactLocalOriginInput {
+                                                    run_id: run_id.clone(),
+                                                    evaluation_id: Some(
+                                                        evaluation
+                                                            .envelope
+                                                            .evaluation_id
+                                                            .clone(),
+                                                    ),
+                                                    completed_at: timestamp(
+                                                        artifact.completed_at,
+                                                    ),
+                                                },
+                                        }),
+                                    )
+                                } else {
+                                    (None, None)
+                                };
+                            let evaluations = prepared
+                                .iter()
+                                .map(|prepared| prepared.envelope.clone())
+                                .collect();
+                            let outcome = CollectionOutcome::admitted(
+                                watcher.instance_id.clone(),
+                                run_id.clone(),
+                                report_id.clone(),
+                                report_status.clone(),
+                                receipt.semantic_digest.clone().ok_or_else(|| {
+                                    EngineError::Invariant(
+                                        "admitted collection returned no semantic digest"
+                                            .into(),
+                                    )
+                                })?,
+                                evaluations,
+                            );
+                            validate_provider_input_downstream_correspondence(
+                                &collection.intake,
+                                &outcome,
+                            )?;
+                            Ok::<_, EngineError>(AdmittedCollectionCompletion {
+                                status: instance_status_event(watcher, &outcome)?,
+                                evaluations: prepared
+                                    .into_iter()
+                                    .map(|prepared| prepared.commit)
+                                    .collect(),
+                                diagnostic_artifact,
+                                value: CollectionExecution {
+                                    outcome,
+                                    diagnostic: None,
+                                    diagnostic_artifact_id,
+                                },
+                            })
+                        };
+                        let committed = match prepared_snapshot {
+                            Some(PreparedHistoricalSource::Full(source)) => self.store.commit_admitted_collection_prepared_validated(
+                                &collection, source, validate,
+                                |view, receipt, snapshot| build(view, receipt, Some(snapshot)),
+                            )?,
+                            Some(PreparedHistoricalSource::Current(source)) => self.store.commit_admitted_collection_current_prepared_validated(
+                                &collection, source, validate,
+                                |view, receipt, snapshot| build(view, receipt, Some(snapshot)),
+                            )?,
+                            None => self.store.commit_admitted_collection_validated(
+                                &collection, validate,
+                                |view, receipt| build(view, receipt, None),
+                            )?,
+                        };
                         match committed {
                             ProviderIntakeCommit::Committed { mut value, .. } => {
                                 if local_successor_acquisition_id.is_none()
@@ -4454,37 +4501,58 @@ impl CollectionEngine {
             .as_str()
             .to_owned();
         ensure_replay_cursor(&self.store, &mut self.replay)?;
+        let (source, history) =
+            PreparedHistoricalReports::prepare_ordinary(&mut self.store, watcher, profile)?;
+        let generation = history.generation;
         let replay = &mut self.replay;
-        // Read, validate, prepare, and commit in one IMMEDIATE transaction,
-        // so the evaluations build on exactly the history just validated.
-        self.store
-            .commit_evaluations_validated(|store, view, bounds| {
-                let snapshot_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_snapshot");
-                let snapshot =
-                    view.evidence_snapshot(std::slice::from_ref(&watcher.instance_id))?;
-                drop(snapshot_timing);
-                let replay_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_replay");
-                advance_engine_cursor(store, replay, bounds)?;
-                drop(replay_timing);
-                let findings_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_findings");
-                let current_findings = view.finding_snapshots()?;
-                drop(findings_timing);
-                let prepare_timing = nq_store::operation_timing::PhaseTiming::start("core.evaluation_prepare");
-                let prepared = prepare_instance_evaluations(
-                    watcher,
-                    profile,
-                    trigger_run_id,
-                    &snapshot,
-                    &current_findings,
-                    &evaluator_artifact_digest,
-                    EvaluationReportSelection::AllMatching,
-                )?;
-                drop(prepare_timing);
-                Ok(prepared
-                    .into_iter()
-                    .map(|prepared| (prepared.commit, prepared.envelope))
-                    .unzip())
-            })
+        // Pure historical selection/reconstruction is outside writer admission.
+        // Recheck its exact source and retention boundary under the original
+        // IMMEDIATE transaction; detectors/findings and the atomic commit stay
+        // inside that transaction.
+        let validate = |store: &Store, bounds: &nq_store::HistoryFrontier| {
+            PreparedHistoricalReports::require_generation(store, generation)?;
+            let replay_timing =
+                nq_store::operation_timing::PhaseTiming::start("core.evaluation_replay");
+            advance_engine_cursor(store, replay, bounds)?;
+            drop(replay_timing);
+            Ok::<_, EngineError>(())
+        };
+        let build = |_: &Store,
+                     view: &nq_store::AdmittedCollectionView<'_, '_>,
+                     _: &nq_store::HistoryFrontier,
+                     snapshot: EvidenceSnapshot| {
+            let findings_timing =
+                nq_store::operation_timing::PhaseTiming::start("core.evaluation_findings");
+            let current_findings = view.finding_snapshots()?;
+            drop(findings_timing);
+            let prepare_timing =
+                nq_store::operation_timing::PhaseTiming::start("core.evaluation_prepare");
+            let prepared = prepare_instance_evaluations_with_history(
+                watcher,
+                profile,
+                trigger_run_id,
+                &snapshot,
+                &current_findings,
+                &evaluator_artifact_digest,
+                EvaluationReportSelection::AllMatching,
+                Some((history, None)),
+                None,
+                false,
+            )?;
+            drop(prepare_timing);
+            Ok(prepared
+                .into_iter()
+                .map(|prepared| (prepared.commit, prepared.envelope))
+                .unzip())
+        };
+        match source {
+            PreparedHistoricalSource::Full(source) => self
+                .store
+                .commit_evaluations_prepared_validated(source, validate, build),
+            PreparedHistoricalSource::Current(source) => self
+                .store
+                .commit_evaluations_current_prepared_validated(source, validate, build),
+        }
     }
 }
 
@@ -6039,7 +6107,330 @@ struct PreparedEvaluation {
     detector_reports: Vec<DetectorReport>,
 }
 
-/// The normal evaluator consumes its complete matching context. A named local
+/// Distinct Store proof contracts; current support never masquerades as a
+/// complete historical source proof.
+enum PreparedHistoricalSource {
+    Full(nq_store::PreparedEvidenceSnapshot),
+    Current(nq_store::PreparedCurrentEvidenceSnapshot),
+}
+
+fn current_question_lineage(
+    watcher: &WatcherConfig,
+    profile: &'static dyn ProfileModule,
+) -> Result<nq_store::EvaluationFindingLineage, EngineError> {
+    let [detector] = profile.detectors() else {
+        return Err(EngineError::Invariant(
+            "current evidence requires one audited detector".into(),
+        ));
+    };
+    let descriptor = detector.descriptor();
+    let profile_digest = profile
+        .descriptor()
+        .digest()
+        .map_err(|error| EngineError::Canonical(error.to_string()))?;
+    Ok(nq_store::EvaluationFindingLineage {
+        instance_id: watcher.instance_id.clone(),
+        detector_id: descriptor.id.clone(),
+        detector_version: descriptor.version.to_string(),
+        detector_digest: descriptor
+            .digest()
+            .map_err(EngineError::Canonical)?
+            .as_str()
+            .to_owned(),
+        profile_id: watcher.profile.id.clone(),
+        profile_version: watcher.profile.version.to_string(),
+        profile_digest: profile_digest.as_str().to_owned(),
+        profile_semantic_id: profile_semantic_id(profile.descriptor())
+            .map_err(|error| EngineError::Canonical(error.to_string()))?
+            .as_str()
+            .to_owned(),
+        subject_json: canonical(&watcher.subject)?.as_bytes().to_vec(),
+        condition_name: descriptor.condition.clone(),
+        basis_json: canonical(&json!({
+            "profile_digest": profile_digest.as_str(),
+            "vantage": watcher.vantage,
+            "scope": watcher.scope,
+        }))?
+        .as_bytes()
+        .to_vec(),
+    })
+}
+
+/// One call's immutable historical context, not another persistent memo.
+/// Capture generation before reading: an expiry during preparation must refuse
+/// at admission rather than silently become this context's new boundary.
+struct PreparedHistoricalReports {
+    generation: i64,
+    matching_indices: Vec<usize>,
+    reports: Vec<DetectorReport>,
+    input_law: HistoricalInputLaw,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoricalInputLaw {
+    AllMatching,
+    NewestCurrent,
+}
+
+impl HistoricalInputLaw {
+    fn for_profile(profile: &'static dyn ProfileModule) -> Result<Self, EngineError> {
+        let semantic = profile_semantic_id(profile.descriptor())
+            .map_err(|error| EngineError::Canonical(error.to_string()))?;
+        let [detector] = profile.detectors() else { return Ok(Self::AllMatching); };
+        Ok(Self::for_identity(semantic.as_str(), detector.descriptor()))
+    }
+
+    // These exact source-bound compiled laws select only max(report_sequence)
+    // after filtering the input instance. A descriptor name/version alone is
+    // not that law. Any changed semantic closure falls back until re-audited.
+    fn for_identity(semantic: &str, detector: &nq_profiles::DetectorDescriptor) -> Self {
+        let audited = match semantic {
+            "sha256:f6d0d14e1123a31a4176867c4556c5a593580ee81d7c04a4826e4a08f602f122" =>
+                detector.id == nq_profiles::host_io::DETECTOR_ID && detector.version == 1,
+            "sha256:1f9b490d01edcc7d42242efd6b7b7fab37aef36bbb10dd685db0cd5ecaf2d848" =>
+                detector.id == nq_profiles::host_memory::DETECTOR_ID && detector.version == 1,
+            "sha256:6b3d94d93533893265a074ffe43338fe52f3e5031566b56c495de3cd33727c4b" =>
+                detector.id == nq_profiles::systemd_unit_v2::DETECTOR_ID && detector.version == 1,
+            "sha256:b1d3422f69f291ed2ff2449f6c3760acb24845aca1e7a35b1f4d367cda7044c2" =>
+                detector.id == nq_profiles::systemd_unit_v3::DETECTOR_ID
+                    && detector.version == nq_profiles::systemd_unit_v3::DETECTOR_VERSION,
+            _ => false,
+        };
+        if audited { Self::NewestCurrent } else { Self::AllMatching }
+    }
+
+    fn retain(self, reports: &mut Vec<DetectorReport>, report: DetectorReport, instance: &str) {
+        match self {
+            Self::AllMatching => reports.push(report),
+            Self::NewestCurrent if newest_current_candidate(&report, reports.last(), instance) => {
+                reports.clear();
+                reports.push(report);
+            }
+            Self::NewestCurrent => {},
+        }
+    }
+}
+
+fn newest_current_candidate(report: &DetectorReport, previous: Option<&DetectorReport>, instance: &str) -> bool {
+    report.report.instance_id == instance
+        && previous.is_none_or(|last| report.report_sequence >= last.report_sequence)
+}
+
+impl PreparedHistoricalReports {
+    fn prepare(
+        store: &mut Store,
+        watcher: &WatcherConfig,
+        profile: &'static dyn ProfileModule,
+    ) -> Result<(nq_store::PreparedEvidenceSnapshot, Self), EngineError> {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.historical_preparation");
+        let snapshot_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.historical_snapshot");
+        let source = store.prepare_evidence_snapshot(&watcher.instance_id)?;
+        snapshot_timing.value("report_rows", source.snapshot().reports.len() as i64);
+        drop(snapshot_timing);
+        let history = Self::from_snapshot(
+            source.snapshot(),
+            source.retention_generation(),
+            watcher,
+            profile,
+            false,
+        )?
+        .ok_or_else(|| {
+            EngineError::Invariant("complete historical preparation declined its source".into())
+        })?;
+        Ok((source, history))
+    }
+
+    fn prepare_ordinary(
+        store: &mut Store,
+        watcher: &WatcherConfig,
+        profile: &'static dyn ProfileModule,
+    ) -> Result<(PreparedHistoricalSource, Self), EngineError> {
+        let _timing = nq_store::operation_timing::PhaseTiming::start("core.historical_preparation");
+        if HistoricalInputLaw::for_profile(profile)? == HistoricalInputLaw::NewestCurrent {
+            let lineage = current_question_lineage(watcher, profile)?;
+            let snapshot_timing =
+                nq_store::operation_timing::PhaseTiming::start("core.historical_snapshot");
+            let current = store.prepare_current_evidence_snapshot(&lineage)?;
+            snapshot_timing.value(
+                "report_rows",
+                current
+                    .as_ref()
+                    .map_or(0, |source| source.snapshot().reports.len()) as i64,
+            );
+            drop(snapshot_timing);
+            if let Some(source) = current
+                && let Some(history) = Self::from_snapshot(
+                    source.snapshot(),
+                    source.retention_generation(),
+                    watcher,
+                    profile,
+                    true,
+                )?
+            {
+                return Ok((PreparedHistoricalSource::Current(source), history));
+            }
+        }
+        let (source, history) = Self::prepare(store, watcher, profile)?;
+        Ok((PreparedHistoricalSource::Full(source), history))
+    }
+
+    fn from_snapshot(
+        snapshot: &EvidenceSnapshot,
+        generation: i64,
+        watcher: &WatcherConfig,
+        profile: &'static dyn ProfileModule,
+        current_only: bool,
+    ) -> Result<Option<Self>, EngineError> {
+        #[cfg(test)]
+        {
+            PREPARED_SOURCE_ROWS_MATERIALIZED.with(|count| {
+                count.set(count.get() + snapshot.reports.len());
+            });
+            PREPARED_SOURCE_BYTES_MATERIALIZED.with(|count| {
+                count.set(
+                    count.get()
+                        + snapshot
+                            .reports
+                            .iter()
+                            .map(|row| row.canonical_json.len())
+                            .sum::<usize>(),
+                );
+            });
+        }
+        let digest = profile
+            .descriptor()
+            .digest()
+            .map_err(|error| EngineError::Canonical(error.to_string()))?;
+        let selection_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.historical_selection");
+        let selected = select_historical_reports(&snapshot.reports, watcher, digest.as_str())?;
+        if current_only && selected.len() != snapshot.reports.len() {
+            // A different canonical context selects the legacy complete proof,
+            // before any profile reconstruction or question-specific pruning.
+            return Ok(None);
+        }
+        if current_only && let Ok(mut memo) = admitted_report_memo().lock() {
+            let keep = snapshot
+                .reports
+                .iter()
+                .map(|row| row.report_id.as_str())
+                .collect();
+            memo.retain_question_sources(digest.as_str(), &watcher.instance_id, &keep);
+        }
+        let matching_indices = selected.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        selection_timing.value("selected_rows", matching_indices.len() as i64);
+        drop(selection_timing);
+        #[cfg(test)]
+        HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+            let hook = hook.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        let reconstruction_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.historical_reconstruction");
+        let input_law = HistoricalInputLaw::for_profile(profile)?;
+        let mut reports = Vec::new();
+        let mut newest: Option<Arc<DetectorReport>> = None;
+        // Validate every selected cold row in order. A complete proof selects
+        // all matching history; a current proof selects its head/citation support.
+        for (_, selected) in selected {
+            let report = selected.reconstruct_shared(profile)?;
+            match input_law {
+                HistoricalInputLaw::AllMatching => reports.push(clone_detector_report(&report)),
+                HistoricalInputLaw::NewestCurrent
+                    if newest_current_candidate(
+                        &report,
+                        newest.as_deref(),
+                        &watcher.instance_id,
+                    ) =>
+                {
+                    newest = Some(report);
+                }
+                HistoricalInputLaw::NewestCurrent => {}
+            }
+        }
+        if let Some(report) = newest {
+            reports.push(clone_detector_report(&report));
+        }
+        drop(reconstruction_timing);
+        Ok(Some(Self {
+            generation,
+            matching_indices,
+            reports,
+            input_law,
+        }))
+    }
+
+    fn require_generation(store: &Store, generation: i64) -> Result<(), EngineError> {
+        if store.retention_generation()? != generation {
+            return Err(
+                nq_store::StoreError::Refused(nq_store::Refusal::HistoryChanged("during")).into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Store has resolved the immutable source within the selected proof's
+    /// scope under the original writer guard: complete source for Full,
+    /// head/citation closure for Current. The newly inserted occurrence is the
+    /// sole extra row; its identity, context and reconstruction stay checked here.
+    fn reconcile<'snapshot>(
+        self,
+        snapshot: &'snapshot EvidenceSnapshot,
+        watcher: &WatcherConfig,
+        profile: &'static dyn ProfileModule,
+        digest: &str,
+        current_report_id: Option<&str>,
+    ) -> Result<(Vec<&'snapshot nq_store::AdmittedReportRow>, Vec<DetectorReport>), EngineError> {
+        let current = match current_report_id {
+            Some(id) => {
+                let (current, _) = snapshot.reports.split_last().ok_or_else(|| {
+                    EngineError::Invariant(
+                        "newly admitted report is absent from its snapshot".into(),
+                    )
+                })?;
+                if current.report_id != id {
+                    return Err(EngineError::Invariant(
+                        "newly admitted report is not the snapshot's last report".into(),
+                    ));
+                }
+                Some(current)
+            }
+            None => None,
+        };
+        let Self {
+            matching_indices,
+            mut reports,
+            input_law,
+            ..
+        } = self;
+        // The consumed Store proof has reconciled its selected source and row
+        // order under the writer guard. Keep only positions during preparation
+        // and borrow those resolved rows for this evaluation.
+        let mut matching_rows = matching_indices
+            .into_iter()
+            .map(|index| {
+                snapshot.reports.get(index).ok_or_else(|| {
+                    EngineError::Invariant("prepared matching row is absent after reconciliation".into())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(current) = current
+            && report_matches_evaluation_context(current, watcher, digest)?
+        {
+            matching_rows.push(current);
+            input_law.retain(&mut reports,
+                reconstruct_admitted_cached(current, profile, digest)?, &watcher.instance_id);
+        }
+        Ok((matching_rows, reports))
+    }
+}
+
+/// Matching source context follows the selected proof: complete source for
+/// Full fallback, head/citation closure for Current. Audited current-only inputs
+/// may project the detector slice while retaining that context. A named local
 /// successor has a separately retained selection law: its newly admitted
 /// occurrence is the only detector input while earlier matching reports remain
 /// durable history, deliberately excluded from that detector invocation.
@@ -6071,6 +6462,7 @@ fn find_current_finding<'a>(
     findings.iter().find(|finding| lineage.matches(finding))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_lines)]
 fn prepare_instance_evaluations(
     watcher: &WatcherConfig,
@@ -6081,6 +6473,33 @@ fn prepare_instance_evaluations(
     evaluator_artifact_digest: &str,
     selection: EvaluationReportSelection<'_>,
 ) -> Result<Vec<PreparedEvaluation>, EngineError> {
+    prepare_instance_evaluations_with_history(
+        watcher,
+        profile,
+        trigger_run_id,
+        snapshot,
+        current_findings,
+        evaluator_artifact_digest,
+        selection,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn prepare_instance_evaluations_with_history(
+    watcher: &WatcherConfig,
+    profile: &'static dyn ProfileModule,
+    trigger_run_id: Option<&str>,
+    snapshot: &EvidenceSnapshot,
+    current_findings: &[FindingSnapshotRow],
+    evaluator_artifact_digest: &str,
+    selection: EvaluationReportSelection<'_>,
+    history: Option<(PreparedHistoricalReports, Option<&str>)>,
+    matching_context: Option<Vec<&nq_store::AdmittedReportRow>>,
+    retain_diagnostic_reports: bool,
+) -> Result<Vec<PreparedEvaluation>, EngineError> {
     let _timing = nq_store::operation_timing::PhaseTiming::start("core.prepare_evaluations");
     let profile_version = watcher.profile.version.to_string();
     let profile_digest = profile
@@ -6089,32 +6508,62 @@ fn prepare_instance_evaluations(
         .map_err(|error| EngineError::Canonical(error.to_string()))?;
     let profile_semantic = profile_semantic_id(profile.descriptor())
         .map_err(|error| EngineError::Canonical(error.to_string()))?;
-    let context_timing = nq_store::operation_timing::PhaseTiming::start("core.context_and_selection");
-    let matching_rows =
-        evaluation_context_rows(&snapshot.reports, watcher, profile_digest.as_str())?;
-    let selected_rows = match selection {
-        EvaluationReportSelection::AllMatching => matching_rows.clone(),
-        EvaluationReportSelection::ExactCurrent(report_id) => {
-            let selected = matching_rows
-                .iter()
-                .filter(|row| row.report_id == report_id)
-                .collect::<Vec<_>>();
-            let [selected] = selected.as_slice() else {
-                return Err(EngineError::Invariant(format!(
-                    "local successor detector selection requires exactly its newly admitted report {report_id}; found {} matching rows",
-                    selected.len()
-                )));
-            };
-            vec![(*selected).clone()]
+    let (matching_rows, reports) = if let Some((history, current_report_id)) = history {
+        if !matches!(selection, EvaluationReportSelection::AllMatching) {
+            return Err(EngineError::Invariant(
+                "historical preparation requires ordinary complete matching context".into(),
+            ));
         }
+        history.reconcile(
+            snapshot,
+            watcher,
+            profile,
+            profile_digest.as_str(),
+            current_report_id,
+        )?
+    } else {
+        let context_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.context_and_selection");
+        // A named successor's witness check already selected this same
+        // immutable guarded snapshot. Reuse its borrowed rows; all other cold
+        // callers still validate and select their complete context here.
+        let matching_rows = match matching_context {
+            Some(rows) => rows,
+            None => evaluation_context_rows(&snapshot.reports, watcher, profile_digest.as_str())?,
+        };
+        let selected_rows = match selection {
+            EvaluationReportSelection::AllMatching => matching_rows.clone(),
+            EvaluationReportSelection::ExactCurrent(report_id) => {
+                let selected = matching_rows
+                    .iter()
+                    .filter(|row| row.report_id == report_id)
+                    .collect::<Vec<_>>();
+                let [selected] = selected.as_slice() else {
+                    return Err(EngineError::Invariant(format!(
+                        "local successor detector selection requires exactly its newly admitted report {report_id}; found {} matching rows",
+                        selected.len()
+                    )));
+                };
+                vec![**selected]
+            }
+        };
+        drop(context_timing);
+        let reconstruction_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.profile_validation");
+        #[cfg(test)]
+        HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+            let hook = hook.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        let reports = selected_rows
+            .iter()
+            .map(|row| reconstruct_admitted_cached(row, profile, profile_digest.as_str()))
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(reconstruction_timing);
+        (matching_rows, reports)
     };
-    drop(context_timing);
-    let reconstruction_timing = nq_store::operation_timing::PhaseTiming::start("core.profile_validation");
-    let reports = selected_rows
-        .iter()
-        .map(|row| reconstruct_admitted_cached(row, profile, profile_digest.as_str()))
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(reconstruction_timing);
     let latest = matching_rows.iter().max_by_key(|row| row.report_sequence);
     let evaluation_watermark = nq_store::EvaluationWatermark {
         instance_id: watcher.instance_id.clone(),
@@ -6280,7 +6729,12 @@ fn prepare_instance_evaluations(
                 evaluation,
                 finding,
             },
-            detector_reports: reports.clone(),
+            // Only diagnostic emission consumes these after detector evaluation.
+            detector_reports: if retain_diagnostic_reports {
+                reports.clone()
+            } else {
+                Vec::new()
+            },
         });
     }
     prepared.sort_by(|left, right| {
@@ -6294,6 +6748,16 @@ fn prepare_instance_evaluations(
                 &right.envelope.detector.version,
                 &right.envelope.evaluation_id,
             ))
+    });
+    #[cfg(test)]
+    PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(|count| {
+        count.set(
+            count.get()
+                + prepared
+                    .iter()
+                    .map(|item| item.detector_reports.len())
+                    .sum::<usize>(),
+        );
     });
     Ok(prepared)
 }
@@ -6314,6 +6778,8 @@ fn report_matches_evaluation_context(
     watcher: &WatcherConfig,
     profile_digest: &str,
 ) -> Result<bool, EngineError> {
+    #[cfg(test)]
+    CONTEXT_SELECTOR_CALLS.with(|count| count.set(count.get() + 1));
     if !report_matches_profile_contract(
         row,
         &watcher.profile.id,
@@ -6322,36 +6788,175 @@ fn report_matches_evaluation_context(
     ) {
         return Ok(false);
     }
+    let context = admitted_report_memo().lock().ok().and_then(|memo| {
+        memo.exact(row, profile_digest)
+            .and_then(|entry| entry.context.clone())
+    });
+    let context = match context {
+        Some(context) => context,
+        None => {
+            #[cfg(test)]
+            CONTEXT_SELECTOR_VALIDATIONS.with(|count| count.set(count.get() + 1));
+            let context = validate_immutable_report_context(row)?;
+            if let Ok(mut memo) = admitted_report_memo().lock() {
+                memo.remember(
+                    row,
+                    profile_digest,
+                    Some(context.clone()),
+                    None,
+                    ADMITTED_MEMO_MAX_BYTES,
+                );
+            }
+            context
+        }
+    };
+    // The memo contains immutable testimony only. Current configuration is
+    // compared afresh; neither a prior true nor false is a reusable decision.
+    Ok(context_matches_watcher(&context, watcher, profile_digest))
+}
+
+fn validate_immutable_report_context(
+    row: &nq_store::AdmittedReportRow,
+) -> Result<ImmutableReportContext, EngineError> {
     let document = CanonicalDocument::from_canonical_bytes(row.canonical_json.clone())?;
     if document.digest() != row.semantic_digest {
         return Err(EngineError::Invariant(format!(
-            "admitted report {} semantic digest was substituted",
-            row.report_id
+            "admitted report {} semantic digest was substituted", row.report_id
         )));
     }
     let report: nq_protocol::EvidenceReport = serde_json::from_slice(document.as_bytes())
         .map_err(|error| EngineError::Invariant(format!("stored report cannot decode: {error}")))?;
-    nq_protocol::validate_report(&report)
-        .map_err(|error| EngineError::Invariant(format!("stored report is invalid: {error}")))?;
-    Ok(report.profile.id.as_str() == watcher.profile.id
-        && report.profile.version.to_string() == watcher.profile.version.to_string()
-        && report.profile.digest.as_str() == profile_digest
-        && report.binding.subject.as_str() == watcher.subject
-        && report.binding.scope.kind.as_str() == watcher.scope.kind
-        && report.binding.scope.value == watcher.scope.value
-        && report.binding.vantage.kind.as_str() == watcher.vantage.kind
-        && report.binding.vantage.value == watcher.vantage.value)
+    nq_protocol::validate_report(&report).map_err(|error| {
+        EngineError::Invariant(format!("stored report is invalid: {error}"))
+    })?;
+    Ok(ImmutableReportContext { profile: report.profile, binding: report.binding })
 }
 
-fn evaluation_context_rows(
+fn context_matches_watcher(
+    context: &ImmutableReportContext,
+    watcher: &WatcherConfig,
+    profile_digest: &str,
+) -> bool {
+    context.profile.id.as_str() == watcher.profile.id
+        && context.profile.version.to_string() == watcher.profile.version.to_string()
+        && context.profile.digest.as_str() == profile_digest
+        && context.binding.subject.as_str() == watcher.subject
+        && context.binding.scope.kind.as_str() == watcher.scope.kind
+        && context.binding.scope.value == watcher.scope.value
+        && context.binding.vantage.kind.as_str() == watcher.vantage.kind
+        && context.binding.vantage.value == watcher.vantage.value
+}
+
+/// One selection's testimony, bound to the borrowed immutable source row.
+/// Keep all selectors before reconstruction and never hold the memo mutex
+/// across protocol/profile validation. An eviction cannot change this result.
+struct SelectedHistoricalReport<'row> {
+    row: &'row nq_store::AdmittedReportRow,
+    profile_digest: &'row str,
+    body_commitment: [u8; 32],
+    cached_report: Option<Arc<DetectorReport>>,
+}
+
+impl<'row> SelectedHistoricalReport<'row> {
+    fn select(
+        row: &'row nq_store::AdmittedReportRow,
+        watcher: &WatcherConfig,
+        digest: &'row str,
+    ) -> Result<Option<Self>, EngineError> {
+        #[cfg(test)]
+        CONTEXT_SELECTOR_CALLS.with(|count| count.set(count.get() + 1));
+        if !report_matches_profile_contract(row, &watcher.profile.id,
+            &watcher.profile.version.to_string(), digest) {
+            return Ok(None);
+        }
+        let body_commitment = AdmittedMemoRow::body_commitment(&row.canonical_json);
+        let (context, cached_report) = admitted_report_memo().lock().ok().and_then(|memo| {
+            memo.exact_with_commitment(row, digest, &body_commitment).map(|entry| {
+                // Avoid cloning a reconstructed payload for a known nonmatch.
+                let matching = entry.context.as_ref()
+                    .is_none_or(|context| context_matches_watcher(context, watcher, digest));
+                (entry.context.clone(), if matching { entry.report.clone() } else { None })
+            })
+        }).unwrap_or((None, None));
+        let context = match context {
+            Some(context) => context,
+            None => {
+                #[cfg(test)]
+                CONTEXT_SELECTOR_VALIDATIONS.with(|count| count.set(count.get() + 1));
+                let context = validate_immutable_report_context(row)?;
+                if let Ok(mut memo) = admitted_report_memo().lock() {
+                    memo.remember_with_commitment(row, digest, Some(context.clone()), None,
+                        ADMITTED_MEMO_MAX_BYTES, body_commitment);
+                }
+                context
+            }
+        };
+        Ok(context_matches_watcher(&context, watcher, digest).then_some(Self {
+            row, profile_digest: digest, body_commitment, cached_report,
+        }))
+    }
+
+    #[cfg(test)]
+    fn reconstruct(
+        self,
+        profile: &'static dyn ProfileModule,
+    ) -> Result<DetectorReport, EngineError> {
+        Ok(clone_detector_report(self.reconstruct_shared(profile)?.as_ref()))
+    }
+
+    fn reconstruct_shared(
+        self,
+        profile: &'static dyn ProfileModule,
+    ) -> Result<Arc<DetectorReport>, EngineError> {
+        if let Some(report) = self.cached_report {
+            #[cfg(test)]
+            RECONSTRUCTION_MEMO_HITS.with(|count| count.set(count.get() + 1));
+            return Ok(report);
+        }
+        let report = Arc::new(reconstruct_admitted(self.row, profile)?);
+        if let Ok(mut memo) = admitted_report_memo().lock() {
+            memo.remember_shared_with_commitment(self.row, self.profile_digest, None, Some(Arc::clone(&report)),
+                ADMITTED_MEMO_MAX_BYTES, self.body_commitment);
+        }
+        Ok(report)
+    }
+}
+
+fn select_historical_reports<'row>(
+    rows: &'row [nq_store::AdmittedReportRow],
+    watcher: &WatcherConfig,
+    digest: &'row str,
+) -> Result<Vec<(usize, SelectedHistoricalReport<'row>)>, EngineError> {
+    rows.iter().enumerate().filter_map(|(index, row)| {
+        match SelectedHistoricalReport::select(row, watcher, digest) {
+            Ok(Some(selected)) => Some(Ok((index, selected))),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }).collect()
+}
+
+fn evaluation_context_rows<'rows>(
+    rows: &'rows [nq_store::AdmittedReportRow],
+    watcher: &WatcherConfig,
+    profile_digest: &str,
+) -> Result<Vec<&'rows nq_store::AdmittedReportRow>, EngineError> {
+    Ok(evaluation_context_indices(rows, watcher, profile_digest)?
+        .into_iter()
+        .map(|index| &rows[index])
+        .collect())
+}
+
+fn evaluation_context_indices(
     rows: &[nq_store::AdmittedReportRow],
     watcher: &WatcherConfig,
     profile_digest: &str,
-) -> Result<Vec<nq_store::AdmittedReportRow>, EngineError> {
+) -> Result<Vec<usize>, EngineError> {
     rows.iter()
+        .enumerate()
         .filter_map(
-            |row| match report_matches_evaluation_context(row, watcher, profile_digest) {
-                Ok(true) => Some(Ok(row.clone())),
+            |(index, row)| match report_matches_evaluation_context(row, watcher, profile_digest) {
+                Ok(true) => Some(Ok(index)),
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
             },
@@ -6712,12 +7317,12 @@ fn require_fresh_diagnostic_snapshot(
     Ok(())
 }
 
-fn require_successor_diagnostic_snapshot(
-    snapshot: &EvidenceSnapshot,
+fn require_successor_diagnostic_snapshot<'rows>(
+    snapshot: &'rows EvidenceSnapshot,
     watcher: &WatcherConfig,
     profile_digest: &str,
     current_report_id: &str,
-) -> Result<(), EngineError> {
+) -> Result<Vec<&'rows nq_store::AdmittedReportRow>, EngineError> {
     let matching = evaluation_context_rows(&snapshot.reports, watcher, profile_digest)?;
     if matching.len() < 2
         || !matching
@@ -6729,7 +7334,7 @@ fn require_successor_diagnostic_snapshot(
             watcher.instance_id
         )));
     }
-    Ok(())
+    Ok(matching)
 }
 
 struct DryExchange {
@@ -8334,39 +8939,192 @@ fn reconstruct_admitted(
 thread_local! {
     /// Test-only count of full admitted-report reconstructions on this thread.
     static RECONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Actual selector calls/full canonical-protocol validations on this thread.
+    static CONTEXT_SELECTOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONTEXT_SELECTOR_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECONSTRUCTION_MEMO_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECONSTRUCTION_MEMO_CLEARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Actual raw canonical bytes hashed to bind immutable memo testimony.
+    static MEMO_BODY_BYTES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Deep copies into prepared detector inputs, excluding shared Arc handles.
+    static PREPARED_REPORT_DEEP_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Canonical source rows and bytes materialized by historical preparation.
+    static PREPARED_SOURCE_ROWS_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREPARED_SOURCE_BYTES_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Question-local keys inspected during current memo pruning.
+    static MEMO_PRUNE_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// One test pauses the real reconstruction consumer to try another writer.
+    static HISTORICAL_RECONSTRUCTION_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Reports kept after evaluation solely for diagnostic emission.
+    static PREPARED_DIAGNOSTIC_REPORT_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Reconstruct an admitted report for detector input, reusing an exact prior
-/// result for an unchanged immutable row.
-///
-/// `reconstruct_admitted` is a pure function of the stored row and the compiled
-/// profile (its validation context is the row's own `received_at`; no clock is
-/// read). The memo returns a prior result only when every stored field of the
-/// row, including the full canonical bytes, is byte-equal to the row that
-/// produced it under the same compiled profile digest, so changed or tampered
-/// rows are always revalidated with the exact original refusal. Refusals are
-/// never memoized. The process-local memo is limited by an estimated row weight
-/// (not an exact allocation or RSS bound: it counts the row's variable fields and
-/// a fixed per-entry allowance, not the validated report). A row heavier than
-/// the limit is never
-/// stored, and the memo is cleared when full. A poisoned lock falls back to
-/// full reconstruction.
-fn reconstruct_admitted_cached(
-    row: &nq_store::AdmittedReportRow,
-    profile: &'static dyn ProfileModule,
-    profile_digest: &str,
-) -> Result<DetectorReport, EngineError> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Entry = (nq_store::AdmittedReportRow, DetectorReport);
-    struct Memo {
-        entries: HashMap<(String, String), Entry>,
-        bytes: usize,
+/// Immutable canonical/protocol testimony, independent of current config,
+/// helper custody, admission or evaluation time. Never a cached match decision.
+#[derive(Clone)]
+struct ImmutableReportContext {
+    profile: nq_protocol::ProfileBinding,
+    binding: nq_protocol::SubjectBinding,
+}
+
+/// Cache-only binding, conditional on SHA-256 collision/second-preimage
+/// resistance. Metadata stays literal; the body commitment is computed from
+/// actual raw bytes, never taken from the stored semantic digest. Store source
+/// reconciliation independently retains its literal byte-equality contract.
+struct AdmittedMemoRow {
+    report_sequence: i64,
+    report_id: String,
+    instance_id: String,
+    profile_id: String,
+    profile_version: String,
+    profile_digest: String,
+    observed_at: String,
+    received_at: String,
+    report_status: String,
+    semantic_digest: String,
+    canonical_len: usize,
+    canonical_sha256: [u8; 32],
+}
+
+impl AdmittedMemoRow {
+    fn body_commitment(bytes: &[u8]) -> [u8; 32] {
+        #[cfg(test)]
+        MEMO_BODY_BYTES_HASHED.with(|count| count.set(count.get() + bytes.len()));
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes).into()
     }
-    const MAX_BYTES: usize = 512 << 20;
-    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
-    let weight = |row: &nq_store::AdmittedReportRow| {
-        [
+
+    fn from_row_with_commitment(row: &nq_store::AdmittedReportRow, body_commitment: [u8; 32]) -> Self {
+        Self {
+            report_sequence: row.report_sequence,
+            report_id: row.report_id.clone(),
+            instance_id: row.instance_id.clone(),
+            profile_id: row.profile_id.clone(),
+            profile_version: row.profile_version.clone(),
+            profile_digest: row.profile_digest.clone(),
+            observed_at: row.observed_at.clone(),
+            received_at: row.received_at.clone(),
+            report_status: row.report_status.clone(),
+            semantic_digest: row.semantic_digest.clone(),
+            canonical_len: row.canonical_json.len(),
+            canonical_sha256: body_commitment,
+        }
+    }
+
+    fn matches(&self, row: &nq_store::AdmittedReportRow) -> bool {
+        self.matches_metadata(row)
+            && self.canonical_sha256 == Self::body_commitment(&row.canonical_json)
+    }
+
+    fn matches_metadata(&self, row: &nq_store::AdmittedReportRow) -> bool {
+        self.report_sequence == row.report_sequence
+            && self.report_id == row.report_id
+            && self.instance_id == row.instance_id
+            && self.profile_id == row.profile_id
+            && self.profile_version == row.profile_version
+            && self.profile_digest == row.profile_digest
+            && self.observed_at == row.observed_at
+            && self.received_at == row.received_at
+            && self.report_status == row.report_status
+            && self.semantic_digest == row.semantic_digest
+            && self.canonical_len == row.canonical_json.len()
+    }
+}
+
+struct AdmittedMemoEntry {
+    row: AdmittedMemoRow,
+    context: Option<ImmutableReportContext>,
+    report: Option<Arc<DetectorReport>>,
+    weight: usize,
+}
+
+#[derive(Default)]
+struct AdmittedReportMemo {
+    entries: std::collections::HashMap<(String, String), AdmittedMemoEntry>,
+    // Only this question's keys are visited when ordinary current support is
+    // pruned. Full/audit establishment may populate a larger question once.
+    by_question: std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
+    bytes: usize,
+}
+
+const ADMITTED_MEMO_MAX_BYTES: usize = 512 << 20;
+
+fn admitted_report_memo() -> &'static std::sync::Mutex<AdmittedReportMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<AdmittedReportMemo>> =
+        std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(AdmittedReportMemo::default()))
+}
+
+impl AdmittedReportMemo {
+    fn remove(&mut self, key: &(String, String)) -> Option<AdmittedMemoEntry> {
+        let old = self.entries.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(old.weight);
+        let question = (key.0.clone(), old.row.instance_id.clone());
+        if let Some(ids) = self.by_question.get_mut(&question) {
+            ids.remove(&key.1);
+            if ids.is_empty() {
+                self.by_question.remove(&question);
+            }
+        }
+        Some(old)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_question.clear();
+        self.bytes = 0;
+    }
+
+    fn retain_question_sources(
+        &mut self,
+        digest: &str,
+        instance: &str,
+        keep: &std::collections::BTreeSet<&str>,
+    ) {
+        let question = (digest.to_owned(), instance.to_owned());
+        let Some(ids) = self.by_question.get(&question) else {
+            return;
+        };
+        #[cfg(test)]
+        MEMO_PRUNE_VISITED.with(|count| count.set(count.get() + ids.len()));
+        let obsolete = ids
+            .iter()
+            .filter(|id| !keep.contains(id.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in obsolete {
+            self.remove(&(digest.to_owned(), id));
+        }
+    }
+
+    fn exact(&self, row: &nq_store::AdmittedReportRow, digest: &str) -> Option<&AdmittedMemoEntry> {
+        self.entries
+            .get(&(digest.to_owned(), row.report_id.clone()))
+            .filter(|entry| entry.row.matches(row))
+    }
+
+    /// The commitment was computed from this operation's borrowed immutable
+    /// raw row. Metadata remains literal, including the stored semantic digest.
+    fn exact_with_commitment(
+        &self,
+        row: &nq_store::AdmittedReportRow,
+        digest: &str,
+        body_commitment: &[u8; 32],
+    ) -> Option<&AdmittedMemoEntry> {
+        self.entries.get(&(digest.to_owned(), row.report_id.clone()))
+            .filter(|entry| entry.row.matches_metadata(row)
+                && &entry.row.canonical_sha256 == body_commitment)
+    }
+
+    /// Remove only the original retained body copy's allowance; keep the two
+    /// reconstruction allowances, metadata/headroom and context storage. Add
+    /// the raw commitment, length and saved accounting word. This remains an
+    /// estimate, not an exact allocation or RSS bound.
+    fn weight(
+        row: &nq_store::AdmittedReportRow,
+        context: Option<&ImmutableReportContext>,
+    ) -> usize {
+        let original = [
             &row.report_id,
             &row.instance_id,
             &row.profile_id,
@@ -8381,40 +9139,178 @@ fn reconstruct_admitted_cached(
         .fold(
             row.canonical_json
                 .len()
-                .saturating_mul(3)
-                .saturating_add(512),
+                .saturating_mul(2)
+                .saturating_add(512)
+                .saturating_add(std::mem::size_of::<[u8; 32]>())
+                .saturating_add(2 * std::mem::size_of::<usize>()),
             |sum, field| sum.saturating_add(field.len().saturating_mul(2)),
-        )
-    };
-    let memo = MEMO.get_or_init(|| {
-        Mutex::new(Memo {
-            entries: HashMap::new(),
-            bytes: 0,
-        })
-    });
-    let key = (profile_digest.to_owned(), row.report_id.clone());
-    if let Ok(guard) = memo.lock()
-        && let Some((cached_row, report)) = guard.entries.get(&key)
-        && cached_row == row
+        );
+        // Optional context is inline in every HashMap entry, including None.
+        // Also count any tag storage added by making the old report optional.
+        let question_index = row.instance_id.len()
+            .saturating_add(row.profile_digest.len())
+            .saturating_add(row.report_id.len())
+            .saturating_mul(2)
+            .saturating_add(256);
+        let with_added_slots = original
+            .saturating_add(question_index)
+            .saturating_add(std::mem::size_of::<Option<ImmutableReportContext>>())
+            // Keep the original inline/report allowances conservatively and
+            // charge the shared allocation's strong/weak counter words too.
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(
+                std::mem::size_of::<Option<DetectorReport>>()
+                    .saturating_sub(std::mem::size_of::<DetectorReport>()),
+            );
+        let Some(context) = context else {
+            return with_added_slots;
+        };
+        // JSON object nodes reserve headroom for B-tree allocation; arrays
+        // account capacity, not just occupied slots. Every owned string/value
+        // added by this change is included, even when the report is absent.
+        fn json_weight(value: &Value) -> usize {
+            let payload = match value {
+                Value::String(s) => s.capacity(),
+                Value::Array(values) => values.iter().fold(
+                    values
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                    |sum, value| sum.saturating_add(json_weight(value)),
+                ),
+                Value::Object(values) => values.iter().fold(1024usize, |sum, (key, value)| {
+                    sum.saturating_add(256)
+                        .saturating_add(key.capacity())
+                        .saturating_add(json_weight(value))
+                }),
+                _ => 0,
+            };
+            std::mem::size_of::<Value>().saturating_add(payload)
+        }
+        let context_strings = [
+            context.profile.id.as_str(),
+            context.profile.version.as_str(),
+            context.profile.digest.as_str(),
+            context.binding.subject.as_str(),
+            context.binding.scope.kind.as_str(),
+            context.binding.vantage.kind.as_str(),
+        ]
+        .iter()
+        .fold(1024usize, |sum, value| {
+            sum.saturating_add(value.len().saturating_mul(2))
+        });
+        with_added_slots
+            .saturating_add(context_strings)
+            .saturating_add(json_weight(&context.binding.scope.value))
+            .saturating_add(json_weight(&context.binding.vantage.value))
+    }
+
+    /// Extend the same bounded entry, preserving its other successful result
+    /// only for an exact row/profile hit. Oversized entries never displace
+    /// existing entries; full storage is cleared, as in the original memo.
+    fn remember(
+        &mut self,
+        row: &nq_store::AdmittedReportRow,
+        digest: &str,
+        context: Option<ImmutableReportContext>,
+        report: Option<DetectorReport>,
+        max_bytes: usize,
+    ) {
+        self.remember_with_commitment(row, digest, context, report, max_bytes,
+            AdmittedMemoRow::body_commitment(&row.canonical_json));
+    }
+
+    fn remember_with_commitment(
+        &mut self,
+        row: &nq_store::AdmittedReportRow,
+        digest: &str,
+        context: Option<ImmutableReportContext>,
+        report: Option<DetectorReport>,
+        max_bytes: usize,
+        body_commitment: [u8; 32],
+    ) {
+        self.remember_shared_with_commitment(row, digest, context, report.map(Arc::new),
+            max_bytes, body_commitment);
+    }
+
+    fn remember_shared_with_commitment(
+        &mut self,
+        row: &nq_store::AdmittedReportRow,
+        digest: &str,
+        context: Option<ImmutableReportContext>,
+        report: Option<Arc<DetectorReport>>,
+        max_bytes: usize,
+        body_commitment: [u8; 32],
+    ) {
+        let key = (digest.to_owned(), row.report_id.clone());
+        let prior = self.exact_with_commitment(row, digest, &body_commitment);
+        let same_row = prior.is_some();
+        let size = Self::weight(
+            row,
+            context
+                .as_ref()
+                .or_else(|| prior.and_then(|entry| entry.context.as_ref())),
+        ).saturating_add(digest.len().saturating_sub(row.profile_digest.len()).saturating_mul(2));
+        if size > max_bytes {
+            return;
+        }
+        let old = self.remove(&key);
+        let prior = old.filter(|_| same_row);
+        let (old_context, old_report) =
+            prior.map_or((None, None), |entry| (entry.context, entry.report));
+        if self.bytes.saturating_add(size) > max_bytes {
+            #[cfg(test)]
+            RECONSTRUCTION_MEMO_CLEARS.with(|count| count.set(count.get() + 1));
+            self.clear();
+        }
+        self.by_question.entry((digest.to_owned(), row.instance_id.clone()))
+            .or_default().insert(row.report_id.clone());
+        self.entries.insert(
+            key,
+            AdmittedMemoEntry {
+                row: AdmittedMemoRow::from_row_with_commitment(row, body_commitment),
+                context: context.or(old_context),
+                report: report.or(old_report),
+                weight: size,
+            },
+        );
+        self.bytes = self.bytes.saturating_add(size);
+    }
+}
+
+/// Successful immutable row/profile results, bound to exact metadata and a
+/// freshly checked raw-body SHA-256 commitment. Current authority is never
+/// memoized. Refusals and poisoned locks retain original validation.
+fn reconstruct_admitted_cached(
+    row: &nq_store::AdmittedReportRow,
+    profile: &'static dyn ProfileModule,
+    profile_digest: &str,
+) -> Result<DetectorReport, EngineError> {
+    if let Ok(memo) = admitted_report_memo().lock()
+        && let Some(report) = memo
+            .exact(row, profile_digest)
+            .and_then(|entry| entry.report.as_deref())
     {
-        return Ok(report.clone());
+        #[cfg(test)]
+        RECONSTRUCTION_MEMO_HITS.with(|count| count.set(count.get() + 1));
+        return Ok(clone_detector_report(report));
     }
     let report = reconstruct_admitted(row, profile)?;
-    if let Ok(mut guard) = memo.lock() {
-        let size = weight(row);
-        if size > MAX_BYTES {
-            return Ok(report);
-        }
-        if guard.bytes.saturating_add(size) > MAX_BYTES {
-            guard.entries.clear();
-            guard.bytes = 0;
-        }
-        if let Some((old, _)) = guard.entries.insert(key, (row.clone(), report.clone())) {
-            guard.bytes = guard.bytes.saturating_sub(weight(&old));
-        }
-        guard.bytes = guard.bytes.saturating_add(size);
+    if let Ok(mut memo) = admitted_report_memo().lock() {
+        memo.remember(
+            row,
+            profile_digest,
+            None,
+            Some(report.clone()),
+            ADMITTED_MEMO_MAX_BYTES,
+        );
     }
     Ok(report)
+}
+
+fn clone_detector_report(report: &DetectorReport) -> DetectorReport {
+    #[cfg(test)]
+    PREPARED_REPORT_DEEP_COPIES.with(|count| count.set(count.get() + 1));
+    report.clone()
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -8492,7 +9388,7 @@ fn build_finding_event(
     governed_refusal: Option<&GovernedRefusal>,
     evaluated_at: DateTime<Utc>,
     current: Option<&nq_store::FindingSnapshotRow>,
-    rows: &[nq_store::AdmittedReportRow],
+    rows: &[&nq_store::AdmittedReportRow],
     expired_citations: &[nq_store::AdmittedReportRow],
 ) -> Result<Option<FindingEventInput>, EngineError> {
     if current.is_none() && result.state != DetectorState::Present {
@@ -8564,6 +9460,7 @@ fn build_finding_event(
         .iter()
         .filter_map(|evidence| {
             rows.iter()
+                .copied()
                 .chain(expired_citations)
                 .find(|row| row.report_id == evidence.report_id)
         })
@@ -8636,7 +9533,7 @@ fn build_finding_event(
 /// re-verified bytes, and is accepted by identity (`expired_citations`).
 fn retained_finding_evidence(
     finding: &nq_store::FindingSnapshotRow,
-    rows: &[nq_store::AdmittedReportRow],
+    rows: &[&nq_store::AdmittedReportRow],
     expired_citations: &[nq_store::AdmittedReportRow],
 ) -> Result<Vec<FindingEvidenceInput>, EngineError> {
     let references: Vec<PublicEvidenceReference> = serde_json::from_str(&finding.evidence_json)
@@ -8647,7 +9544,7 @@ fn retained_finding_evidence(
         .into_iter()
         .enumerate()
         .map(|(ordinal, reference)| {
-            if !rows.iter().chain(expired_citations).any(|row| {
+            if !rows.iter().copied().chain(expired_citations).any(|row| {
                 row.report_id == reference.report_id
                     && row.semantic_digest == reference.semantic_digest
             }) {
@@ -8672,7 +9569,7 @@ fn visibility_for(
     result: &nq_profiles::DetectorResult,
     profile: &'static dyn ProfileModule,
     evaluated_at: DateTime<Utc>,
-    rows: &[nq_store::AdmittedReportRow],
+    rows: &[&nq_store::AdmittedReportRow],
 ) -> (&'static str, Value) {
     if result.state != DetectorState::CannotEvaluate {
         return ("sufficient", json!({"state": "current"}));
@@ -9266,9 +10163,17 @@ pub fn validate_full_snapshot_and_record(
         path,
         engine_validation_rules(),
         |store| {
+            use nq_store::operation_timing::PhaseTiming;
+
+            let timing = PhaseTiming::start("full_validation.core_replay");
             let state = validate_semantic_planes_in_full(store)?;
+            drop(timing);
+            let timing = PhaseTiming::start("full_validation.core_provider");
             validate_provider_intake_history(store)?;
+            drop(timing);
+            let timing = PhaseTiming::start("full_validation.core_artifacts");
             let verification = validate_diagnostic_artifact_history(store)?;
+            drop(timing);
             Ok((verification, nq_store::SemanticCertification::Established(state)))
         },
         |store| {
@@ -10354,8 +11259,8 @@ pub fn status_snapshot_v3(store: &Store) -> Result<StatusSnapshotV3, EngineError
     // evaluation bound, history validation and projections all read one
     // committed state, so status commits that land during the capture
     // cannot invalidate it; they belong to the next snapshot.
-    // Status derives its own bounds from the tables it reads. The same
-    // transaction can verify an exact legacy source before migration.
+    // Current stores also batch run-to-evaluation lookups in this snapshot.
+    // Legacy upgrade sources use their own status and evaluation bounds.
     store.with_read_transaction(|store| match engine_semantic_state(store) {
         Some((frontier, state)) => status_snapshot_v3_with(store, |status_through, through| {
             latest_evaluations_since(store, &frontier, &state, status_through, through)
@@ -13264,6 +14169,9 @@ fn parse_severity(value: &str) -> Result<Severity, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    include!("current_report_preparation_tests.rs");
+    include!("successor_context_reuse_tests.rs");
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::PermissionsExt;
 
@@ -13431,6 +14339,9 @@ if mode == "helper_refusal":
         "echo": echo,
         "outcome": {"kind": "refusal", "refusal": refusal},
     }
+elif mode == "present":
+    report["observations"][0]["payload"]["load_1m"] = 16.0
+    response = {"schema": "nq.helper.response.v1", "echo": echo, "outcome": {"kind": "report", "report": report}}
 elif mode == "partial":
     report["status"] = "partial"
     report["coverage"][2]["state"] = "partial"
@@ -17726,6 +18637,532 @@ sys.stdout.write("\n")
         Some((engine, watcher, mode))
     }
 
+    #[test]
+    fn ordinary_collection_and_freshness_do_not_retain_diagnostic_report_copies() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let (mut engine, watcher, mode) = admitted_host_diagnostic_fixture(
+            root.path(),
+            "ordinary-report-custody",
+            b"ordinary-report-custody-evaluator",
+        )
+        .expect("the real helper consumer must run for this regression");
+        fs::write(&mode, "present\n").expect("present condition fixture");
+        let seed = engine.collect(&watcher).expect("first real collection");
+        let CollectionResult::Admitted { evaluations, .. } = seed.result else {
+            panic!("first collection must be admitted");
+        };
+        assert_eq!(evaluations.len(), 1);
+        assert_eq!(evaluations[0].result.state, DetectorState::Present);
+        let opened = engine.store.finding_snapshots().expect("opened finding");
+        assert_eq!(opened.len(), 1);
+
+        let before = PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(std::cell::Cell::get);
+        let outcome = engine.collect(&watcher).expect("second real collection");
+        let collection_copies =
+            PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(std::cell::Cell::get) - before;
+        let CollectionResult::Admitted {
+            report_id,
+            semantic_digest,
+            evaluations,
+            ..
+        } = outcome.result else {
+            panic!("second collection must be admitted");
+        };
+        assert_eq!(evaluations.len(), 1);
+        let evaluation = &evaluations[0];
+        evaluation.validate().expect("exact evaluation contract");
+        assert_eq!(evaluation.result.state, DetectorState::Present);
+        assert_eq!(evaluation.watermark.max_report_sequence, 2);
+        assert_eq!(evaluation.result.evidence.len(), 1);
+        assert_eq!(evaluation.result.evidence[0].report_id, report_id);
+        assert_eq!(evaluation.result.evidence[0].report_sequence, 2);
+        assert_eq!(evaluation.result.evidence[0].report_digest, semantic_digest);
+        assert_eq!(
+            engine.store.evaluation_origin(&evaluation.evaluation_id).unwrap().unwrap().trigger_run_id,
+            outcome.run_id,
+        );
+        let current = engine.store.finding_snapshots().expect("updated finding");
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].finding_id, opened[0].finding_id);
+        assert_eq!(current[0].condition_state, "present");
+        assert_eq!(current[0].evaluation_id, evaluation.evaluation_id);
+        let evidence: Value = serde_json::from_str(&current[0].evidence_json).unwrap();
+        assert_eq!(evidence[0]["report_id"], report_id);
+
+        let before = PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(std::cell::Cell::get);
+        assert_eq!(engine.freshness_sweep(&watcher).expect("real freshness sweep"), 1);
+        let freshness_copies =
+            PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(std::cell::Cell::get) - before;
+        let swept = engine.store.finding_snapshots().expect("swept finding");
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].finding_id, current[0].finding_id);
+        assert_eq!(swept[0].condition_state, "present");
+        assert_eq!(swept[0].evidence_json, current[0].evidence_json);
+        assert_eq!(
+            engine.store.evaluation_origin(&swept[0].evaluation_id).unwrap().unwrap().trigger_run_id,
+            None,
+        );
+        assert_eq!(engine.store.latest_evaluation_sequence().unwrap(), 3);
+        let provenance = validate_provider_intake_history(&engine.store).expect("exact provider custody");
+        assert_eq!(provenance.provider_intakes, 2);
+        assert_eq!(provenance.acknowledgments, 2);
+        validate_semantic_history(&engine.store).expect("exact evaluation and finding replay");
+        println!("diagnostic_report_custody retained_reports=2 collection_copies={collection_copies} freshness_copies={freshness_copies}");
+        assert_eq!((collection_copies, freshness_copies), (0, 0),
+            "ordinary collection and freshness must not copy reports for an absent diagnostic consumer");
+    }
+
+    fn install_guard_competition_check(store: &mut Store) {
+        store
+            .install_saved_check(&nq_store::SavedCheckDefinitionInput {
+                definition_id: "guard-competition-check".to_owned(),
+                stable_reference: "sqlite.guard-competition".to_owned(),
+                definition_digest: nq_protocol::sha256_bytes(b"guard-competition-check")
+                    .into_string(),
+                definition: canonical(&json!({"schema":"nq.saved_check.v1"})).unwrap(),
+                installed_at: timestamp(Utc::now()),
+            })
+            .expect("install the competing saved-check custody");
+    }
+
+    fn competing_saved_check_write(
+        path: PathBuf,
+        evaluation_id: &str,
+    ) -> Result<(), nq_store::StoreError> {
+        let mut writer = Store::open(path)?;
+        let detail = nq_store::CanonicalDocument::from_serializable(
+            &json!({"binding":{"fixture":evaluation_id}}),
+        )
+        .expect("canonical competing claim");
+        let now = timestamp(Utc::now());
+        assert!(writer.claim_saved_check_evaluation(
+            "guard-competition-check",
+            evaluation_id,
+            &now,
+            &detail,
+        )?);
+        writer.append_saved_check_event(&nq_store::SavedCheckEventInput {
+            definition_id: "guard-competition-check".to_owned(),
+            event_number: 0,
+            occurred_at: now,
+            outcome: "passed".to_owned(),
+            detail,
+            evaluation_id: Some(evaluation_id.to_owned()),
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn historical_reconstruction_does_not_exclude_a_saved_check_writer() {
+        historical_writer_competition(false);
+    }
+
+    #[test]
+    fn historical_freshness_preparation_does_not_exclude_a_saved_check_writer() {
+        historical_writer_competition(true);
+    }
+
+    fn historical_writer_competition(freshness: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+            root.path(),
+            "guard-competition-genesis",
+            b"guard-competition-evaluator",
+        )
+        .expect("the real helper consumer must run for this regression");
+        assert!(matches!(
+            engine.collect(&watcher).unwrap().result,
+            CollectionResult::Admitted { .. }
+        ));
+        install_guard_competition_check(&mut engine.store);
+        let path = engine.config.database_path.clone();
+        HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let writer = std::thread::spawn(move || {
+                    competing_saved_check_write(path, "during-historical-reconstruction")
+                });
+                assert!(
+                    writer.join().expect("competing writer thread").is_ok(),
+                    "pure historical reconstruction must leave the real saved-check writer admission available"
+                );
+            }));
+        });
+        if freshness {
+            assert!(engine.freshness_sweep(&watcher).unwrap() > 0);
+        } else {
+            assert!(matches!(
+                engine.collect(&watcher).unwrap().result,
+                CollectionResult::Admitted { .. }
+            ));
+        }
+        assert_eq!(
+            engine
+                .store
+                .saved_check_event_by_evaluation_id("during-historical-reconstruction")
+                .unwrap()
+                .unwrap()
+                .outcome,
+            "passed"
+        );
+        validate_semantic_history(&engine.store).expect("unchanged typed collection semantics");
+    }
+
+    #[test]
+    fn changed_historical_source_refuses_without_a_partial_collection_or_evaluation() {
+        // Keep this Store callback proof within its existing coherent fixture
+        // family. Public collection/freshness saved-writer cases above exercise
+        // the native engine wiring separately.
+        for collection in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("changed-history.db");
+            let config = holes_engine_config(&path);
+            let watcher = config.watchers[0].clone();
+            let profile = resolve(&watcher).unwrap();
+            let digest = profile.descriptor().digest().unwrap();
+            let mut store = Store::initialize(&path).unwrap();
+            store.append_genesis(&GenesisInput {
+                genesis_id:"changed-history-genesis".to_owned(),
+                legacy_manifest_digest:None,created_at:timestamp(Utc::now()),
+                detail:canonical(&json!({"source":"changed-history-test"})).unwrap(),
+            }).unwrap();
+            REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+            commit_real_host_detector_report(&mut store,&watcher,"report-first","coherent",Utc::now(),1.0,None);
+            let (source, history) = PreparedHistoricalReports::prepare(&mut store,&watcher,profile).unwrap();
+            let admission = store.latest_binding(&watcher.instance_id).unwrap().unwrap().admission_id.unwrap();
+            let concurrent = watcher.clone();
+            let (_,_,mut late) = std::thread::spawn(move || {
+                let mut writer = Store::open(path).unwrap();
+                REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(Some((admission,"coherent".to_owned()))));
+                let result = commit_real_host_detector_report(&mut writer,&concurrent,"report-late","late",Utc::now(),1.0,None);
+                REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+                result
+            }).join().expect("real late admitted writer");
+            let before_reports = store.evidence_snapshot(std::slice::from_ref(&watcher.instance_id)).unwrap().reports.len();
+            let before_evaluations = store.latest_evaluation_sequence().unwrap();
+            let before_status = store.latest_status_sequence().unwrap();
+            let error = if collection {
+                let mut submission = late.submission.take().unwrap();
+                submission.submission_id = "submission-pending".to_owned();
+                let SubmissionDisposition::Admitted(report) = &mut submission.disposition else { panic!("admitted fixture") };
+                report.report_id = "report-pending".to_owned();
+                let admission = store.latest_binding(&watcher.instance_id).unwrap().unwrap().admission_id.unwrap();
+                let run = test_run(&store,profile,&watcher.instance_id,"pending",admission,AcquisitionOutcome::Response);
+                let pending = test_collection(&mut store,run,Some(submission),"pending");
+                store.commit_admitted_collection_prepared_validated::<(),EngineError,_,_>(
+                    &pending, source,
+                    |_,_| Ok(()),
+                    |_,_,snapshot| {
+                        history.reconcile(&snapshot,&watcher,profile,digest.as_str(),Some("report-pending"))?;
+                        unreachable!("changed historical source must refuse before completion")
+                    },
+                ).unwrap_err()
+            } else {
+                store.commit_evaluations_prepared_validated::<(),EngineError,_,_>(source,
+                  |_,_| Ok(()), |_,_,_,snapshot| {
+                    history.reconcile(&snapshot,&watcher,profile,digest.as_str(),None)?;
+                    Ok((Vec::new(),()))
+                }).unwrap_err()
+            };
+            assert!(matches!(error,EngineError::Store(nq_store::StoreError::Refused(nq_store::Refusal::HistoryChanged(_)))),"unexpected refusal: {error:?}");
+            assert_eq!(store.evidence_snapshot(std::slice::from_ref(&watcher.instance_id)).unwrap().reports.len(),before_reports);
+            assert_eq!(store.latest_evaluation_sequence().unwrap(),before_evaluations);
+            assert_eq!(store.latest_status_sequence().unwrap(),before_status);
+            validate_semantic_history(&store).unwrap();
+            REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn a_different_instances_append_preserves_the_prepared_context() {
+        for freshness in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+                root.path(),
+                "different-instance-genesis",
+                b"different-instance-evaluator",
+            )
+            .expect("the real helper consumer must run for this regression");
+            engine.collect(&watcher).unwrap();
+            let path = engine.config.database_path.clone();
+            let mut other = watcher.clone();
+            other.instance_id = "host-diagnostic.other".to_owned();
+            HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::thread::spawn(move || {
+                        let mut writer = Store::open(path).unwrap();
+                        commit_real_host_detector_report(
+                            &mut writer,
+                            &other,
+                            "report-different-instance",
+                            "different-instance",
+                            Utc::now(),
+                            1.0,
+                            None,
+                        );
+                    })
+                    .join()
+                    .expect("ordinary different-instance admitted writer");
+                }));
+            });
+            if freshness {
+                assert!(engine.freshness_sweep(&watcher).unwrap() > 0);
+            } else {
+                assert!(matches!(
+                    engine.collect(&watcher).unwrap().result,
+                    CollectionResult::Admitted { .. }
+                ));
+            }
+            validate_semantic_history(&engine.store).expect("both instances remain verifiable");
+        }
+    }
+
+    #[test]
+    fn same_instance_nonmatching_append_still_refuses_prepared_source() {
+        for freshness in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+                root.path(), "nonmatching-append-genesis", b"nonmatching-append-evaluator",
+            ).expect("the real helper consumer must run for this regression");
+            engine.collect(&watcher).unwrap();
+            let path = engine.config.database_path.clone();
+            let mut nonmatching = watcher.clone();
+            nonmatching.subject = "host:other-prepared-context".to_owned();
+            nonmatching.scope.value = json!({"id": "other-prepared-context"});
+            let original = engine.store.latest_binding(&watcher.instance_id).unwrap().unwrap();
+            let original_admission = original.admission_id.unwrap();
+            let original_digest = original.binding_digest;
+            HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::thread::spawn(move || {
+                        let mut writer = Store::open(path).unwrap();
+                        commit_real_host_detector_report(&mut writer, &nonmatching,
+                            "report-nonmatching-context", "nonmatching-context",
+                            Utc::now(), 1.0, None);
+                        // The source change is the variable under test. Restore
+                        // the original active admission through real transitions
+                        // so current provider authority is not a second cause.
+                        activate_test_admission(&mut writer, &nonmatching.instance_id,
+                            &original_admission, &original_digest);
+                        validate_semantic_history(&writer).expect("the competing report is valid history");
+                    }).join().expect("real nonmatching same-instance append");
+                }));
+            });
+            let error = if freshness {
+                engine.freshness_sweep(&watcher).map(|_| ()).unwrap_err()
+            } else {
+                engine.collect(&watcher).map(|_| ()).unwrap_err()
+            };
+            assert!(matches!(error, EngineError::Store(nq_store::StoreError::Refused(
+                nq_store::Refusal::HistoryChanged(_)
+            ))), "unexpected refusal: {error:?}");
+            let snapshot = engine.store.evidence_snapshot(&[watcher.instance_id.clone()]).unwrap();
+            assert_eq!(snapshot.reports.len(), 2, "only the two committed reports survive");
+            assert_eq!(engine.store.latest_evaluation_sequence().unwrap(), 2);
+            validate_semantic_history(&engine.store).expect("refusal leaves exact valid history");
+        }
+    }
+
+    #[test]
+    fn prepared_context_rejects_retention_and_exact_byte_or_membership_changes() {
+        // Proof rows are shared-only. Exercise real foreign source edits instead
+        // of manufacturing different bytes inside a caller-owned source vector.
+        for sql in [
+            "UPDATE admitted_reports SET canonical_json=CAST('{}' AS BLOB)",
+            "DELETE FROM admitted_reports",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+                root.path(), "prepared-context-genesis", b"prepared-context-evaluator",
+            ).expect("the real helper consumer must run for this regression");
+            engine.collect(&watcher).unwrap();
+            let profile = resolve(&watcher).unwrap();
+            let (source, _) = PreparedHistoricalReports::prepare(
+                &mut engine.store, &watcher, profile,
+            ).unwrap();
+            assert!(!source.snapshot().reports.is_empty());
+            let generation = source.retention_generation();
+            assert!(matches!(
+                PreparedHistoricalReports::require_generation(&engine.store, generation + 1),
+                Err(EngineError::Store(nq_store::StoreError::Refused(
+                    nq_store::Refusal::HistoryChanged(_)
+                )))
+            ));
+            mutate_bypassing_triggers(&engine.config.database_path, "admitted_reports", sql);
+            let before = engine.store.latest_evaluation_sequence().unwrap();
+            let error = engine.store.commit_evaluations_prepared_validated::<(), EngineError, _, _>(
+                source, |_, _| Ok(()),
+                |_, _, _, _| panic!("changed source must refuse before the evaluator"),
+            ).unwrap_err();
+            assert!(matches!(error, EngineError::Store(nq_store::StoreError::Refused(
+                nq_store::Refusal::HistoryChanged(_)
+            ))), "unexpected refusal: {error:?}");
+            assert_eq!(engine.store.latest_evaluation_sequence().unwrap(), before);
+            assert!(validate_semantic_history(&engine.store).is_err(),
+                "the intentional foreign source substitution is not a passing store");
+        }
+    }
+
+    #[test]
+    fn preparation_time_expiry_refuses_without_partial_collection_or_evaluation() {
+        for freshness in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+                root.path(),
+                "preparation-expiry-genesis",
+                b"preparation-expiry-evaluator",
+            )
+            .expect("the real helper consumer must run for this regression");
+            engine.collect(&watcher).unwrap();
+            let generation = engine.store.retention_generation().unwrap();
+            let path = engine.config.database_path.clone();
+            let instance = watcher.instance_id.clone();
+            let after_expiry = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let captured = after_expiry.clone();
+            HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let counts = std::thread::spawn(move || {
+                        let mut writer = Store::open(path).unwrap();
+                        let result = expire_ordinary_history(
+                            &mut writer,
+                            &timestamp(Utc::now() + Duration::seconds(60)),
+                        )
+                        .unwrap();
+                        assert!(result.boundary.generation > generation);
+                        (
+                            writer.evidence_snapshot(&[instance]).unwrap().reports.len(),
+                            writer.latest_evaluation_sequence().unwrap(),
+                        )
+                    })
+                    .join()
+                    .expect("ordinary typed concurrent expiry");
+                    *captured.lock().unwrap() = Some(counts);
+                }));
+            });
+            let error = if freshness {
+                engine.freshness_sweep(&watcher).map(|_| ()).unwrap_err()
+            } else {
+                engine.collect(&watcher).map(|_| ()).unwrap_err()
+            };
+            // Store may refuse the retired pending identity before reaching
+            // our generation check. Both paths refuse the original attempt.
+            assert!(matches!(
+                error,
+                EngineError::Store(nq_store::StoreError::Refused(
+                    nq_store::Refusal::HistoryChanged(_)
+                )) | EngineError::Store(nq_store::StoreError::HistoryIdentityUnavailable(_))
+            ), "unexpected refusal: {error:?}");
+            let expected = after_expiry.lock().unwrap().unwrap();
+            assert_eq!(
+                engine
+                    .store
+                    .evidence_snapshot(std::slice::from_ref(&watcher.instance_id))
+                    .unwrap()
+                    .reports
+                    .len(),
+                expected.0,
+                "no incoming report survived the preparation-time expiry refusal"
+            );
+            assert_eq!(
+                engine.store.latest_evaluation_sequence().unwrap(),
+                expected.1,
+                "no incoming evaluation survived the preparation-time expiry refusal"
+            );
+        }
+    }
+
+    // Disposable native comparison: the root-owned driver starts a real timer
+    // only after this actual reconstruction boundary is reached. No sleep or
+    // external command is part of the shipped engine.
+    #[test]
+    #[ignore = "requires the scoped native timer driver and fixture directory"]
+    fn scheduled_saved_check_runs_during_historical_preparation() {
+        let root = PathBuf::from(std::env::var("NQ_GUARD_NATIVE_FIXTURE").unwrap());
+        assert!(root.is_absolute());
+        let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+            &root,
+            "scheduled-guard-genesis",
+            b"scheduled-guard-evaluator",
+        )
+        .expect("real admitted helper fixture");
+        assert!(matches!(engine.collect(&watcher).unwrap().result,CollectionResult::Admitted { .. }));
+        assert!(!engine.store.evidence_snapshot(std::slice::from_ref(&watcher.instance_id)).unwrap().reports.is_empty());
+        let definition = canonical(&json!({
+            "schema":"nq.saved-check-definition/v1",
+            "reference":"sqlite.guard-native",
+            "source_identity":"guard-native-fixture",
+            "currentness_seconds":60,
+            "name":"guard-native-fixture",
+            "sql_text":"SELECT 1 WHERE 0",
+            "mode":"non_empty",
+            "threshold":null,"column":null,"description":null
+        })).unwrap();
+        engine.store.install_saved_check(&nq_store::SavedCheckDefinitionInput {
+            definition_id:"guard-native-definition".to_owned(),
+            stable_reference:"sqlite.guard-native".to_owned(),
+            definition_digest:nq_protocol::sha256_bytes(definition.as_bytes()).into_string(),
+            definition,
+            installed_at:timestamp(Utc::now()),
+        }).unwrap();
+        fs::write(root.join("nq.toml"), toml::to_string(&engine.config).unwrap()).unwrap();
+        fs::write(root.join("FIXTURE-READY"), b"ready\n").unwrap();
+        let arm_bound = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !root.join("PREPARATION-ARM").exists() {
+            assert!(std::time::Instant::now() < arm_bound, "standalone native CLI preflight did not arm the fixture");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let boundary = root.clone();
+        HISTORICAL_RECONSTRUCTION_FOR_TEST.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(boundary.join("PREPARATION-READY"), b"ready\n").unwrap();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !boundary.join("COMPETITOR-TERMINAL.json").exists() {
+                    assert!(std::time::Instant::now() < end, "native competitor did not terminate within fixture bound");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }));
+        });
+        if std::env::var("NQ_GUARD_NATIVE_FRESHNESS").as_deref() == Ok("1") {
+            engine.freshness_sweep(&watcher).unwrap();
+        } else {
+            engine.collect(&watcher).unwrap();
+        }
+        let result: Value = serde_json::from_slice(&fs::read(root.join("COMPETITOR-TERMINAL.json")).unwrap()).unwrap();
+        let passed = std::env::var("NQ_GUARD_NATIVE_EXPECT").unwrap() == "passed";
+        assert_eq!(result["returncode"] == 0, passed);
+        if passed {
+            assert_eq!(engine.store.saved_check_event_by_evaluation_id("scheduled-guard-evaluation").unwrap().unwrap().outcome, "passed");
+        } else {
+            assert_eq!(result["operation_guard_bounded_wait"], true);
+            assert!(engine.store.saved_check_event_by_evaluation_id("scheduled-guard-evaluation").unwrap().is_none());
+        }
+        validate_semantic_history(&engine.store).unwrap();
+    }
+
+    #[test]
+    fn a_real_guarded_write_keeps_the_five_second_competitor_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("held-guard.db");
+        let mut store = Store::initialize(&path).unwrap();
+        install_guard_competition_check(&mut store);
+        store
+            .commit_evaluations_validated::<_, nq_store::StoreError, _>(|_, _, _| {
+                let started = std::time::Instant::now();
+                let contender = path.clone();
+                let error = std::thread::spawn(move || {
+                    competing_saved_check_write(contender, "during-held-write")
+                })
+                .join()
+                .expect("competing writer thread")
+                .expect_err("a genuine guarded transaction still excludes another writer");
+                assert!(matches!(error, nq_store::StoreError::Refused(nq_store::Refusal::Contention(ref text))
+                    if text.contains("concurrent writer owns operation guard after bounded wait")));
+                assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+                Ok((Vec::new(), ()))
+            })
+            .unwrap();
+        competing_saved_check_write(path, "after-held-write").unwrap();
+    }
+
     struct SemanticLineageFixture {
         config: NqConfig,
         profile: &'static dyn ProfileModule,
@@ -18456,7 +19893,7 @@ sys.stdout.write("\n")
             None,
             fixture.observed_at,
             changed_current,
-            std::slice::from_ref(&new_report),
+            &[&new_report],
             &[],
         )
         .expect("changed lineage finding is well formed")
@@ -18574,13 +20011,10 @@ sys.stdout.write("\n")
             &other_boundary,
             nq_protocol::ReportStatus::Complete,
         );
-        let owned = evaluation_context_rows(
-            &[matching.clone(), unrelated],
-            watcher,
-            &fixture.profile_digest,
-        )
-        .expect("select exact evaluation context");
-        assert_eq!(owned, vec![matching.clone()]);
+        let source = [matching.clone(), unrelated];
+        let owned = evaluation_context_rows(&source, watcher, &fixture.profile_digest)
+            .expect("select exact evaluation context");
+        assert_eq!(owned, vec![&matching]);
 
         let detector_input = DetectorInput {
             instance_id: &watcher.instance_id,
@@ -18716,6 +20150,738 @@ sys.stdout.write("\n")
     }
 
     #[test]
+    fn evaluation_context_selection_borrows_canonical_source() {
+        let fixture = SemanticLineageFixture::new();
+        let rows: Vec<_> = (1..=32)
+            .map(|sequence| {
+                let mut row = reconstruction_fixture_row(
+                    &fixture,
+                    &format!("report:borrowed-selection-{}-{sequence}", Uuid::new_v4()),
+                );
+                row.report_sequence = sequence;
+                row
+            })
+            .collect();
+        let selected =
+            evaluation_context_rows(&rows, fixture.watcher(), &fixture.profile_digest).unwrap();
+        assert_eq!(selected.len(), rows.len());
+        for (selected, source) in selected.iter().zip(&rows) {
+            assert_eq!(selected.report_id, source.report_id);
+            assert_eq!(selected.canonical_json, source.canonical_json);
+            assert_eq!(
+                selected.canonical_json.as_ptr(),
+                source.canonical_json.as_ptr(),
+                "selection must not duplicate the retained canonical body"
+            );
+        }
+    }
+
+    /// Constructed owning Store fixture; never reads a deployed store. Run
+    /// alone with the existing timing opt-in to separate SQLite snapshot,
+    /// canonical selection and reconstruction costs on two unchanged passes.
+    #[test]
+    #[ignore = "bounded native subphase/count observation, not a latency qualification"]
+    fn context_memo_historical_preparation_measurement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("historical-preparation.db");
+        let config = holes_engine_config(&path);
+        let watcher = config.watchers[0].clone();
+        let profile = resolve(&watcher).unwrap();
+        let mut store = Store::initialize(&path).unwrap();
+        store
+            .append_genesis(&GenesisInput {
+                genesis_id: "context-measurement-genesis".to_owned(),
+                legacy_manifest_digest: None,
+                created_at: timestamp(Utc::now()),
+                detail: canonical(&json!({"source":"context-measurement-fixture"})).unwrap(),
+            })
+            .unwrap();
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+        for sequence in 1..=12 {
+            let suffix = format!("context-measurement-{sequence}");
+            commit_real_host_detector_report(
+                &mut store,
+                &watcher,
+                &format!("report-{suffix}"),
+                &suffix,
+                Utc::now() - Duration::seconds(1),
+                1.0,
+                None,
+            );
+        }
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+        let generation = store.retention_generation().unwrap();
+        let calls = CONTEXT_SELECTOR_CALLS.with(std::cell::Cell::get);
+        let validations = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+        let reconstructions = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let hits = RECONSTRUCTION_MEMO_HITS.with(std::cell::Cell::get);
+        let clears = RECONSTRUCTION_MEMO_CLEARS.with(std::cell::Cell::get);
+        let first = PreparedHistoricalReports::prepare(&mut store, &watcher, profile).unwrap();
+        let second = PreparedHistoricalReports::prepare(&mut store, &watcher, profile).unwrap();
+        assert_eq!(first.0.snapshot().reports.len(), 12);
+        assert_eq!(first.0.snapshot().reports, second.0.snapshot().reports);
+        assert_eq!(first.1.matching_indices, second.1.matching_indices);
+        assert_eq!(first.1.reports, second.1.reports);
+        assert_eq!(first.1.generation, generation);
+        assert_eq!(store.retention_generation().unwrap(), generation);
+        let calls = CONTEXT_SELECTOR_CALLS.with(std::cell::Cell::get) - calls;
+        let validations = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - validations;
+        let reconstructions = RECONSTRUCTIONS.with(std::cell::Cell::get) - reconstructions;
+        let hits = RECONSTRUCTION_MEMO_HITS.with(std::cell::Cell::get) - hits;
+        let clears = RECONSTRUCTION_MEMO_CLEARS.with(std::cell::Cell::get) - clears;
+        println!(
+            "context_preparation rows=12 passes=2 selector_calls={calls} selector_validations={validations} reconstructions={reconstructions} reconstruction_hits={hits} memo_clears={clears}"
+        );
+        assert_eq!(calls, 24);
+        assert_eq!(
+            reconstructions, 0,
+            "the owning seed consumer already reconstructed every row"
+        );
+        assert_eq!(hits, 24);
+        assert_eq!(clears, 0);
+    }
+
+    #[test]
+    fn historical_preparation_checks_each_warm_body_once() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("single-body-check.db");
+        let config = holes_engine_config(&path);
+        let watcher = config.watchers[0].clone();
+        let profile = resolve(&watcher).unwrap();
+        let mut store = Store::initialize(&path).unwrap();
+        store.append_genesis(&GenesisInput {
+            genesis_id: Uuid::new_v4().to_string(),
+            legacy_manifest_digest: None,
+            created_at: timestamp(Utc::now()),
+            detail: canonical(&json!({"source":"single-body-check-fixture"})).unwrap(),
+        }).unwrap();
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(None));
+        for sequence in 1..=12 {
+            let suffix = format!("single-body-check-{}-{sequence}", Uuid::new_v4());
+            commit_real_host_detector_report(
+                &mut store, &watcher, &format!("report-{suffix}"), &suffix,
+                Utc::now() - Duration::seconds(1), 1.0, None,
+            );
+        }
+        REUSED_ADMISSION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+        let first = PreparedHistoricalReports::prepare(&mut store, &watcher, profile).unwrap();
+        let expected_bytes: usize = first.0.snapshot().reports.iter()
+            .map(|row| row.canonical_json.len()).sum();
+        let before = MEMO_BODY_BYTES_HASHED.with(std::cell::Cell::get);
+        let second = PreparedHistoricalReports::prepare(&mut store, &watcher, profile).unwrap();
+        let hashed_bytes = MEMO_BODY_BYTES_HASHED.with(std::cell::Cell::get) - before;
+        assert_eq!(first.0.snapshot().reports, second.0.snapshot().reports);
+        assert_eq!(first.1.matching_indices, second.1.matching_indices);
+        assert_eq!(first.1.reports, second.1.reports);
+        println!("warm_history rows=12 source_bytes={expected_bytes} hashed_bytes={hashed_bytes}");
+        assert_eq!(hashed_bytes, expected_bytes,
+            "one preparation must bind the actual warm body once, not hash it again for reconstruction");
+    }
+
+    /// The same real validated rows fit a bounded memo only when its duplicate
+    /// canonical bodies no longer consume one full body allowance per entry.
+    #[test]
+    fn context_memo_working_set_reuses_validated_reports_without_body_copies() {
+        let fixture = SemanticLineageFixture::new();
+        let mut rows = Vec::new();
+        let mut contexts = Vec::new();
+        let mut expected = Vec::new();
+        for sequence in 1..=32 {
+            let mut row = reconstruction_fixture_row(
+                &fixture,
+                &format!("report:bounded-working-set-{sequence:02}"),
+            );
+            row.report_sequence = sequence;
+            let mut decoded: nq_protocol::EvidenceReport =
+                serde_json::from_slice(&row.canonical_json).unwrap();
+            decoded.errors[0].message = "x".repeat(4096);
+            nq_protocol::validate_report(&decoded).unwrap();
+            row.canonical_json = nq_protocol::canonical_json_bytes(&decoded).unwrap();
+            row.semantic_digest = nq_protocol::sha256_bytes(&row.canonical_json).to_string();
+            CanonicalDocument::from_canonical_bytes(row.canonical_json.clone()).unwrap();
+            contexts.push(ImmutableReportContext {
+                profile: decoded.profile,
+                binding: decoded.binding,
+            });
+            expected.push(reconstruct_admitted(&row, fixture.profile).unwrap());
+            rows.push(row);
+        }
+        let mut memo = AdmittedReportMemo::default();
+        let clears_before = RECONSTRUCTION_MEMO_CLEARS.with(std::cell::Cell::get);
+        let mut hits = 0;
+        let mut misses = 0;
+        for _ in 0..2 {
+            let actual = rows.iter().zip(&contexts).map(|(row, context)| {
+                if let Some(report) = memo.exact(row, &fixture.profile_digest)
+                    .and_then(|entry| entry.report.as_deref())
+                {
+                    hits += 1;
+                    report.clone()
+                } else {
+                    misses += 1;
+                    let report = reconstruct_admitted(row, fixture.profile).unwrap();
+                    memo.remember(row, &fixture.profile_digest, Some(context.clone()),
+                        Some(report.clone()), 512 * 1024);
+                    report
+                }
+            }).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "cache fit cannot change semantic testimony");
+        }
+        let clears = RECONSTRUCTION_MEMO_CLEARS.with(std::cell::Cell::get) - clears_before;
+        let source_body_bytes: usize = rows.iter().map(|row| row.canonical_json.len()).sum();
+        println!("memo_working_set rows=32 passes=2 hits={hits} misses={misses} clears={clears} accounted_bytes={} source_body_bytes={source_body_bytes}", memo.bytes);
+        assert_eq!(hits, 32, "the second pass must reuse this bounded working set");
+        assert_eq!(misses, 32);
+        assert_eq!(clears, 0);
+        assert_eq!(memo.entries.len(), 32);
+    }
+
+    #[test]
+    fn context_memo_counts_the_inline_context_slot_even_when_absent() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(
+            &fixture,
+            &format!("report:empty-context-budget-{}", Uuid::new_v4()),
+        );
+        let report = reconstruct_admitted(&row, fixture.profile).unwrap();
+        // Preserve the old allowance except the removed body copy. The inline
+        // Option occupies storage even for None; commitment/length/accounting
+        // words must not silently consume that context allowance.
+        let original_allowance = [
+            &row.report_id,
+            &row.instance_id,
+            &row.profile_id,
+            &row.profile_version,
+            &row.profile_digest,
+            &row.observed_at,
+            &row.received_at,
+            &row.report_status,
+            &row.semantic_digest,
+        ]
+        .iter()
+        .map(|field| field.len() * 2)
+        .sum::<usize>()
+            + row.canonical_json.len() * 2
+            + 512
+            + 32
+            + 2 * std::mem::size_of::<usize>();
+        let added_slot = std::mem::size_of::<Option<ImmutableReportContext>>();
+        assert!(added_slot > 0);
+        let cap = original_allowance + added_slot - 1;
+        let mut memo = AdmittedReportMemo::default();
+        memo.remember(&row, &fixture.profile_digest, None, Some(report), cap);
+        println!(
+            "context_budget original_allowance={original_allowance} added_slot={added_slot} entry_weight={} retained_entries={}",
+            AdmittedReportMemo::weight(&row, None),
+            memo.entries.len()
+        );
+        assert!(
+            memo.exact(&row, &fixture.profile_digest).is_none(),
+            "the added empty context slot must consume the existing budget"
+        );
+        assert_eq!(memo.bytes, 0);
+    }
+
+    #[test]
+    fn context_memo_binding_storage_counts_toward_the_existing_entry_budget() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(
+            &fixture,
+            &format!("report:context-budget-{}", Uuid::new_v4()),
+        );
+        let decoded: nq_protocol::EvidenceReport =
+            serde_json::from_slice(&row.canonical_json).unwrap();
+        let mut context = ImmutableReportContext {
+            profile: decoded.profile,
+            binding: decoded.binding,
+        };
+        context.binding.scope.value =
+            json!({"large": "s".repeat(4096), "nested": [true, {"v": "x".repeat(2048)}]});
+        context.binding.vantage.value = json!({"large": "v".repeat(8192)});
+        let report = reconstruct_admitted(&row, fixture.profile).unwrap();
+        let base = AdmittedReportMemo::weight(&row, None);
+        let with_context = AdmittedReportMemo::weight(&row, Some(&context));
+        assert!(
+            with_context >= base + 4096 + 2048 + 8192,
+            "new owned binding strings/JSON must consume the same bounded budget"
+        );
+        let mut memo = AdmittedReportMemo::default();
+        memo.remember(
+            &row,
+            &fixture.profile_digest,
+            None,
+            Some(report.clone()),
+            base,
+        );
+        memo.remember(
+            &row,
+            &fixture.profile_digest,
+            Some(context.clone()),
+            None,
+            base,
+        );
+        let entry = memo.exact(&row, &fixture.profile_digest).unwrap();
+        assert!(
+            entry.context.is_none(),
+            "oversized context must not be silently added"
+        );
+        assert!(
+            entry.report.is_some(),
+            "an oversized extension preserves the existing bounded result"
+        );
+        assert_eq!(memo.bytes, base);
+        memo.remember(
+            &row,
+            &fixture.profile_digest,
+            Some(context),
+            None,
+            with_context,
+        );
+        let entry = memo.exact(&row, &fixture.profile_digest).unwrap();
+        assert!(entry.context.is_some() && entry.report.is_some());
+        assert_eq!(
+            memo.bytes, with_context,
+            "extending an exact entry counts it once"
+        );
+        memo.remember(
+            &row,
+            &fixture.profile_digest,
+            None,
+            Some(report),
+            with_context,
+        );
+        assert_eq!(
+            memo.bytes, with_context,
+            "adding reconstruction cannot discard context accounting"
+        );
+    }
+
+    #[test]
+    fn context_memo_full_storage_evicts_and_oversized_entries_are_not_retained() {
+        let fixture = SemanticLineageFixture::new();
+        let prefix = Uuid::new_v4();
+        let first = reconstruction_fixture_row(&fixture, &format!("report:budget-a-{prefix}"));
+        let second = reconstruction_fixture_row(&fixture, &format!("report:budget-b-{prefix}"));
+        let decoded: nq_protocol::EvidenceReport =
+            serde_json::from_slice(&first.canonical_json).unwrap();
+        let context = ImmutableReportContext {
+            profile: decoded.profile,
+            binding: decoded.binding,
+        };
+        let first_report = reconstruct_admitted(&first, fixture.profile).unwrap();
+        let second_report = reconstruct_admitted(&second, fixture.profile).unwrap();
+        let cap = AdmittedReportMemo::weight(&first, Some(&context));
+        let mut memo = AdmittedReportMemo::default();
+        memo.remember(
+            &first,
+            &fixture.profile_digest,
+            Some(context.clone()),
+            Some(first_report),
+            cap,
+        );
+        memo.remember(
+            &second,
+            &fixture.profile_digest,
+            Some(context.clone()),
+            Some(second_report),
+            cap,
+        );
+        assert!(
+            memo.exact(&first, &fixture.profile_digest).is_none(),
+            "full bounded storage clears old entries"
+        );
+        assert!(memo.exact(&second, &fixture.profile_digest).is_some());
+        assert_eq!(memo.entries.len(), 1);
+        assert_eq!(memo.bytes, cap);
+        let mut oversized = context;
+        oversized.binding.scope.value = json!({"oversized": "x".repeat(cap)});
+        assert!(AdmittedReportMemo::weight(&first, Some(&oversized)) > cap);
+        memo.remember(&first, &fixture.profile_digest, Some(oversized), None, cap);
+        assert!(memo.exact(&first, &fixture.profile_digest).is_none());
+        assert!(
+            memo.exact(&second, &fixture.profile_digest).is_some(),
+            "an oversized row cannot displace the existing cache"
+        );
+        assert_eq!(memo.bytes, cap);
+    }
+
+    // This measures the real selection and reconstruction consumers. Unique
+    // occurrence IDs avoid another parallel test supplying the initial entries.
+    #[test]
+    fn context_memo_unchanged_history_validates_each_immutable_row_once() {
+        let fixture = SemanticLineageFixture::new();
+        let prefix = Uuid::new_v4();
+        let rows: Vec<_> = (1..=96)
+            .map(|sequence| {
+                let mut row = reconstruction_fixture_row(
+                    &fixture,
+                    &format!("report:context-reuse-{prefix}-{sequence}"),
+                );
+                row.report_sequence = sequence;
+                row
+            })
+            .collect();
+        let calls = CONTEXT_SELECTOR_CALLS.with(std::cell::Cell::get);
+        let validations = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+        let reconstructions = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let hits = RECONSTRUCTION_MEMO_HITS.with(std::cell::Cell::get);
+        let clears = RECONSTRUCTION_MEMO_CLEARS.with(std::cell::Cell::get);
+        let mut outputs = Vec::new();
+        for _ in 0..2 {
+            let selected =
+                evaluation_context_rows(&rows, fixture.watcher(), &fixture.profile_digest)
+                    .expect("exact context selection");
+            assert_eq!(selected, rows.iter().collect::<Vec<_>>());
+            outputs.push(
+                selected
+                    .iter()
+                    .map(|row| {
+                        reconstruct_admitted_cached(row, fixture.profile, &fixture.profile_digest)
+                            .expect("real profile reconstruction")
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        let calls = CONTEXT_SELECTOR_CALLS.with(std::cell::Cell::get) - calls;
+        let validations = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - validations;
+        let reconstructions = RECONSTRUCTIONS.with(std::cell::Cell::get) - reconstructions;
+        let hits = RECONSTRUCTION_MEMO_HITS.with(std::cell::Cell::get) - hits;
+        let clears = RECONSTRUCTION_MEMO_CLEARS.with(std::cell::Cell::get) - clears;
+        println!(
+            "context_memo rows=96 passes=2 selector_calls={calls} selector_validations={validations} reconstructions={reconstructions} reconstruction_hits={hits} memo_clears={clears}"
+        );
+        assert_eq!(calls, 192, "every row still compares the current context");
+        assert_eq!(
+            validations, 96,
+            "unchanged exact rows must reuse successful immutable validation"
+        );
+        assert_eq!(reconstructions, 96);
+        assert_eq!(hits, 96);
+        assert_eq!(clears, 0, "this bounded fixture must fit the existing memo");
+    }
+
+    #[test]
+    fn context_memo_compares_current_watcher_fields_on_every_call() {
+        let fixture = SemanticLineageFixture::new();
+        let watcher = fixture.watcher();
+        let row = reconstruction_fixture_row(
+            &fixture,
+            &format!("report:current-context-{}", Uuid::new_v4()),
+        );
+        assert!(report_matches_evaluation_context(&row, watcher, &fixture.profile_digest).unwrap());
+        reconstruct_admitted_cached(&row, fixture.profile, &fixture.profile_digest).unwrap();
+        let mut changed = Vec::new();
+        let mut subject = watcher.clone();
+        subject.subject.push_str("-other");
+        changed.push(subject);
+        let mut scope_kind = watcher.clone();
+        scope_kind.scope.kind.push_str("-other");
+        changed.push(scope_kind);
+        let mut scope_value = watcher.clone();
+        scope_value.scope.value = json!({"other":true});
+        changed.push(scope_value);
+        let mut vantage_kind = watcher.clone();
+        vantage_kind.vantage.kind.push_str("-other");
+        changed.push(vantage_kind);
+        let mut vantage_value = watcher.clone();
+        vantage_value.vantage.value = json!({"other":true});
+        changed.push(vantage_value);
+        let mut profile = watcher.clone();
+        profile.profile.id.push_str("-other");
+        changed.push(profile);
+        for current in changed {
+            assert!(
+                !report_matches_evaluation_context(&row, &current, &fixture.profile_digest)
+                    .unwrap(),
+                "cached true must not survive a changed current context"
+            );
+            assert!(
+                report_matches_evaluation_context(&row, watcher, &fixture.profile_digest).unwrap(),
+                "an unrelated context must not cache false for the original watcher"
+            );
+            assert!(SelectedHistoricalReport::select(&row, &current, &fixture.profile_digest)
+                .unwrap().is_none(), "prepared selection must recompare current context");
+            assert!(SelectedHistoricalReport::select(&row, watcher, &fixture.profile_digest)
+                .unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn context_memo_rejects_each_changed_nonbody_field() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(&fixture, "report:metadata-commitment");
+        let report = reconstruct_admitted(&row, fixture.profile).unwrap();
+        let mut memo = AdmittedReportMemo::default();
+        memo.remember(&row, &fixture.profile_digest, None, Some(report), ADMITTED_MEMO_MAX_BYTES);
+        assert!(memo.exact(&row, &fixture.profile_digest).is_some());
+        let changes: [fn(&mut nq_store::AdmittedReportRow); 10] = [
+            |r| r.report_sequence += 1,
+            |r| r.report_id.push('x'),
+            |r| r.instance_id.push('x'),
+            |r| r.profile_id.push('x'),
+            |r| r.profile_version.push('x'),
+            |r| r.profile_digest.push('x'),
+            |r| r.observed_at.push('x'),
+            |r| r.received_at.push('x'),
+            |r| r.report_status.push('x'),
+            |r| r.semantic_digest.push('x'),
+        ];
+        for (field, change) in changes.into_iter().enumerate() {
+            let mut changed = row.clone();
+            change(&mut changed);
+            assert!(memo.exact(&changed, &fixture.profile_digest).is_none(),
+                "changed nonbody field {field} reused cached testimony");
+            let body = AdmittedMemoRow::body_commitment(&changed.canonical_json);
+            assert!(memo.exact_with_commitment(&changed, &fixture.profile_digest, &body).is_none(),
+                "prepared selection reused changed metadata field {field}");
+        }
+        assert!(memo.exact(&row, "different compiled descriptor").is_none());
+    }
+
+    #[test]
+    fn context_memo_poisoned_bytes_do_not_reuse_stored_digest() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(&fixture,
+            &format!("report:raw-commitment-{}", Uuid::new_v4()));
+        assert!(report_matches_evaluation_context(&row, fixture.watcher(), &fixture.profile_digest).unwrap());
+        reconstruct_admitted_cached(&row, fixture.profile, &fixture.profile_digest).unwrap();
+        let mut poisoned = row.clone();
+        poisoned.canonical_json = String::from_utf8(row.canonical_json.clone()).unwrap()
+            .replace("backend failed", "backend FAILED").into_bytes();
+        assert_ne!(poisoned.canonical_json, row.canonical_json);
+        assert_eq!(poisoned.canonical_json.len(), row.canonical_json.len());
+        let mut noncanonical = row.clone();
+        noncanonical.canonical_json.push(b'\n');
+        assert_eq!(serde_json::from_slice::<Value>(&noncanonical.canonical_json).unwrap(),
+            serde_json::from_slice::<Value>(&row.canonical_json).unwrap());
+        // A length check alone rejects the newline above. Reorder the root
+        // keys without changing either length or parsed meaning: a mistaken
+        // canonicalize-before-hash implementation would reuse this row.
+        let value: Value = serde_json::from_slice(&row.canonical_json).unwrap();
+        let reversed_fields = value.as_object().unwrap().iter().rev()
+            .map(|(key, value)| format!("{}:{}", serde_json::to_string(key).unwrap(),
+                serde_json::to_string(value).unwrap()))
+            .collect::<Vec<_>>().join(",");
+        let mut reordered = row.clone();
+        reordered.canonical_json = format!("{{{reversed_fields}}}").into_bytes();
+        assert_eq!(reordered.canonical_json.len(), row.canonical_json.len());
+        assert_ne!(reordered.canonical_json, row.canonical_json);
+        assert_eq!(serde_json::from_slice::<Value>(&reordered.canonical_json).unwrap(), value);
+        for (changed, canonical_refusal) in [(poisoned, false), (noncanonical, true), (reordered, true)] {
+            assert_eq!(changed.report_id, row.report_id);
+            assert_eq!(changed.semantic_digest, row.semantic_digest);
+            let before = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+            let first = report_matches_evaluation_context(&changed, fixture.watcher(),
+                &fixture.profile_digest).unwrap_err().to_string();
+            let second = report_matches_evaluation_context(&changed, fixture.watcher(),
+                &fixture.profile_digest).unwrap_err().to_string();
+            assert_eq!(first, second);
+            if canonical_refusal {
+                assert!(first.contains("not canonical"), "original canonical refusal: {first}");
+            }
+            assert_eq!(CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - before, 2);
+            let before = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+            for _ in 0..2 {
+                let actual = SelectedHistoricalReport::select(
+                    &changed, fixture.watcher(), &fixture.profile_digest,
+                ).err().expect("prepared selection refuses changed raw bytes").to_string();
+                assert_eq!(actual, first);
+            }
+            assert_eq!(CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - before, 2,
+                "prepared selection must not cache a refusal");
+        }
+    }
+
+    #[test]
+    fn context_memo_context_only_entry_upgrades_without_changing_testimony() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(&fixture, "report:context-first-upgrade");
+        let decoded: nq_protocol::EvidenceReport = serde_json::from_slice(&row.canonical_json).unwrap();
+        let context = ImmutableReportContext { profile: decoded.profile, binding: decoded.binding };
+        let expected = reconstruct_admitted(&row, fixture.profile).unwrap();
+        let mut memo = AdmittedReportMemo::default();
+        let cap = AdmittedReportMemo::weight(&row, Some(&context));
+        memo.remember(&row, &fixture.profile_digest, Some(context), None, cap);
+        let first = memo.exact(&row, &fixture.profile_digest).unwrap();
+        assert!(first.context.is_some() && first.report.is_none());
+        memo.remember(&row, &fixture.profile_digest, None, Some(expected.clone()), cap);
+        let upgraded = memo.exact(&row, &fixture.profile_digest).unwrap();
+        assert!(upgraded.context.is_some());
+        assert_eq!(upgraded.report.as_deref(), Some(&expected));
+        assert_eq!(memo.bytes, cap);
+        assert_eq!(memo.entries.len(), 1);
+    }
+
+    #[test]
+    fn context_memo_revalidates_changed_stored_fields_and_selected_profile() {
+        let fixture = SemanticLineageFixture::new();
+        let watcher = fixture.watcher();
+        let row = reconstruction_fixture_row(
+            &fixture,
+            &format!("report:changed-context-{}", Uuid::new_v4()),
+        );
+        assert!(report_matches_evaluation_context(&row, watcher, &fixture.profile_digest).unwrap());
+        reconstruct_admitted_cached(&row, fixture.profile, &fixture.profile_digest).unwrap();
+        let mut changes = Vec::new();
+        let mut sequence = row.clone();
+        sequence.report_sequence += 1;
+        changes.push(sequence);
+        let mut received = row.clone();
+        received.received_at = timestamp(fixture.observed_at + Duration::seconds(1));
+        changes.push(received);
+        let mut instance = row.clone();
+        instance.instance_id.push_str("-other");
+        changes.push(instance);
+        let mut status = row.clone();
+        status.report_status = "partial".to_owned();
+        changes.push(status);
+        for changed in changes {
+            let before = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+            assert!(
+                report_matches_evaluation_context(&changed, watcher, &fixture.profile_digest)
+                    .unwrap()
+            );
+            assert_eq!(
+                CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - before,
+                1,
+                "any changed stored field must fall back to full validation"
+            );
+        }
+        let other_digest = format!("sha256:{}", "0".repeat(64));
+        let mut changed_profile = row.clone();
+        changed_profile.profile_digest = other_digest.clone();
+        let before = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+        assert!(
+            !report_matches_evaluation_context(&changed_profile, watcher, &other_digest).unwrap(),
+            "canonical report still binds the original profile"
+        );
+        assert_eq!(
+            CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - before,
+            1
+        );
+    }
+
+    #[test]
+    fn context_memo_never_reuses_success_for_changed_bytes_or_caches_refusals() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(
+            &fixture,
+            &format!("report:context-refusal-{}", Uuid::new_v4()),
+        );
+        assert!(
+            report_matches_evaluation_context(&row, fixture.watcher(), &fixture.profile_digest)
+                .unwrap()
+        );
+        reconstruct_admitted_cached(&row, fixture.profile, &fixture.profile_digest).unwrap();
+        let mut malformed = row.clone();
+        malformed.canonical_json = b"{ }".to_vec();
+        let mut substituted = row;
+        substituted.semantic_digest = format!("sha256:{}", "0".repeat(64));
+        for changed in [malformed, substituted] {
+            let before = CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get);
+            let first = report_matches_evaluation_context(
+                &changed,
+                fixture.watcher(),
+                &fixture.profile_digest,
+            )
+            .unwrap_err()
+            .to_string();
+            let second = report_matches_evaluation_context(
+                &changed,
+                fixture.watcher(),
+                &fixture.profile_digest,
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                first, second,
+                "repeated refusal preserves the original result"
+            );
+            assert_eq!(
+                CONTEXT_SELECTOR_VALIDATIONS.with(std::cell::Cell::get) - before,
+                2,
+                "refusals are not memoized"
+            );
+        }
+    }
+
+    #[test]
+    fn context_memo_validates_all_selectors_before_any_reconstruction() {
+        let fixture = SemanticLineageFixture::new();
+        let first = reconstruction_fixture_row(
+            &fixture,
+            &format!("report:selector-order-{}", Uuid::new_v4()),
+        );
+        let mut second = first.clone();
+        second.report_id.push_str("-invalid");
+        second.report_sequence += 1;
+        second.canonical_json = b"{ }".to_vec();
+        let snapshot = EvidenceSnapshot {
+            watermarks: Vec::new(),
+            reports: vec![first, second],
+            expired_citations: Vec::new(),
+        };
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let error = prepare_instance_evaluations(
+            fixture.watcher(),
+            fixture.profile,
+            None,
+            &snapshot,
+            &[],
+            &format!("sha256:{}", "a".repeat(64)),
+            EvaluationReportSelection::AllMatching,
+        )
+        .err()
+        .expect("the later invalid selector must refuse");
+        assert!(
+            error.to_string().contains("not canonical"),
+            "original selector refusal: {error}"
+        );
+        assert_eq!(
+            RECONSTRUCTIONS.with(std::cell::Cell::get) - before,
+            0,
+            "even the valid first report must wait for all selector checks"
+        );
+    }
+
+    #[test]
+    fn prepared_selection_validates_all_selectors_before_any_reconstruction() {
+        let fixture = SemanticLineageFixture::new();
+        let first = reconstruction_fixture_row(&fixture,
+            &format!("report:prepared-selector-order-{}", Uuid::new_v4()));
+        let mut second = first.clone();
+        second.report_id.push_str("-invalid");
+        second.report_sequence += 1;
+        second.canonical_json = b"{ }".to_vec();
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let error = select_historical_reports(&[first, second], fixture.watcher(),
+            &fixture.profile_digest).err().expect("later invalid selector refuses");
+        assert!(error.to_string().contains("not canonical"));
+        assert_eq!(RECONSTRUCTIONS.with(std::cell::Cell::get) - before, 0);
+    }
+
+    #[test]
+    fn prepared_selection_keeps_exact_testimony_after_memo_replacement() {
+        let fixture = SemanticLineageFixture::new();
+        let row = reconstruction_fixture_row(&fixture,
+            &format!("report:prepared-memo-replacement-{}", Uuid::new_v4()));
+        let expected = reconstruct_admitted_cached(&row, fixture.profile,
+            &fixture.profile_digest).unwrap();
+        let selected = SelectedHistoricalReport::select(&row, fixture.watcher(),
+            &fixture.profile_digest).unwrap().unwrap();
+        let mut replacement = row.clone();
+        replacement.report_sequence += 1;
+        let replacement_report = reconstruct_admitted(&replacement, fixture.profile).unwrap();
+        admitted_report_memo().lock().unwrap().remember(&replacement,
+            &fixture.profile_digest, None, Some(replacement_report), ADMITTED_MEMO_MAX_BYTES);
+        let before = RECONSTRUCTIONS.with(std::cell::Cell::get);
+        let actual = selected.reconstruct(fixture.profile).unwrap();
+        assert_eq!(actual, expected, "the token belongs to its borrowed source, not the latest memo slot");
+        assert_eq!(RECONSTRUCTIONS.with(std::cell::Cell::get) - before, 0);
+    }
+
+    #[test]
     fn unchanged_admitted_rows_reuse_the_exact_prior_reconstruction() {
         let fixture = SemanticLineageFixture::new();
         let row = reconstruction_fixture_row(&fixture, &format!("report:memo-{}", Uuid::new_v4()));
@@ -18805,10 +20971,11 @@ sys.stdout.write("\n")
                 canonical_json: Vec::new(),
                 semantic_digest: semantic_digest.clone(),
             };
-        let rows = [
+        let source = [
             report_row(1, "report:old", &old_received_at),
             report_row(2, "report:new", &new_received_at),
         ];
+        let rows = source.iter().collect::<Vec<_>>();
         let result = nq_profiles::DetectorResult {
             state: DetectorState::Present,
             condition: descriptor.condition.clone(),
@@ -18935,9 +21102,15 @@ sys.stdout.write("\n")
             panic!("fixture admission failed: {error}");
         }
 
+        let copies_before = PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(std::cell::Cell::get);
         let emitted = engine
             .diagnostic_execute(&watcher)
             .expect("admitted host execution emits a diagnostic");
+        assert_eq!(
+            PREPARED_DIAGNOSTIC_REPORT_ENTRIES.with(std::cell::Cell::get) - copies_before,
+            1,
+            "diagnostic emission retains its exact selected input report",
+        );
         let SupportedDiagnosticExecution::V2(artifact) = emitted else {
             panic!("new live diagnostic executions use the v2 contract");
         };

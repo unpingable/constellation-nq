@@ -314,3 +314,61 @@ For the Ops migration, the recorded main-file margin is about 860 MiB. Keep the
 working space for its writable restore, sealed archive and index. Do not stage
 those files inside the current Ops envelope. Interruption for a real migration
 remains subject to a production-shaped rehearsal and separate authorization.
+
+
+## Integrated candidate migration
+
+Use the same executable source pin for the writer, normal CLI, full validators
+and scheduled jobs. Verify each package hash and all six `--build-info` sources
+against the deployment manifest. Package installation leaves live configuration
+and services untouched. Retain the installed binaries, service/timer definitions,
+store configuration, admissions and matching artifact checksums before staging.
+Keep the production enrollment for any path or executable that requires native
+readmission until the separate guarded readmission is authorized. Match the
+candidate Workbench historical read contract and its archive allowlist before
+routing real operator reads.
+
+1. Confirm the effective writer, publication jobs, validation timers, external
+   consumers and permitted control paths. Record their current loaded
+   configuration, invocation and version pins. Establish stand-down and
+   restart ownership with every writer. Take a consistent backup and
+   independently pin its contents. Preserve the database and any committed
+   WAL as one state.
+2. Reserve private off-host capacity for a verified backup, a working copy at
+   least as large as the source, the sealed archive, the new active database
+   and its WAL, and both index versions where applicable. Budget twice the
+   proposed index ceiling for staging and rollback journals on its destination
+   filesystem, in addition to the configured and operator free-space floors.
+   Verify the independent backup and archive custody before changing the active
+   path. The observed Ops margin of about 860 MiB cannot house the extra files.
+   A rehearsal on an off-host copy does not authorize a storage move or prove
+   the live cutover duration.
+3. Start the interruption clock when writers and scheduled commands are stood
+   down. Reconfirm the source and target file identities, retained obligations,
+   carry receipts and watcher admissions. Follow
+   [Activate a replay-protected successor](#activate-a-replay-protected-successor)
+   with the verified executable, a separately configured staged successor and
+   the declared capacity budget. Keep acquisition suspended until archive
+   verification, the complete replay binding, and active validation agree.
+   Treat a missing pin, unreadable required state, capacity refusal, pending
+   carry, unexplained change or elapsed authorized window as a stop condition.
+4. Before the first successor acquisition, recover a failed handoff using
+   [cancel-rollover](#interrupted-handoff-and-disaster-recovery) and verify that
+   the old configuration and source are authoritative before restoring their
+   jobs. An exact retry may complete a known interrupted activation within the
+   authorized window. After successor acquisition, preserve both stores and
+   recover forward from the last independently pinned paired backup and replay
+   index. Restoring old services against the predecessor at that point would
+   omit successor records. Retain rollback inputs through acceptance.
+5. At activation, record both source and target genesis, the handoff ID, seal
+   chain, index and backup digests, retained work and carry state, and actual
+   acquisition interruption. Verify resumed intake and report publication
+   independently, an indexed lookup of a known old receipt, an explicitly
+   retrieved archived observation, capacity and free space, and the effective
+   service/timer schedules. Record ordinary validation duration and publication
+   freshness before accepting the migration.
+
+Run release-candidate rehearsal from the same packages as the proposed
+deployment. Preserve its measured interruption, peak temporary allocation,
+recovery result and checksums beside the deployment manifest. Only the owner
+can authorize the live write boundary or effects of switching generations.
