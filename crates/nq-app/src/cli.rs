@@ -400,6 +400,14 @@ pub enum AdminCommand {
         /// Archive directory to verify.
         archive: PathBuf,
     },
+    /// Commit every provider replay identity retained by a verified archive.
+    ArchiveReplayCommitment {
+        /// Archive directory to verify.
+        archive: PathBuf,
+        /// Expected seal from the archive custody record.
+        #[arg(long)]
+        archive_seal: String,
+    },
     /// Read one immutable sealed-snapshot database for rollover eligibility.
     /// Archive verification remains a separate embedded-binary procedure.
     RolloverInspect {
@@ -2882,6 +2890,10 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
         AdminCommand::ArchiveVerify { archive } => {
             let report = crate::archive::verify_archive(&archive)?;
             print_value(&serde_json::to_value(&report)?, json_output)
+        }
+        AdminCommand::ArchiveReplayCommitment { archive, archive_seal } => {
+            let commitment = crate::archive::replay_commitment(&archive, &archive_seal)?;
+            print_value(&commitment, json_output)
         }
         AdminCommand::RolloverInspect {
             database,

@@ -173,6 +173,39 @@ max_file_bytes = 67108864
         index.observation_observed_at.as_deref(),
         Some(indexed_at.as_str())
     );
+    let intakes = store.provider_intakes_bounded(2, None).unwrap();
+    let intake = &intakes[0];
+    let connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let submission_id: String = connection
+        .query_row(
+            "SELECT submission_id FROM admitted_reports WHERE report_id=?1",
+            [&source.report_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_projection = serde_json::json!({
+        "intake_sequence": 1,
+        "intake_id": intake.intake_id,
+        "idempotency_key": intake.idempotency_key,
+        "attempt_id": intake.attempt_id,
+        "request_id": intake.request_id,
+        "run_id": source.run_id,
+        "submission_id": submission_id,
+        "report_id": source.report_id,
+        "report_semantic_digest": source.semantic_digest,
+        "replay_digest": intake.replay_digest,
+        "intake_digest": intake.intake_digest,
+        "retired_identity_digest": null,
+    });
+    drop(connection);
+    let mut projection_bytes = b"nq.archive-replay-commitment/v1\n".to_vec();
+    projection_bytes.extend(nq_protocol::canonical_json_bytes(&expected_projection).unwrap());
+    projection_bytes.push(b'\n');
+    let expected_commitment = nq_protocol::sha256_bytes(&projection_bytes);
     drop(store);
     let reference = root.join("evidence-reference.json");
     fs::write(&reference, serde_json::to_vec(&exact).unwrap()).unwrap();
@@ -199,6 +232,28 @@ max_file_bytes = 67108864
     ));
     let seal = sealed["seal"].as_str().expect("archive seal");
     let archived_nq = archive.join("bin/nq");
+    let commitment = success(run(
+        archived_nq.to_str().unwrap(),
+        &root.join("missing-live-config.toml"),
+        &[
+            "--json",
+            "admin",
+            "archive-replay-commitment",
+            archive_path,
+            "--archive-seal",
+            seal,
+        ],
+    ));
+    assert_eq!(commitment["schema"], "nq.archive-replay-commitment/v1");
+    assert_eq!(commitment["archive_seal"], seal);
+    assert_eq!(commitment["intake_count"], 1);
+    assert_eq!(commitment["retired_count"], 0);
+    assert_eq!(commitment["key_count"], 7);
+    assert_eq!(
+        commitment["projection_digest"],
+        expected_commitment.as_str()
+    );
+
     let historical = success(run(
         archived_nq.to_str().unwrap(),
         &root.join("missing-live-config.toml"),

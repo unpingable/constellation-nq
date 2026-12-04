@@ -107,6 +107,35 @@ Record a before/after archive inventory and require every sealed path and byte
 to remain unchanged. The seal detects content mutation; it is not a filesystem
 write lock, so keep the archive read-only and its namespace stable.
 
+For an archive created with a binary that supports replay commitments, retain
+the independently derived inventory commitment with the archive seal:
+
+```sh
+"$ARCHIVE/bin/nq" --json admin archive-replay-commitment "$ARCHIVE" \
+  --archive-seal "$ARCHIVE_SEAL"
+```
+
+This command runs full verification of the pinned archive and visits every
+retained provider intake in ascending intake sequence. It includes retired
+intakes even when their capture bytes and source rows have expired. The output
+reports the intake, retired intake and replay-key counts and the projection
+digest. The digest is SHA-256 over the UTF-8 schema name
+`nq.archive-replay-commitment/v1`, one LF, then one canonical JSON record and
+one LF per intake. Each record carries `intake_sequence`, `intake_id`,
+`idempotency_key`, `attempt_id`, `request_id`, `run_id`, `submission_id`,
+`report_id`, `report_semantic_digest`, `replay_digest`, `intake_digest`,
+and `retired_identity_digest`. Nullable fields remain JSON null. The four
+provider keys and the run key are always counted, plus any submission and
+report keys.
+
+This result commits to the provider-intake replay projection of the indicated
+archive. Migrated v3 watcher runs without provider intake records are outside
+that projection. Their preserved run, request, submission and report
+identities still matter to successor verification. Treat the result as one
+input to verifying a successor index. Successor admission still
+requires an exact match for the complete predecessor set and a durable
+activation boundary. The command installs no index and grants no authority.
+
 ## 4. Prepare the inactive successor
 
 Create a new configuration whose `database_path` names an absent database and

@@ -974,6 +974,38 @@ pub(crate) fn open_verified_history(
     store.context("archive has no readable historical database")
 }
 
+/// Commit the exact replay-key projection of one independently verified archive.
+pub(crate) fn replay_commitment(archive: &Path, expected_seal: &str) -> Result<serde_json::Value> {
+    const SCHEMA: &str = "nq.archive-replay-commitment/v1";
+    let verified = open_verified_history(archive, expected_seal)?;
+    verified.query(|store| {
+        let mut digest = Sha256::new();
+        digest.update(SCHEMA.as_bytes());
+        digest.update(b"\n");
+        let mut intake_count = 0u64;
+        let mut retired_count = 0u64;
+        let mut key_count = 0u64;
+        store.visit_provider_replay_identities::<anyhow::Error>(|record| {
+            intake_count += 1;
+            retired_count += u64::from(record.retired_identity_digest.is_some());
+            key_count += 5 + u64::from(record.submission_id.is_some())
+                + u64::from(record.report_id.is_some());
+            digest.update(nq_protocol::canonical_json_bytes(&record)?);
+            digest.update(b"\n");
+            Ok(())
+        })?;
+        Ok(serde_json::json!({
+            "schema": SCHEMA,
+            "archive_seal": expected_seal,
+            "projection_digest": format!("sha256:{:x}", digest.finalize()),
+            "intake_count": intake_count,
+            "retired_count": retired_count,
+            "key_count": key_count,
+            "grants_authority": false,
+        }))
+    })
+}
+
 /// Reuse a full verification result pinned independently of the archive.
 pub(crate) fn reopen_verified_history(
     archive: &Path,

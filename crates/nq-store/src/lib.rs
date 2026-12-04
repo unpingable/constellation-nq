@@ -1346,6 +1346,35 @@ pub struct LocalProviderAdmissionRow {
     pub derivation_kind: String,
 }
 
+/// Exact replay keys and commitments retained for one provider intake.
+#[derive(Debug, serde::Serialize)]
+pub struct ProviderReplayIdentity {
+    /// Positive source-store append sequence.
+    pub intake_sequence: i64,
+    /// Intake identity.
+    pub intake_id: String,
+    /// Digest-form idempotency key.
+    pub idempotency_key: String,
+    /// Provider attempt identity.
+    pub attempt_id: String,
+    /// Provider request identity.
+    pub request_id: String,
+    /// Original watcher run identity, including retired runs.
+    pub run_id: String,
+    /// Original submission identity when there was a protocol submission.
+    pub submission_id: Option<String>,
+    /// Original report identity when admitted.
+    pub report_id: Option<String>,
+    /// Original admitted report's semantic digest when present.
+    pub report_semantic_digest: Option<String>,
+    /// Digest governing exact replay.
+    pub replay_digest: String,
+    /// Digest of the full intake commitment.
+    pub intake_digest: String,
+    /// Compact identity digest when the original intake was retired.
+    pub retired_identity_digest: Option<String>,
+}
+
 /// One exhaustively reopenable provider-intake identity and its local origin.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderIntakeRow {
@@ -4581,6 +4610,54 @@ impl Store {
         } else {
             validate_provider_intake_invariants(&self.connection, Scope::FULL)
         }
+    }
+
+    /// Visit exact replay identities in intake-sequence order from a pinned
+    /// snapshot. The caller establishes archive integrity and semantics.
+    /// This scan does not read provider captures or acknowledgment payloads.
+    ///
+    /// # Errors
+    /// Propagates read errors and errors from the visitor.
+    pub fn visit_provider_replay_identities<E: From<StoreError>>(
+        &self,
+        mut visit: impl FnMut(ProviderReplayIdentity) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut statement = self.connection.prepare(
+            "SELECT p.intake_sequence,p.intake_id,p.idempotency_key,p.attempt_id,p.request_id,
+                    CASE p.history_expired WHEN 1 THEN p.retired_run_id ELSE l.run_id END,
+                    CASE p.history_expired WHEN 1 THEN p.retired_submission_id ELSE s.submission_id END,
+                    CASE p.history_expired WHEN 1 THEN p.retired_report_id ELSE r.report_id END,
+                    CASE p.history_expired WHEN 1 THEN p.retired_report_semantic_digest ELSE r.semantic_digest END,
+                    p.replay_digest,p.intake_digest,p.retired_identity_digest
+             FROM provider_intake_attempts p
+             LEFT JOIN local_watcher_provider_intakes l ON l.intake_id=p.intake_id
+             LEFT JOIN raw_submissions s ON s.run_id=l.run_id
+             LEFT JOIN admitted_reports r ON r.submission_id=s.submission_id
+             ORDER BY p.intake_sequence",
+        )
+        .map_err(StoreError::from)?;
+        let records = statement
+            .query_map([], |row| {
+                Ok(ProviderReplayIdentity {
+                    intake_sequence: row.get(0)?,
+                    intake_id: row.get(1)?,
+                    idempotency_key: row.get(2)?,
+                    attempt_id: row.get(3)?,
+                    request_id: row.get(4)?,
+                    run_id: row.get(5)?,
+                    submission_id: row.get(6)?,
+                    report_id: row.get(7)?,
+                    report_semantic_digest: row.get(8)?,
+                    replay_digest: row.get(9)?,
+                    intake_digest: row.get(10)?,
+                    retired_identity_digest: row.get(11)?,
+                })
+            })
+            .map_err(StoreError::from)?;
+        for record in records {
+            visit(record.map_err(StoreError::from)?)?;
+        }
+        Ok(())
     }
 
     /// Page real v4 provider intakes in lexical identity order. Exhaustive
@@ -15657,6 +15734,17 @@ mod tests {
         commit_admitted_fixture(&mut store, first).unwrap();
         let newer = retention_collection(&mut store, &profile, "identity-new", TIME);
         commit_admitted_fixture(&mut store, newer).unwrap();
+        let collect_identities = |store: &Store| {
+            let mut rows = Vec::new();
+            store
+                .visit_provider_replay_identities::<StoreError>(|identity| {
+                    rows.push(identity);
+                    Ok(())
+                })
+                .unwrap();
+            rows
+        };
+        let before = collect_identities(&store);
         assert!(
             store
                 .expire_ordinary_before("2100-01-01T00:00:00Z")
@@ -15670,6 +15758,10 @@ mod tests {
         ));
         let mut replacement = original.clone();
         replacement.received_at = "2100-01-02T00:00:00Z".into();
+        assert!(matches!(
+            store.preflight_provider_intake(&replacement),
+            Err(StoreError::HistoricalEvidenceExpired(_))
+        ));
         replacement.raw_bytes = b"changed bytes under same original attempt".to_vec();
         assert!(matches!(
             store.preflight_provider_intake(&replacement),
@@ -15679,6 +15771,31 @@ mod tests {
             store.provider_intake_raw_bytes(&original.intake_id),
             Err(StoreError::HistoricalEvidenceExpired(_))
         ));
+        let after = collect_identities(&store);
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), before.len());
+        assert!(
+            before
+                .windows(2)
+                .all(|pair| pair[0].intake_sequence < pair[1].intake_sequence)
+        );
+        for (full, retained) in before.iter().zip(&after) {
+            assert_eq!(full.intake_sequence, retained.intake_sequence);
+            assert_eq!(full.intake_id, retained.intake_id);
+            assert_eq!(full.idempotency_key, retained.idempotency_key);
+            assert_eq!(full.attempt_id, retained.attempt_id);
+            assert_eq!(full.request_id, retained.request_id);
+            assert_eq!(full.run_id, retained.run_id);
+            assert_eq!(full.submission_id, retained.submission_id);
+            assert_eq!(full.report_id, retained.report_id);
+            assert_eq!(full.report_semantic_digest, retained.report_semantic_digest);
+            assert_eq!(full.replay_digest, retained.replay_digest);
+            assert_eq!(full.intake_digest, retained.intake_digest);
+            assert_eq!(
+                retained.retired_identity_digest.is_some(),
+                retained.intake_id == original.intake_id
+            );
+        }
         store
             .validate()
             .expect("identity commitments and retained evidence validate");
