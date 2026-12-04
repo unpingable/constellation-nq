@@ -58,6 +58,9 @@ pub struct NqConfig {
     pub schema: String,
     /// `SQLite` database path.
     pub database_path: PathBuf,
+    /// Exact immediate predecessor seal required before this store can collect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_predecessor: Option<String>,
     /// Local daemon API socket.
     #[serde(default = "default_socket_path")]
     pub socket_path: PathBuf,
@@ -461,6 +464,11 @@ impl NqConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema != CONFIG_SCHEMA {
             return Err(invalid("schema", format!("expected {CONFIG_SCHEMA}")));
+        }
+        if let Some(seal) = &self.replay_predecessor {
+            nq_protocol::Sha256Digest::parse(seal.clone()).map_err(|error| {
+                invalid("replay_predecessor", error.to_string())
+            })?;
         }
         if self.retention.horizon_seconds == 0
             || i64::try_from(self.retention.horizon_seconds)

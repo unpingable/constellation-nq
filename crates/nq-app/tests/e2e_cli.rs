@@ -29,7 +29,8 @@ fn success(output: Output) -> Value {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn init_admit_collect_and_public_exports_use_only_shipped_surfaces() {
-    let nq = env!("CARGO_BIN_EXE_nq");
+    let nq = std::env::var("NQ_E2E_BINARY").unwrap_or_else(|_| env!("CARGO_BIN_EXE_nq").to_owned());
+    let nq = nq.as_str();
     let directory = tempfile::tempdir().expect("temporary test directory");
     let root = directory.path();
     let database = root.join("nq.db");
@@ -527,4 +528,167 @@ max_file_bytes = 67108864
         .expect("open database through library for integrity assertion")
         .validate()
         .expect("black-box-created database remains valid");
+    let template = nq_core::config::NqConfig::load(&config_path).unwrap();
+    let mut predecessor_config = config_path.clone();
+    let mut previous_index: Option<String> = None;
+    let mut seals = Vec::new();
+    for generation in 1..=2 {
+        let directory = root.join(format!("generation-{generation}"));
+        fs::create_dir(&directory).unwrap();
+        let mut config = template.clone();
+        config.database_path = directory.join("nq.db");
+        config.socket_path = directory.join("nqd.sock");
+        config.admissions_dir = directory.join("admissions");
+        config.helper_runtime_dir = directory.join("helpers");
+        let successor_config = directory.join("nq.toml");
+        fs::write(&successor_config, toml::to_string(&config).unwrap()).unwrap();
+        let initialized = success(run(nq, &successor_config, &["init", "--successor"]));
+        assert!(initialized["genesis_id"].as_str().is_some());
+        let archived = directory.join("predecessor");
+        let archive = archived.to_str().unwrap();
+        let predecessor = success(run(
+            nq,
+            &predecessor_config,
+            &[
+                "--json",
+                "admin",
+                "rollover-archive",
+                "--destination",
+                archive,
+                "--successor-config",
+                successor_config.to_str().unwrap(),
+            ],
+        ));
+        let seal = predecessor["archive_seal"].as_str().unwrap();
+        seals.push(seal.to_owned());
+        config.replay_predecessor = Some(seal.to_owned());
+        fs::write(&successor_config, toml::to_string(&config).unwrap()).unwrap();
+
+        let stopped = run(nq, &predecessor_config, &["collect", "conformance.primary"]);
+        assert!(!stopped.status.success());
+        assert!(String::from_utf8_lossy(&stopped.stderr).contains("fenced"));
+        let premature = run(nq, &successor_config, &["collect", "conformance.primary"]);
+        assert!(!premature.status.success());
+        assert!(String::from_utf8_lossy(&premature.stderr).contains("replay boundary"));
+
+        if generation == 1 {
+            let cloned_database = directory.join("clone.db");
+            let staged = nq_store::Store::open_read_only(&config.database_path).unwrap();
+            staged.backup_verified(&cloned_database).unwrap();
+            drop(staged);
+            let mut clone = config.clone();
+            clone.database_path = cloned_database;
+            let clone_config = directory.join("clone.toml");
+            fs::write(&clone_config, toml::to_string(&clone).unwrap()).unwrap();
+            let attempted_cancel = run(
+                nq,
+                &predecessor_config,
+                &[
+                    "admin",
+                    "cancel-rollover",
+                    "--handoff-id",
+                    predecessor["handoff_id"].as_str().unwrap(),
+                    "--successor-config",
+                    clone_config.to_str().unwrap(),
+                ],
+            );
+            assert!(!attempted_cancel.status.success());
+            assert!(String::from_utf8_lossy(&attempted_cancel.stderr).contains("does not match"));
+        }
+        let mut arguments = vec![
+            "--json",
+            "admin",
+            "activate-successor",
+            archive,
+            "--index-budget-bytes",
+            "67108864",
+        ];
+        if let Some(index) = &previous_index {
+            let incomplete = run(nq, &successor_config, &arguments);
+            assert!(!incomplete.status.success());
+            assert!(String::from_utf8_lossy(&incomplete.stderr).contains("previous replay index"));
+            arguments.extend(["--previous-index", index]);
+        }
+        let activation = success(run(nq, &successor_config, &arguments));
+        assert_eq!(activation["archive_seals"], serde_json::json!(seals));
+        assert_eq!(activation, success(run(nq, &successor_config, &arguments)));
+
+        let admitted = success(run(
+            nq,
+            &successor_config,
+            &["watcher", "admit", "conformance.primary"],
+        ));
+        assert_eq!(admitted["outcome"], "activated");
+        let collection = success(run(
+            nq,
+            &successor_config,
+            &["--json", "collect", "conformance.primary"],
+        ));
+        assert_eq!(collection["result"]["outcome"], "admitted");
+        let current_index = nq_store::replay_index_path(&config.database_path);
+        previous_index = Some(current_index.to_str().unwrap().to_owned());
+        predecessor_config = successor_config;
+    }
+
+    let located = success(run(
+        nq,
+        &predecessor_config,
+        &["observations", "locate", "--report-id", &source.report_id],
+    ));
+    assert_eq!(located["archive_seal"], seals[0]);
+    let first_archive = root.join("generation-1/predecessor");
+    let recovered = success(run(
+        first_archive.join("bin/nq").to_str().unwrap(),
+        &predecessor_config,
+        &[
+            "observations",
+            "export",
+            "--reference",
+            reference_path,
+            "--archive",
+            first_archive.to_str().unwrap(),
+            "--archive-seal",
+            &seals[0],
+        ],
+    ));
+    assert_eq!(recovered, exported);
+
+    let mut config = nq_core::config::NqConfig::load(&predecessor_config).unwrap();
+    let backup_path = root.join("activated-copy.db");
+    let restored_path = root.join("activated-restored.db");
+    let copy = nq_store::Store::open_read_only(&config.database_path).unwrap();
+    copy.backup_verified(&backup_path).unwrap();
+    drop(copy);
+    let restore_args = [
+        "restore",
+        backup_path.to_str().unwrap(),
+        restored_path.to_str().unwrap(),
+    ];
+    assert!(!run(nq, &predecessor_config, &restore_args).status.success());
+    let restored = success(run(
+        nq,
+        &predecessor_config,
+        &[
+            restore_args[0],
+            restore_args[1],
+            restore_args[2],
+            "--replay-index",
+            previous_index.as_deref().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        restored["replay_activation"]["archive_seals"],
+        serde_json::json!(seals)
+    );
+    config.database_path = restored_path;
+    let restored_config = root.join("restored.toml");
+    fs::write(&restored_config, toml::to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        success(run(
+            nq,
+            &restored_config,
+            &["observations", "locate", "--report-id", &source.report_id]
+        )),
+        located
+    );
 }

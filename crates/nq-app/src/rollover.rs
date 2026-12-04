@@ -43,6 +43,10 @@ pub(crate) struct RolloverInspection {
 }
 
 impl RolloverInspection {
+    pub(crate) fn permits_activation(&self) -> bool {
+        self.eligible && self.refusals.is_empty()
+    }
+
     /// Narrow eligibility predicate for a command that has already verified the
     /// containing archive with its own verifier.  It exposes no transfer data.
     pub(crate) fn permits_maintenance_carry(
@@ -227,7 +231,7 @@ fn require_no_unapplied_wal(database_path: &Path) -> Result<()> {
     }
 }
 
-fn inspect_store(
+pub(crate) fn inspect_store(
     store: &Store,
     inspected: DateTime<Utc>,
     inspected_at: String,

@@ -820,11 +820,15 @@ pub fn create_archive(config_path: &Path, destination: &Path) -> Result<ArchiveR
         let _ = fs::remove_dir_all(&staging);
     }
     let report = result?;
-    // The atomic seal: only now does the destination exist.
-    fs::rename(&staging, destination).context("seal archive by atomic rename")?;
-    if let Ok(dir) = fs::File::open(&parent) {
-        let _ = dir.sync_all();
+    // Persist every covered file before publishing the archive directory.
+    for relative in CONTENT_FILES.iter().copied().chain([ARCHIVE_FILE, SEAL_FILE, MANIFEST_FILE]) {
+        fs::File::open(staging.join(relative))?.sync_all()?;
     }
+    for directory in ["db", "bin", "config", ""] {
+        fs::File::open(staging.join(directory))?.sync_all()?;
+    }
+    fs::rename(&staging, destination).context("seal archive by atomic rename")?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(ArchiveReport {
         archive: destination.to_path_buf(),
         ..report
@@ -858,13 +862,10 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
         store.backup_verified(&db)?;
         #[cfg(test)]
         inject_staging_fault(StagingFault::CorruptStagedDatabase, &db);
-        let archived_copy = Store::open(&db).context("open archive database backup for freeze")?;
-        validate_historical_semantics(&archived_copy)
-            .context("validate copied database semantics before sealing")?;
-        archived_copy
-            .prepare_archive_copy()
-            .context("checkpoint and freeze archive database before sealing")?;
-        drop(archived_copy);
+        Store::freeze_archive_copy(&db, |copy| {
+            validate_historical_semantics(copy)
+                .context("validate copied database semantics before sealing")
+        }).context("freeze copied archive database before sealing")?;
         true
     } else {
         Store::backup_incompatible(&config.database_path, &db)?;
@@ -974,33 +975,190 @@ pub(crate) fn open_verified_history(
     store.context("archive has no readable historical database")
 }
 
+/// Fence a quiesced source and seal its exact predecessor snapshot.
+pub(crate) fn seal_predecessor(
+    config_path: &Path, destination: &Path, successor_config: &Path,
+) -> Result<serde_json::Value> {
+    let config = NqConfig::load(config_path)?;
+    let _owner = crate::ownership::acquire(&config.database_path, "rollover-archive")?;
+    let successor_config = NqConfig::load(successor_config)?;
+    let _successor_owner = crate::ownership::acquire(&successor_config.database_path, "reserve-rollover-successor")?;
+    let successor = Store::open_read_only(&successor_config.database_path)?;
+    let successor_genesis = successor.sole_genesis_id()?;
+    let target = Store::replay_target_fingerprint(&successor_config.database_path)?;
+    let mut store = Store::open(&config.database_path)?;
+    if successor_genesis.is_empty() || successor_genesis == store.sole_genesis_id()? {
+        bail!("rollover requires a different initialized successor genesis");
+    }
+    let now = chrono::Utc::now();
+    if store.rollover_fence()?.is_none() {
+        store.require_replay_predecessor(config.replay_predecessor.as_deref())?;
+        let eligibility = crate::rollover::inspect_store(&store, now, now.to_rfc3339())?;
+        if !eligibility.permits_activation() {
+            bail!("source has unresolved work: {}", serde_json::to_string(&eligibility)?);
+        }
+        if destination.exists() {
+            bail!("archive destination exists before source was fenced");
+        }
+    }
+    let fence = store.fence_rollover(&successor_genesis, &target)?;
+    drop(store);
+    let seal = if destination.exists() {
+        let (verified, history) = verify_archive_with_store(destination, None)?;
+        let history = history.context("existing archive has no verified history")?;
+        if history.query(|store| Ok(store.rollover_fence()?))?.as_ref() != Some(&fence) {
+            bail!("existing archive belongs to another rollover handoff");
+        }
+        let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()?;
+        verified.archive_seal
+    } else {
+        create_archive(config_path, destination)
+            .with_context(|| format!("predecessor remains fenced for handoff {}; retry this archive or reconcile cancellation", fence.handoff_id))?
+            .seal
+    };
+    Ok(serde_json::json!({"handoff_id": fence.handoff_id, "successor_genesis_id": successor_genesis, "archive_seal": seal}))
+}
+
+/// Activate a configured, inactive successor from a verified archive.
+pub(crate) fn activate_successor(
+    config: &NqConfig,
+    archive: &Path,
+    prior_index: Option<&Path>,
+    index_budget_bytes: u64,
+) -> Result<nq_store::ReplayActivation> {
+    let seal = config.replay_predecessor.as_deref()
+        .context("successor configuration requires replay_predecessor")?;
+    let _owner = crate::ownership::acquire(&config.database_path, "activate-successor")?;
+    let mut successor = Store::open(&config.database_path)?;
+    if successor.rollover_fence()?.is_some() {
+        bail!("configured successor is fenced");
+    }
+    let successor_genesis = successor.sole_genesis_id()?;
+
+    if let Some(binding) = successor.replay_activation()? {
+        successor.require_replay_predecessor(Some(seal))?;
+        successor.verify_replay_index()?;
+        return Ok(binding);
+    }
+
+    let capacity = successor.capacity_report()?;
+    let required = index_budget_bytes.checked_mul(2).and_then(|bytes| bytes.checked_add(capacity.reserve_bytes))
+        .context("replay index staging budget exceeds addressable capacity")?;
+    if capacity.available_bytes < required {
+        bail!("replay index staging and journal would exceed the available filesystem reserve");
+    }
+    let final_path = nq_store::replay_index_path(&config.database_path);
+    let parent = final_path.parent().context("replay index requires a parent directory")?;
+    let staging = parent.join(format!(".nq-replay-{}.partial", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let verified = open_verified_history(archive, seal)?;
+        let digest = verified.query(|source| {
+            let fence = source.rollover_fence()?.context("predecessor archive has no durable rollover fence")?;
+            if fence.successor_genesis_id.as_deref() != Some(&successor_genesis)
+                || fence.successor_fingerprint.as_deref()
+                    != Some(&Store::replay_target_fingerprint(&config.database_path)?)
+            {
+                bail!("predecessor archive names a different successor genesis");
+            }
+            let now = chrono::Utc::now();
+            let eligibility = crate::rollover::inspect_store(source, now, now.to_rfc3339())?;
+            if !eligibility.permits_activation() {
+                bail!("predecessor has unresolved work: {}", serde_json::to_string(&eligibility)?);
+            }
+            let predecessor = source.replay_activation()?;
+            let mut builder = match (predecessor, prior_index) {
+                (None, None) => nq_store::ReplayIndexBuilder::create(&staging)?,
+                (Some(prior), Some(index)) => {
+                    if fs::metadata(index)?.len() > index_budget_bytes {
+                        bail!("prior replay index exceeds the staged index budget");
+                    }
+                    nq_store::ReplayIndexBuilder::continue_from(&staging, index, &prior)?
+                }
+                (None, Some(_)) => bail!("genesis predecessor has no earlier replay index"),
+                (Some(_), None) => bail!("predecessor activation requires its exact previous replay index"),
+            };
+            builder.limit_bytes(index_budget_bytes)?;
+            builder.append_verified_archive(seal, source)?;
+            Ok(builder.finish()?)
+        })?;
+        // Publish without replacement. A retry after publication recomputes the
+        // complete staged result and the Store compares that exact digest.
+        match fs::hard_link(&staging, &final_path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("publish successor replay index"),
+        }
+        fs::File::open(parent)?.sync_all()?;
+        successor.activate_replay_index(&digest).context("commit successor replay boundary")
+    })();
+    match fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("remove private replay staging file"),
+    }
+    result
+}
+
+/// Rebuild a lost index from the activation's entire ordered archive set.
+pub(crate) fn rebuild_replay_index(
+    config: &NqConfig, archives: &[PathBuf], budget: u64,
+) -> Result<nq_store::ReplayActivation> {
+    let _owner = crate::ownership::acquire(&config.database_path, "rebuild-replay-index")?;
+    let store = Store::open_read_only(&config.database_path)?;
+    let activation = store.replay_activation()?.context("store has no replay activation")?;
+    if activation.archive_seals.last().map(String::as_str) != config.replay_predecessor.as_deref()
+        || archives.len() != activation.archive_seals.len()
+    {
+        bail!("supply all activated predecessor archives in their original order");
+    }
+    let capacity = Store::inspect_capacity(&config.database_path)?;
+    if capacity.available_bytes.saturating_sub(capacity.reserve_bytes) / 2 < budget {
+        bail!("replay index rebuild would exceed the available filesystem reserve");
+    }
+    let destination = nq_store::replay_index_path(&config.database_path);
+    let parent = destination.parent().context("replay index requires a parent directory")?;
+    let staging = parent.join(format!(".nq-replay-{}.partial", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut builder = nq_store::ReplayIndexBuilder::create(&staging)?;
+        builder.limit_bytes(budget)?;
+        for (archive, seal) in archives.iter().zip(&activation.archive_seals) {
+            let history = open_verified_history(archive, seal)?;
+            history.query(|source| Ok(builder.append_verified_archive(seal, source)?))?;
+        }
+        if builder.finish()? != activation.index_digest {
+            bail!("rebuilt index does not match the exact activated digest");
+        }
+        match fs::hard_link(&staging, &destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("publish rebuilt index"),
+        }
+        fs::File::open(parent)?.sync_all()?;
+        store.verify_replay_index()?;
+        Ok(activation)
+    })();
+    match fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("remove private rebuild staging file"),
+    }
+    result
+}
+
 /// Commit the exact replay-key projection of one independently verified archive.
 pub(crate) fn replay_commitment(archive: &Path, expected_seal: &str) -> Result<serde_json::Value> {
-    const SCHEMA: &str = "nq.archive-replay-commitment/v1";
     let verified = open_verified_history(archive, expected_seal)?;
     verified.query(|store| {
-        let mut digest = Sha256::new();
-        digest.update(SCHEMA.as_bytes());
-        digest.update(b"\n");
-        let mut intake_count = 0u64;
-        let mut retired_count = 0u64;
-        let mut key_count = 0u64;
-        store.visit_provider_replay_identities::<anyhow::Error>(|record| {
-            intake_count += 1;
-            retired_count += u64::from(record.retired_identity_digest.is_some());
-            key_count += 5 + u64::from(record.submission_id.is_some())
-                + u64::from(record.report_id.is_some());
-            digest.update(nq_protocol::canonical_json_bytes(&record)?);
-            digest.update(b"\n");
-            Ok(())
-        })?;
+        let commitment = store.provider_replay_commitment()?;
         Ok(serde_json::json!({
-            "schema": SCHEMA,
+            "schema": nq_store::REPLAY_PROJECTION_SCHEMA,
             "archive_seal": expected_seal,
-            "projection_digest": format!("sha256:{:x}", digest.finalize()),
-            "intake_count": intake_count,
-            "retired_count": retired_count,
-            "key_count": key_count,
+            "projection_digest": commitment.projection_digest,
+            "intake_count": commitment.intake_count,
+            "retired_count": commitment.retired_count,
+            "key_count": commitment.key_count,
             "grants_authority": false,
         }))
     })

@@ -54,7 +54,10 @@ impl Store {
         E: From<StoreError>,
     {
         let bootstrap_timing = operation_timing::PhaseTiming::start("full_validation.bootstrap");
-        let (mut store, file_identity) = Self::prepare_writable(path, None).map_err(E::from)?;
+        let (mut store, file_identity) = Self::prepare_writable(path, None, true).map_err(E::from)?;
+        if store.replay_activation().map_err(E::from)?.is_some() {
+            store.verify_replay_index().map_err(E::from)?;
+        }
         drop(bootstrap_timing);
         let (value, semantic, frontier, identity, retention, prior_certification, version, changes) = {
             let setup_timing =

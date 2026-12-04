@@ -214,6 +214,9 @@ pub enum Command {
 /// Initialization arguments.
 #[derive(Debug, Args)]
 pub struct InitArgs {
+    /// Create a successor that refuses acquisition until replay activation.
+    #[arg(long)]
+    pub successor: bool,
     /// Optional digest of an immutable legacy-cut manifest.
     #[arg(long)]
     pub legacy_manifest_digest: Option<String>,
@@ -360,6 +363,9 @@ pub struct RestoreArgs {
     pub backup: PathBuf,
     /// Destination database. Must not already exist.
     pub destination: PathBuf,
+    /// Exact replay index for an activated successor archive.
+    #[arg(long)]
+    replay_index: Option<PathBuf>,
 }
 
 /// Administrative maintenance.
@@ -408,6 +414,40 @@ pub enum AdminCommand {
         #[arg(long)]
         archive_seal: String,
     },
+    /// Fence the configured predecessor and create its sealed archive.
+    RolloverArchive {
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long)]
+        successor_config: PathBuf,
+    },
+    /// Cancel a reconciled handoff whose successor accepted no work.
+    CancelRollover {
+        #[arg(long)]
+        handoff_id: String,
+        #[arg(long)]
+        successor_config: PathBuf,
+    },
+    /// Commit the replay boundary of the configured inactive successor.
+    ActivateSuccessor {
+        /// Sealed immediate predecessor named in the successor configuration.
+        predecessor: PathBuf,
+        /// Exact previous replay index of the predecessor, if it was a successor.
+        #[arg(long)]
+        previous_index: Option<PathBuf>,
+        /// Byte budget for the staged exact replay index.
+        #[arg(long)]
+        index_budget_bytes: u64,
+    },
+    /// Rebuild a lost exact index from every pinned predecessor archive.
+    RebuildReplayIndex {
+        /// Sealed archives in original predecessor order.
+        #[arg(required = true)]
+        archives: Vec<PathBuf>,
+        /// Byte budget for the reconstructed SQLite index.
+        #[arg(long)]
+        index_budget_bytes: u64,
+    },
     /// Read one immutable sealed-snapshot database for rollover eligibility.
     /// Archive verification remains a separate embedded-binary procedure.
     RolloverInspect {
@@ -440,6 +480,11 @@ pub enum StatusCommand {
 /// Query-only exact admitted-observation custody.
 #[derive(Debug, Subcommand)]
 pub enum ObservationsCommand {
+    /// Locate the sealed predecessor for one historical report identity.
+    Locate {
+        #[arg(long)]
+        report_id: String,
+    },
     /// Export exact historical observation custody without collecting.
     Export {
         /// Strict bounded JSON file containing the five detector evidence fields.
@@ -710,7 +755,7 @@ pub async fn run(options: Nq) -> Result<()> {
         Command::Doctor => doctor(&options.config, options.json),
         Command::Backup(arguments) => backup(&options.config, &arguments.destination, options.json),
         Command::Restore(arguments) => {
-            restore(&arguments.backup, &arguments.destination, options.json)
+            restore(&arguments.backup, &arguments.destination, arguments.replay_index.as_deref(), options.json)
         }
         Command::Admin { command } => admin_command(&options.config, command, options.json),
         Command::Findings { command } => findings_command(&options.config, &command),
@@ -1547,14 +1592,18 @@ fn initialize(config_path: &Path, arguments: InitArgs, json_output: bool) -> Res
             config.helper_runtime_dir.display()
         )
     })?;
-    let mut store = Store::initialize_with_capacity(
+    let create = if arguments.successor {
+        Store::initialize_replay_successor
+    } else {
+        Store::initialize_with_capacity
+    };
+    let mut store = create(
         &config.database_path,
         config.retention.horizon_seconds,
         config.retention.byte_ceiling,
         config.retention.reserve_bytes,
         config.retention.auxiliary_bytes,
-    )
-    .with_context(|| format!("cannot initialize {}", config.database_path.display()))?;
+    ).with_context(|| format!("cannot initialize {}", config.database_path.display()))?;
     for module in all_profiles() {
         append_descriptor_if_supported(&mut store, module)?;
     }
@@ -1588,11 +1637,13 @@ fn initialize(config_path: &Path, arguments: InitArgs, json_output: bool) -> Res
         "outbox_empty",
         &json!({"delivery_enabled": false}),
     )?;
+    let genesis_id = store.sole_genesis_id()?;
     drop(store);
     record_full_validation(&config.database_path)?;
     print_value(
         &json!({
             "initialized": true,
+            "genesis_id": genesis_id,
             "database": config.database_path,
             "schema_version": nq_store::SCHEMA_VERSION,
         }),
@@ -2387,6 +2438,9 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
 fn backup(config_path: &Path, destination: &Path, json_output: bool) -> Result<()> {
     let config = NqConfig::load(config_path)?;
     let store = open_configured_store(&config)?;
+    if store.replay_activation()?.is_some() {
+        bail!("activated successor backup requires sealed archive and exact replay index custody");
+    }
     store.validate()?;
     let source_artifacts = nq_core::engine::validate_diagnostic_artifact_history(&store)?;
     if destination.exists() {
@@ -2421,7 +2475,7 @@ fn backup(config_path: &Path, destination: &Path, json_output: bool) -> Result<(
     )
 }
 
-fn restore(backup: &Path, destination: &Path, json_output: bool) -> Result<()> {
+fn restore(backup: &Path, destination: &Path, replay_index: Option<&Path>, json_output: bool) -> Result<()> {
     if destination.exists() {
         bail!(
             "restore destination already exists: {}",
@@ -2429,6 +2483,10 @@ fn restore(backup: &Path, destination: &Path, json_output: bool) -> Result<()> {
         );
     }
     let source = Store::open_read_only(backup)?;
+    let activation = source.replay_activation()?;
+    if activation.is_some() != replay_index.is_some() {
+        bail!("supply --replay-index exactly when restoring an activated successor");
+    }
     source.validate()?;
     let source_artifacts = nq_core::engine::validate_diagnostic_artifact_history(&source)?;
     if let Some(parent) = destination.parent() {
@@ -2445,11 +2503,26 @@ fn restore(backup: &Path, destination: &Path, json_output: bool) -> Result<()> {
             .unwrap_or("nq"),
         uuid::Uuid::new_v4()
     ));
+    let staged_index = nq_store::replay_index_path(&temporary);
     let restore_result = (|| {
         store_backup_if_supported(&source, &temporary)?;
         let capacity_admission = nq_store::capacity::readmit_restored_copy(&temporary)?;
         let restored = Store::open_read_only(&temporary)?;
         restored.validate()?;
+        if let Some(index) = replay_index {
+            use std::os::unix::fs::OpenOptionsExt;
+            let capacity = Store::inspect_capacity(&temporary)?;
+            let bytes = fs::metadata(index)?.len();
+            if capacity.available_bytes.saturating_sub(capacity.reserve_bytes) < bytes {
+                bail!("restore replay index exceeds the available filesystem reserve");
+            }
+            let mut output = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(&staged_index)?;
+            std::io::copy(&mut fs::File::open(index)?, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            restored.verify_replay_index()?;
+        }
         let restored_artifacts = nq_core::engine::validate_diagnostic_artifact_history(&restored)?;
         if restored_artifacts != source_artifacts {
             bail!("restore did not preserve the exact diagnostic artifact custody counts");
@@ -2461,17 +2534,31 @@ fn restore(backup: &Path, destination: &Path, json_output: bool) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("remove a stale validation watermark"),
         }
+        let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Some(binding) = &activation {
+            let published_index = nq_store::replay_index_path(destination);
+            match fs::hard_link(&staged_index, &published_index) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Store::verify_replay_index_at(&published_index, binding)?;
+                }
+                Err(error) => return Err(error).context("publish exact restored replay index"),
+            }
+            fs::File::open(parent)?.sync_all()?;
+        }
         fs::hard_link(&temporary, destination).with_context(|| {
             format!(
                 "publish validated restore {} without replacing another path",
                 destination.display()
             )
         })?;
+        fs::File::open(parent)?.sync_all()?;
         Ok::<_, anyhow::Error>((restored_artifacts, capacity_admission))
     })();
     // These exact UUID-named temporary paths belong to this restore. Every
     // source/target connection and the capacity admission guard has closed.
-    for suffix in ["", "-wal", "-shm", ".capacity.lock"] {
+    for suffix in ["", "-wal", "-shm", ".capacity.lock", ".replay.sqlite"] {
         let mut member = temporary.as_os_str().to_os_string();
         member.push(suffix);
         match fs::remove_file(PathBuf::from(member)) {
@@ -2484,6 +2571,7 @@ fn restore(backup: &Path, destination: &Path, json_output: bool) -> Result<()> {
     print_value(
         &json!({
             "restored": true,
+            "replay_activation": activation,
             "destination": destination,
             "capacity_admission": capacity_admission,
             "sha256": digest_file(destination)?,
@@ -2895,6 +2983,41 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
             let commitment = crate::archive::replay_commitment(&archive, &archive_seal)?;
             print_value(&commitment, json_output)
         }
+        AdminCommand::RolloverArchive { destination, successor_config } => {
+            let archive = crate::archive::seal_predecessor(config_path, &destination, &successor_config)?;
+            print_value(&archive, json_output)
+        }
+        AdminCommand::CancelRollover { handoff_id, successor_config } => {
+            let config = NqConfig::load(config_path)?;
+            let successor_config = NqConfig::load(&successor_config)?;
+            let _owner = crate::ownership::acquire(&config.database_path, "cancel-rollover")?;
+            let _successor_owner = crate::ownership::acquire(&successor_config.database_path, "cancel-rollover")?;
+            let mut source = Store::open(&config.database_path)?;
+            let mut successor = Store::open(&successor_config.database_path)?;
+            let fence = source.rollover_fence()?.context("predecessor has no rollover fence")?;
+            if fence.handoff_id != handoff_id
+                || fence.successor_genesis_id.as_deref() != Some(successor.sole_genesis_id()?.as_str())
+                || fence.successor_fingerprint.as_deref()
+                    != Some(&Store::replay_target_fingerprint(&successor_config.database_path)?)
+            {
+                bail!("handoff or successor genesis does not match the predecessor fence");
+            }
+            successor.abandon_unused_successor(&handoff_id)?;
+            source.cancel_rollover(&handoff_id)?;
+            print_value(&json!({"handoff_id": handoff_id, "result": "canceled"}), json_output)
+        }
+        AdminCommand::ActivateSuccessor { predecessor, previous_index, index_budget_bytes } => {
+            let config = NqConfig::load(config_path)?;
+            let activation = crate::archive::activate_successor(
+                &config, &predecessor, previous_index.as_deref(), index_budget_bytes,
+            )?;
+            print_value(&activation, json_output)
+        }
+        AdminCommand::RebuildReplayIndex { archives, index_budget_bytes } => {
+            let config = NqConfig::load(config_path)?;
+            let binding = crate::archive::rebuild_replay_index(&config, &archives, index_budget_bytes)?;
+            print_value(&binding, json_output)
+        }
         AdminCommand::RolloverInspect {
             database,
             inspected_at,
@@ -3231,13 +3354,20 @@ fn status_command(config_path: &Path, command: &StatusCommand) -> Result<()> {
 }
 
 fn observations_command(config_path: &Path, command: &ObservationsCommand) -> Result<()> {
+    if let ObservationsCommand::Locate { report_id } = command {
+        let config = NqConfig::load(config_path)?;
+        let store = Store::open_read_only(&config.database_path)?;
+        store.require_replay_predecessor(config.replay_predecessor.as_deref())?;
+        let archive_seal = store.locate_predecessor_report(report_id)?;
+        return print_value(&json!({"report_id": report_id, "archive_seal": archive_seal}), true);
+    }
     let ObservationsCommand::Export {
         reference,
         archive,
         archive_seal,
         verification_receipt,
         verification_receipt_digest,
-    } = command;
+    } = command else { unreachable!("location command handled above") };
     let bytes = crate::bounded_input::read(reference, 65_536)?;
     let document = nq_protocol::decode_json_document(&bytes, 65_536)?;
     let evidence: nq_core::observation_export::ObservationReferenceV1 =

@@ -2381,6 +2381,7 @@ impl CollectionEngine {
             config.retention.reserve_bytes,
             config.retention.auxiliary_bytes,
         )?;
+        store.require_replay_predecessor(config.replay_predecessor.as_deref())?;
         let replay = validate_engine_open_history(&store)?;
         Ok(Self {
             config: config.clone(),
@@ -2464,6 +2465,7 @@ impl CollectionEngine {
             config.retention.reserve_bytes,
             config.retention.auxiliary_bytes,
         )?;
+        store.require_replay_predecessor(config.replay_predecessor.as_deref())?;
         let replay = validate_engine_open_history(&store)?;
         let mut engine = Self {
             config: config.clone(),
@@ -2499,6 +2501,7 @@ impl CollectionEngine {
             config.retention.reserve_bytes,
             config.retention.auxiliary_bytes,
         )?;
+        store.require_replay_predecessor(config.replay_predecessor.as_deref())?;
         let replay = validate_engine_open_history(&store)?;
         Ok(Self {
             config: config.clone(),
@@ -3097,6 +3100,9 @@ impl CollectionEngine {
         defer_pending_expiry: bool,
     ) -> Result<CollectionExecution, EngineError> {
         let _timing = nq_store::operation_timing::PhaseTiming::start("core.collection");
+        if self.config.replay_predecessor.is_some() {
+            self.store.verify_replay_index()?;
+        }
         validate_compiled_watcher(watcher)?;
         let guard_timing = nq_store::operation_timing::PhaseTiming::start("core.instance_guard");
         let _guard =
@@ -17368,6 +17374,7 @@ sys.stdout.write("\n")
         };
         validate_compiled_watcher(&watcher).expect("owner-valid watcher");
         let config = NqConfig {
+            replay_predecessor: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -17567,6 +17574,7 @@ sys.stdout.write("\n")
             checkpoint_policy: CheckpointPolicy::Disabled,
         };
         let config = NqConfig {
+            replay_predecessor: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -17647,6 +17655,7 @@ sys.stdout.write("\n")
             checkpoint_policy: CheckpointPolicy::Disabled,
         };
         let config = NqConfig {
+            replay_predecessor: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),

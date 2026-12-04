@@ -1,14 +1,15 @@
 # Operator-controlled archive rollover
 
-This procedure preserves a sealed historical store and prepares a separate,
-inactive successor store. Historical reads continue to name the archive
-explicitly; NQ does not search old and new stores as one logical database.
-Rollover does not start `nqd`, activate the successor configuration, repeat an
-evaluation, deliver a notification, delete the source, or grant authority.
+The archive and carry procedure below preserves a sealed historical store and
+prepares a separate inactive successor. For a replay-protected cutover, use
+[Activate a replay-protected successor](#activate-a-replay-protected-successor)
+to fence the source and commit the successor's exact replay index. Neither
+procedure starts services, schedules acquisition, repeats an evaluation,
+delivers a notification, deletes source data or grants authority.
 
-The procedure is qualified for a schema-12 source upgraded by the implemented
-backup protocol to schema 13. Other source versions must follow their supported
-upgrade path; do not reinterpret an older database with a current-schema reader.
+The legacy preparation procedure was qualified for a schema-12 source
+upgraded by the implemented backup protocol to schema 13. Use the supported
+upgrade path for other source versions and the exact verifier for each archive.
 
 ## 1. Establish the operator boundary
 
@@ -202,3 +203,110 @@ manufactured by interrupting the disposable occurrence.
 Activation, service restart, scheduling, archive disposal, restoration, and
 rollback are separate operator decisions. Eligibility and successor preparation
 authorize none of them.
+
+## Activate a replay-protected successor
+
+Use a fresh store, distinct socket and re-admitted watcher bindings. Initialize
+it with `nq --config "$SUCCESSOR_CONFIG" --json init --successor` and retain the returned
+`genesis_id`. Keep acquisition and all scheduled source operations stopped
+during the handoff. Inspect and carry the definitions and current maintenance
+described above. Archived records retain their original identities and
+authority limits.
+
+Fence and seal the old database after the writer has stopped:
+
+```sh
+nq --config "$SOURCE_CONFIG" --json admin rollover-archive \
+  --destination "$ARCHIVE" --successor-config "$SUCCESSOR_CONFIG"
+"$ARCHIVE/bin/nq" --json admin archive-verify "$ARCHIVE"
+```
+
+Record the returned handoff ID, target genesis ID and archive seal. The source
+and staged successor must be on the same host for this operation. The fence
+binds the successor genesis and exact local database file. It
+blocks subsequent store mutations while allowing verification and archival
+checkpointing. A repeat with the same destination and target verifies and
+returns the existing handoff. If sealing stops partway, the source remains
+fenced. Repeat against the same destination. An archive from another handoff
+cannot satisfy the retry.
+
+Set `replay_predecessor` in the successor configuration to the exact archive
+seal. The collection engine refuses to start until the database carries that
+activation. Activate the inactive successor:
+
+```sh
+nq --config "$SUCCESSOR_CONFIG" --json admin activate-successor "$ARCHIVE" \
+  --index-budget-bytes "$INDEX_BUDGET"
+```
+
+For the next rollover, add `--previous-index "$SOURCE_DB.replay.sqlite"`.
+The new build copies the previously pinned index and appends only the newly
+sealed generation in one SQLite transaction. It checks the prior bytes and
+complete predecessor seal list, derives and compares the new provider
+projection commitment, and indexes the present legacy and diagnostic
+reservations. Duplicate key ownership refuses the append. Any known legacy
+identity remains reserved. Already discarded legacy rows cannot be reconstructed from a newer archive.
+A v3-migrated predecessor that has run expiry refuses replay-index construction
+until its legacy coverage can be established from other retained evidence. Before declaring the first predecessor complete, account
+for any earlier external rollovers or known gaps in custody.
+
+The final adjacent index is published without replacement and durably synced
+before the successor records activation in SQLite. Retry the same command after
+interruption. If publication already happened, the exact rebuilt bytes must
+match. If activation already happened, the command verifies its exact index.
+Unknown partial staging files are neither activated nor used as evidence.
+Preserve those belonging to an interrupted handoff until reconciliation.
+
+Before resuming scheduled acquisition, confirm the printed seal chain and index
+digest, confirm watcher re-admission and carry receipts, and run a full active
+database validation. A configured predecessor mismatch or missing index causes
+refusal. The first intake on each resident engine authenticates the entire
+index file once. Subsequent point lookups use the admitted handle and open no
+archives. One-shot collectors reopen and reauthenticate the index. Use the
+resident collector for the bounded routine path. `nq observations locate
+--report-id ID` gives the archive seal behind an exact historical report.
+Use the archive observation export against that seal to retrieve and verify it.
+
+### Interrupted handoff and disaster recovery
+
+Before any successor acquisition, an operator may cancel the handoff using
+`nq --config "$SOURCE_CONFIG" admin cancel-rollover --handoff-id "$HANDOFF_ID"
+--successor-config "$SUCCESSOR_CONFIG"`. The command locks both databases,
+checks the sealed target genesis identity, permanently fences the unused
+successor, then removes the predecessor fence. Repeat after interruption if
+the target is fenced and the source is still fenced. Once the successor has
+acquired evidence, this rollback refuses. Preserve both generations and
+reconcile their custody rather than switch back to the old writer.
+
+Keep the most recent activated index and its exact archive chain. Keep the old
+index and original database through the rollback and recovery window. For
+disaster recovery from a verified copy of an activated database, use
+`nq restore BACKUP DESTINATION --replay-index INDEX`. This verifies the paired
+index against the database binding and publishes it before the main file.
+Use the expected current predecessor seal in the restored runtime configuration.
+Restoring older bytes and deliberately substituting their matching configuration
+and index together is an operator custody operation. Preserve the latest
+acknowledged activation in independent records.
+
+If an index is lost, `nq --config "$SUCCESSOR_CONFIG" admin
+rebuild-replay-index "$OLDEST_ARCHIVE" ... "$NEWEST_ARCHIVE"
+--index-budget-bytes "$INDEX_BUDGET"` verifies every pinned predecessor in
+order. Publication requires the exact activated index digest. A different
+existing file is never replaced. Keep recoverable copies of the current index
+across upgrades, especially when predecessor archives use a different exact
+verifier binary.
+
+### Resource admission
+
+Budget the old store and sealed archive, the fresh active store, both index
+versions during cutover, and the staged index's rollback journal. The activation
+preflight reserves twice the declared index budget on the destination filesystem
+in addition to its configured reserve. Size the index for exact retained keys
+and copied replay results. The earlier key-only benchmark does not size the
+result-bearing index. Retain comprehensive archive verification inputs.
+
+For the Ops migration, the recorded main-file margin is about 860 MiB. Keep the
+5.01 GiB captured source on private off-host scratch and provision separate
+working space for its writable restore, sealed archive and index. Do not stage
+those files inside the current Ops envelope. Interruption for a real migration
+remains subject to a production-shaped rehearsal and separate authorization.

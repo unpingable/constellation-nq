@@ -31,6 +31,8 @@ mod full_validation;
 pub use full_validation::FullValidation;
 mod history_scope;
 mod retention;
+mod replay_index;
+pub use replay_index::{ReplayActivation, ReplayIndexBuilder, ReplayProjectionCommitment, RolloverFence, REPLAY_PROJECTION_SCHEMA, index_path as replay_index_path};
 pub use retention::{
     CapacityReport, ExpiryCandidates, ResidueCounts, RetentionBoundary, RetentionReport, RetentionResult,
 };
@@ -200,6 +202,12 @@ static EXPECTED_SCHEMA_FINGERPRINT: LazyLock<Result<String, String>> = LazyLock:
     connection
         .execute_batch(SCHEMA)
         .map_err(|error| error.to_string())?;
+    schema_fingerprint(&connection).map_err(|error| error.to_string())
+});
+static EXPECTED_REPLAY_SCHEMA_FINGERPRINT: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
+    connection.execute_batch(SCHEMA).map_err(|error| error.to_string())?;
+    connection.execute_batch(replay_index::ACTIVATION_SCHEMA).map_err(|error| error.to_string())?;
     schema_fingerprint(&connection).map_err(|error| error.to_string())
 });
 static EXPECTED_SCHEMA_V3_FINGERPRINT: LazyLock<Result<String, String>> = LazyLock::new(|| {
@@ -1250,7 +1258,7 @@ pub struct CollectionInput {
 }
 
 /// Stable identities assigned during a successful collection commit.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct CollectionReceipt {
     pub raw_sha256: Option<String>,
     pub semantic_digest: Option<String>,
@@ -1261,7 +1269,7 @@ pub struct CollectionReceipt {
 
 /// Exact acknowledgment returned only after the whole intake transaction is
 /// durable. Its meaning is limited to custody and canonical processing.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct DurableIntakeAcknowledgment {
     pub acknowledgment_id: String,
     pub intake_id: String,
@@ -1931,6 +1939,7 @@ pub struct Store {
     connection: Connection,
     path: Option<PathBuf>,
     schema_mode: StoreSchemaMode,
+    predecessor_index: std::cell::OnceCell<replay_index::ReplayIndex>,
     validation: ValidationState,
 }
 
@@ -2035,7 +2044,28 @@ impl Store {
         reserve_bytes: Option<u64>,
         auxiliary_bytes: Option<u64>,
     ) -> Result<Self, StoreError> {
-        let path = path.as_ref();
+        Self::initialize_with_mode(path.as_ref(), horizon_seconds, byte_ceiling, reserve_bytes, auxiliary_bytes, false)
+    }
+
+    /// Initialize a successor that refuses acquisition until activation.
+    pub fn initialize_replay_successor(
+        path: impl AsRef<Path>,
+        horizon_seconds: u64,
+        byte_ceiling: Option<u64>,
+        reserve_bytes: Option<u64>,
+        auxiliary_bytes: Option<u64>,
+    ) -> Result<Self, StoreError> {
+        Self::initialize_with_mode(path.as_ref(), horizon_seconds, byte_ceiling, reserve_bytes, auxiliary_bytes, true)
+    }
+
+    fn initialize_with_mode(
+        path: &Path,
+        horizon_seconds: u64,
+        byte_ceiling: Option<u64>,
+        reserve_bytes: Option<u64>,
+        auxiliary_bytes: Option<u64>,
+        stage_successor: bool,
+    ) -> Result<Self, StoreError> {
         let observed = capacity::observe(path)?;
         let policy = capacity::resolve_policy(
             horizon_seconds,
@@ -2069,7 +2099,7 @@ impl Store {
             return Err(StoreError::AlreadyInitialized { found_version: 0 });
         }
         configure_connection(&connection, true)?;
-        initialize_connection(&mut connection)?;
+        initialize_connection_with_stage(&mut connection, stage_successor)?;
         capacity::checkpoint_before_write(&connection, path, &envelope)?;
         let document = CanonicalDocument::from_serializable(&envelope)?;
         connection.execute(
@@ -2080,6 +2110,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: Some(envelope),
         };
@@ -2157,8 +2188,227 @@ impl Store {
         )
     }
 
+    /// Durable predecessor boundary carried by this store, if activated.
+    pub fn replay_activation(&self) -> Result<Option<ReplayActivation>, StoreError> {
+        replay_index::binding(&self.connection)
+    }
+
+    /// Persist the identity of the stopped predecessor handoff. Existing
+    /// writers are fenced by the database, including already open handles.
+    pub fn fence_rollover(
+        &mut self, successor_genesis_id: &str, successor_fingerprint: &str,
+    ) -> Result<RolloverFence, StoreError> {
+        // This boundary crosses database and filesystem publication. A reported
+        // commit must survive power loss before the next stage can proceed.
+        self.connection.pragma_update(None, "synchronous", "FULL")?;
+        let transaction = self.immediate_transaction_allowing_fence(true)?;
+        if !replay_index::has_schema(&transaction)? {
+            transaction.execute_batch(replay_index::ACTIVATION_SCHEMA)?;
+        }
+        if let Some(fence) = replay_index::fence(&transaction)? {
+            if fence.successor_genesis_id.as_deref() != Some(successor_genesis_id)
+                || fence.successor_fingerprint.as_deref() != Some(successor_fingerprint)
+            {
+                return Err(StoreError::Integrity("existing rollover names another successor".into()));
+            }
+            return Ok(fence);
+        }
+        let fence = RolloverFence {
+            handoff_id: uuid::Uuid::new_v4().to_string(),
+            successor_genesis_id: Some(successor_genesis_id.to_owned()),
+            successor_fingerprint: Some(successor_fingerprint.to_owned()),
+        };
+        transaction.execute("INSERT INTO replay_rollover_fence VALUES(1,?1,?2,?3)",
+            params![fence.handoff_id, fence.successor_genesis_id, fence.successor_fingerprint])?;
+        transaction.commit()?;
+        Ok(fence)
+    }
+
+    /// Bind a handoff to the current local file, including its canonical path.
+    pub fn replay_target_fingerprint(path: &Path) -> Result<String, StoreError> {
+        let path = std::fs::canonicalize(path)?;
+        let metadata = std::fs::metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(StoreError::Integrity("successor target is not a database file".into()));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"nq.rollover-target/v1\0");
+        hash.update(metadata.dev().to_be_bytes());
+        hash.update(metadata.ino().to_be_bytes());
+        hash.update(path.as_os_str().as_bytes());
+        Ok(format!("sha256:{:x}", hash.finalize()))
+    }
+
+    /// Return the recorded predecessor handoff, if this store is fenced.
+    pub fn rollover_fence(&self) -> Result<Option<RolloverFence>, StoreError> {
+        replay_index::fence(&self.connection)
+    }
+
+    /// Resume a fenced predecessor after the operator has reconciled an
+    /// abandoned handoff and verified no successor accepted work.
+    pub fn cancel_rollover(&mut self, handoff: &str) -> Result<(), StoreError> {
+        // This boundary crosses database and filesystem publication. A reported
+        // commit must survive power loss before the next stage can proceed.
+        self.connection.pragma_update(None, "synchronous", "FULL")?;
+        let transaction = self.immediate_transaction_allowing_fence(true)?;
+        if !replay_index::fence(&transaction)?.is_some_and(|fence|
+            fence.handoff_id == handoff && fence.successor_genesis_id.is_some())
+        {
+            return Err(StoreError::Integrity("rollover handoff identity does not match".into()));
+        }
+        transaction.execute("DELETE FROM replay_rollover_fence WHERE handoff_id=?1", [handoff])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Permanently fence an unused successor while canceling its handoff.
+    pub fn abandon_unused_successor(&mut self, handoff_id: &str) -> Result<(), StoreError> {
+        // This boundary crosses database and filesystem publication. A reported
+        // commit must survive power loss before the next stage can proceed.
+        self.connection.pragma_update(None, "synchronous", "FULL")?;
+        let transaction = self.immediate_transaction_allowing_fence(true)?;
+        if replay_index::ever_acquired(&transaction)? {
+            return Err(StoreError::Invariant("successor already accepted acquisition work".into()));
+        }
+        if !replay_index::has_schema(&transaction)? {
+            transaction.execute_batch(replay_index::ACTIVATION_SCHEMA)?;
+        }
+        if let Some(fence) = replay_index::fence(&transaction)? {
+            if fence.successor_genesis_id.is_some() || fence.handoff_id != handoff_id {
+                return Err(StoreError::Integrity("successor belongs to a different handoff".into()));
+            }
+        } else {
+            transaction.execute("INSERT INTO replay_rollover_fence VALUES(1,?1,NULL,NULL)", [handoff_id])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Require the runtime configuration and persisted activation to agree.
+    pub fn require_replay_predecessor(&self, expected: Option<&str>) -> Result<(), StoreError> {
+        if self.rollover_fence()?.is_some() {
+            return Err(StoreError::Integrity("predecessor is fenced for rollover".into()));
+        }
+        let activation = self.replay_activation()?;
+        if activation.is_none() && replay_index::staged(&self.connection)? {
+            return Err(StoreError::Integrity("staged successor has no active replay boundary".into()));
+        }
+        if expected != activation.as_ref().and_then(|entry| entry.archive_seals.last()).map(String::as_str) {
+            return Err(StoreError::Integrity("configured predecessor does not match the active replay boundary".into()));
+        }
+        Ok(())
+    }
+
+    /// Activate an already initialized, unused successor using its adjacent
+    /// verified replay index. Publication of the index must precede this marker.
+    /// A repeated request must name the exact installed boundary.
+    pub fn activate_replay_index(&mut self, index_digest: &str) -> Result<ReplayActivation, StoreError> {
+        let path = self.path.as_deref().ok_or_else(|| StoreError::Invariant("successor requires a file".into()))?;
+        let index = replay_index::ReplayIndex::open(&replay_index::index_path(path), index_digest)?;
+        let archive_seals = index.seals()?;
+        if archive_seals.is_empty() {
+            return Err(StoreError::Integrity("successor index has no predecessor".into()));
+        }
+        let activation = ReplayActivation { index_digest: index_digest.to_owned(), archive_seals };
+        // This boundary crosses database and filesystem publication. A reported
+        // commit must survive power loss before the next stage can proceed.
+        self.connection.pragma_update(None, "synchronous", "FULL")?;
+        let transaction = self.immediate_transaction()?;
+        if replay_index::fence(&transaction)?.is_some() {
+            return Err(StoreError::Integrity("fenced store cannot become a successor".into()));
+        }
+        if !replay_index::staged(&transaction)? {
+            return Err(StoreError::Integrity("successor must be initialized in staged mode".into()));
+        }
+        if let Some(existing) = replay_index::binding(&transaction)? {
+            if existing != activation {
+                return Err(StoreError::Integrity("successor already has a different predecessor boundary".into()));
+            }
+        } else {
+            if replay_index::ever_acquired(&transaction)? {
+                return Err(StoreError::Invariant("replay activation requires an unused successor".into()));
+            }
+            let canonical = CanonicalDocument::from_serializable(&activation)?;
+            transaction.execute("INSERT INTO replay_activation VALUES(1,?1)", [canonical.as_bytes()])?;
+        }
+        index.check_unchanged()?;
+        transaction.commit()?;
+        self.predecessor_index = std::cell::OnceCell::from(index);
+        Ok(activation)
+    }
+
+    /// Locate the sealed generation behind one exact historical report ID.
+    /// The caller verifies and reopens the archived evidence separately.
+    pub fn locate_predecessor_report(&self, report_id: &str) -> Result<Option<String>, StoreError> {
+        validate_bounded_identity("historical report", report_id)?;
+        let Some(index) = self.predecessor_index(&self.connection)? else { return Ok(None); };
+        Ok(index.lookup("report", report_id)?.map(|(seal, _)| seal))
+    }
+
+    /// Verify a sidecar at its destination under the same admission rules as collection.
+    pub fn verify_replay_index_at(path: &Path, activation: &ReplayActivation) -> Result<(), StoreError> {
+        let index = replay_index::ReplayIndex::open(path, &activation.index_digest)?;
+        if index.seals()? != activation.archive_seals {
+            return Err(StoreError::Integrity("replay index lineage differs from the activation".into()));
+        }
+        index.check_unchanged()
+    }
+
+    /// Verify and pin the exact activated index before serving history.
+    pub fn verify_replay_index(&self) -> Result<(), StoreError> {
+        let index = self.predecessor_index(&self.connection)?
+            .ok_or_else(|| StoreError::Integrity("store has no activated replay index".into()))?;
+        index.check_unchanged()
+    }
+
+    fn predecessor_index(&self, connection: &Connection) -> Result<Option<&replay_index::ReplayIndex>, StoreError> {
+        if let Some(index) = self.predecessor_index.get() {
+            return Ok(Some(index));
+        }
+        let Some(activation) = replay_index::binding(connection)? else {
+            if replay_index::staged(connection)? {
+                return Err(StoreError::Integrity("staged successor has no active replay boundary".into()));
+            }
+            return Ok(None);
+        };
+        let path = self.path.as_deref().ok_or_else(|| StoreError::Integrity("activated store has no index path".into()))?;
+        let index = replay_index::ReplayIndex::open(&replay_index_path(path), &activation.index_digest)?;
+        if index.seals()? != activation.archive_seals {
+            return Err(StoreError::Integrity("replay index predecessor list differs from activation".into()));
+        }
+        let _ = self.predecessor_index.set(index);
+        Ok(self.predecessor_index.get())
+    }
+
+    fn check_predecessor_replay(
+        &self, connection: &Connection, intake: &ProviderIntakeInput,
+    ) -> Result<Option<replay_index::HistoricalReplay>, StoreError> {
+        if replay_index::fence(connection)?.is_some() {
+            return Err(StoreError::Integrity("predecessor is fenced for rollover".into()));
+        }
+        self.predecessor_index(connection)?.map_or(Ok(None), |index| index.preflight(intake))
+    }
+
+    fn check_predecessor_occurrence(&self, collection: &CollectionInput) -> Result<(), StoreError> {
+        let Some(index) = self.predecessor_index.get() else { return Ok(()); };
+        let (submission,report) = collection.submission.as_ref().map_or((None,None), |submission| {
+            (Some(submission.submission_id.as_str()), match &submission.disposition {
+                SubmissionDisposition::Admitted(report) => Some(report.report_id.as_str()),
+                SubmissionDisposition::Rejected { .. } => None,
+            })
+        });
+        for (kind,key) in [("run",Some(collection.run.run_id.as_str())),("submission",submission),("report",report)] {
+            if let Some(key) = key
+                && index.lookup(kind,key)?.is_some()
+            {
+                return Err(StoreError::ReplayConflict(format!("collection reuses predecessor {kind} identity")));
+            }
+        }
+        Ok(())
+    }
+
     fn open_writable(path: &Path, require_full: bool) -> Result<Self, StoreError> {
-        Self::prepare_writable(path, Some(require_full)).map(|(store, _)| store)
+        Self::prepare_writable(path, Some(require_full), true).map(|(store, _)| store)
     }
 
     // None is private to the owned full-snapshot operation: no unvalidated
@@ -2166,6 +2416,7 @@ impl Store {
     fn prepare_writable(
         path: &Path,
         require_full: Option<bool>,
+        require_replay_index: bool,
     ) -> Result<(Self, (u64, u64)), StoreError> {
         if !path.is_file() || std::fs::metadata(path)?.len() == 0 {
             return Err(StoreError::NotInitialized(path.to_path_buf()));
@@ -2197,6 +2448,7 @@ impl Store {
             connection: read,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -2224,6 +2476,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: Some(envelope),
         };
@@ -2239,6 +2492,13 @@ impl Store {
             if !journal.eq_ignore_ascii_case("wal") {
                 store.validate_on_open(true)?;
             }
+        }
+        // Evaluation-only opens do not hash historical custody. Collection
+        // authenticates and pins the index before its first identity decision.
+        if require_replay_index && store.replay_activation()?.is_some()
+            && !std::fs::symlink_metadata(replay_index_path(path))?.is_file()
+        {
+            return Err(StoreError::Integrity("historical replay index is not a regular file".into()));
         }
         configure_connection(&store.connection, true)?;
         let metadata = std::fs::metadata(path)?;
@@ -2264,6 +2524,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -2291,6 +2552,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -2361,6 +2623,7 @@ impl Store {
             connection,
             path: Some(canonical_path),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         })
@@ -2387,6 +2650,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -2416,11 +2680,24 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
         validate_v4_upgrade_source_connection(&store.connection)?;
         Ok(store)
+    }
+
+    /// Freeze a private archive staging copy. Its predecessor replay index is
+    /// not part of the archived generation's own SQLite bytes.
+    pub fn freeze_archive_copy<T, E: From<StoreError>>(
+        path: &Path,
+        validate: impl FnOnce(&Store) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (copy, _) = Self::prepare_writable(path, Some(true), false)?;
+        let result = validate(&copy)?;
+        copy.prepare_archive_copy()?;
+        Ok(result)
     }
 
     /// Checkpoint a writable backup copy and leave it in rollback-journal mode
@@ -2459,6 +2736,7 @@ impl Store {
             connection,
             path: None,
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -2879,7 +3157,30 @@ impl Store {
     /// every append-only trigger is present): O(schema).
     fn validate_shape(&self) -> Result<(), StoreError> {
         validate_required_objects(&self.connection)?;
-        let expected = EXPECTED_SCHEMA_FINGERPRINT.as_ref().map_err(|error| {
+        if let Some(activation) = replay_index::binding(&self.connection)? {
+            validate_digest("replay index", &activation.index_digest)?;
+            if activation.archive_seals.is_empty()
+                || activation.archive_seals.iter().collect::<BTreeSet<_>>().len() != activation.archive_seals.len()
+            {
+                return Err(StoreError::Integrity("replay activation requires a distinct predecessor chain".into()));
+            }
+            for seal in &activation.archive_seals {
+                validate_digest("predecessor archive", seal)?;
+            }
+        }
+        if let Some(fence) = replay_index::fence(&self.connection)?
+            && (uuid::Uuid::parse_str(&fence.handoff_id).is_err()
+                || fence.successor_genesis_id.as_deref() == Some("")
+                || fence.successor_genesis_id.is_some() != fence.successor_fingerprint.is_some())
+        {
+            return Err(StoreError::Integrity("invalid rollover fence".into()));
+        }
+        let fingerprint = if replay_index::has_schema(&self.connection)? {
+            &*EXPECTED_REPLAY_SCHEMA_FINGERPRINT
+        } else {
+            &*EXPECTED_SCHEMA_FINGERPRINT
+        };
+        let expected = fingerprint.as_ref().map_err(|error| {
             StoreError::Integrity(format!("compiled schema cannot be fingerprinted: {error}"))
         })?;
         let actual = schema_fingerprint(&self.connection)?;
@@ -3678,7 +3979,19 @@ impl Store {
             &input.watcher_semantic_digest,
         )?;
         validate_digest("local successor selection", &input.selection_digest)?;
-        let transaction = self.immediate_transaction()?;
+        let transaction = self.shared_immediate_transaction()?;
+        if let Some(index) = self.predecessor_index(&transaction)? {
+            for (kind, key) in [
+                ("acquisition", input.acquisition_id.as_str()),
+                ("run", &input.run_id),
+                ("intake", &input.intake_id),
+            ] {
+                if let Some((seal, _)) = index.lookup(kind, key)? {
+                    return Err(StoreError::ReplayConflict(format!("diagnostic dispatch identity {kind} belongs to predecessor {seal}")));
+                }
+            }
+        }
+
         let existing: Option<(String,String,String,String,String,Vec<u8>,String)> = transaction.query_row(
             "SELECT watcher_instance_id, watcher_semantic_digest, selection_digest, run_id, intake_id, intent_json, intent_digest FROM local_successor_acquisition_intents WHERE acquisition_id = ?1",
             [&input.acquisition_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?))
@@ -4350,6 +4663,14 @@ impl Store {
         let validated = self.validation.store_validated.clone();
         let scope = validated.as_ref().map_or(Scope::FULL, Scope::after);
         let transaction = self.shared_immediate_transaction().map_err(E::from)?;
+        if let Some(historical) = self.check_predecessor_replay(&transaction, &collection.intake).map_err(E::from)? {
+            return Ok(ProviderIntakeCommit::Replayed {
+                receipt: historical.receipt,
+                acknowledgment: historical.acknowledgment,
+                canonical_result: CanonicalDocument::from_canonical_bytes(historical.canonical_result.into_bytes()).map_err(E::from)?,
+            });
+        }
+        self.check_predecessor_occurrence(collection).map_err(E::from)?;
         if let ProviderIntakePreflight::Existing {
             acknowledgment,
             canonical_result,
@@ -4466,7 +4787,18 @@ impl Store {
         self.observe_retention_boundary()?;
         let validated = self.validation.store_validated.clone();
         let scope = validated.as_ref().map_or(Scope::FULL, Scope::after);
-        let transaction = self.immediate_transaction()?;
+        let transaction = self.shared_immediate_transaction()?;
+        if let Some(historical) = self.check_predecessor_replay(&transaction, &collection.intake)? {
+            return Ok(NonSuccessCollectionArtifactCommit {
+                intake: ProviderIntakeCommit::Replayed {
+                    receipt: historical.receipt,
+                    acknowledgment: historical.acknowledgment,
+                    canonical_result: CanonicalDocument::from_canonical_bytes(historical.canonical_result.into_bytes())?,
+                },
+                diagnostic_artifact_id: historical.diagnostic_artifact_id,
+            });
+        }
+        self.check_predecessor_occurrence(collection)?;
         if let ProviderIntakePreflight::Existing {
             acknowledgment,
             canonical_result,
@@ -4535,6 +4867,12 @@ impl Store {
         &self,
         intake: &ProviderIntakeInput,
     ) -> Result<ProviderIntakePreflight, StoreError> {
+        if let Some(historical) = self.check_predecessor_replay(&self.connection, intake)? {
+            return Ok(ProviderIntakePreflight::Existing {
+                acknowledgment: historical.acknowledgment,
+                canonical_result: CanonicalDocument::from_canonical_bytes(historical.canonical_result.into_bytes())?,
+            });
+        }
         provider_intake_preflight_on_connection(&self.connection, intake, true)
     }
 
@@ -5312,11 +5650,14 @@ impl Store {
     /// Serialization plus admission of one ordinary write transaction, which
     /// a concurrent reader refuses only when the write could exceed the
     /// envelope's WAL bound (see `capacity::checkpoint_or_bound_before_write`).
-    fn write_guard(&self) -> Result<Option<capacity::OperationGuard>, StoreError> {
+    fn write_guard(&self, allow_fence: bool) -> Result<Option<capacity::OperationGuard>, StoreError> {
         let _timing = operation_timing::PhaseTiming::start("store.write_guard");
         let lock_timing = operation_timing::PhaseTiming::start("store.serialization");
         let guard = self.serialization_guard()?;
         drop(lock_timing);
+        if !allow_fence && replay_index::fence(&self.connection)?.is_some() {
+            return Err(StoreError::Integrity("predecessor is fenced for rollover".into()));
+        }
         if let Some(path) = &self.path {
             let envelope = self.capacity.as_ref().ok_or_else(|| {
                 StoreError::Invariant("writable operation requires persisted capacity envelope".into())
@@ -5328,10 +5669,14 @@ impl Store {
     }
 
     fn immediate_transaction(&mut self) -> Result<capacity::GuardedTransaction<'_>, StoreError> {
+        self.immediate_transaction_allowing_fence(false)
+    }
+
+    fn immediate_transaction_allowing_fence(&mut self, allow_fence: bool) -> Result<capacity::GuardedTransaction<'_>, StoreError> {
         let _timing = operation_timing::PhaseTiming::start("store.transaction_acquire");
         self.require_current_schema()?;
         let ceiling = capacity::CeilingScope::begin();
-        let guard = self.write_guard()?;
+        let guard = self.write_guard(allow_fence)?;
         Ok(capacity::GuardedTransaction {
             transaction: self
                 .connection
@@ -5345,7 +5690,7 @@ impl Store {
         let _timing = operation_timing::PhaseTiming::start("store.transaction_acquire");
         self.require_current_schema()?;
         let ceiling = capacity::CeilingScope::begin();
-        let guard = self.write_guard()?;
+        let guard = self.write_guard(false)?;
         Ok(capacity::GuardedTransaction {
             transaction: Transaction::new_unchecked(
                 &self.connection,
@@ -6632,6 +6977,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -6795,6 +7141,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -6910,6 +7257,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -7076,6 +7424,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::LegacyUpgradeV14,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: Some(maintenance_envelope),
         };
@@ -7228,6 +7577,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: Some(envelope),
         };
@@ -7311,6 +7661,7 @@ impl Store {
             connection,
             path: Some(path.to_path_buf()),
             schema_mode: StoreSchemaMode::LegacyUpgradeV13,
+            predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             capacity: None,
         };
@@ -10556,8 +10907,16 @@ fn configure_connection(connection: &Connection, on_disk: bool) -> Result<(), St
 }
 
 fn initialize_connection(connection: &mut Connection) -> Result<(), StoreError> {
+    initialize_connection_with_stage(connection, false)
+}
+
+fn initialize_connection_with_stage(connection: &mut Connection, stage_successor: bool) -> Result<(), StoreError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(SCHEMA)?;
+    if stage_successor {
+        transaction.execute_batch(replay_index::ACTIVATION_SCHEMA)?;
+        transaction.execute("INSERT INTO replay_successor_stage VALUES(1)", [])?;
+    }
     transaction.execute(
         "INSERT INTO schema_metadata (
             singleton, product, schema_version, schema_artifact_digest, initialized_at
@@ -15724,6 +16083,84 @@ mod tests {
             .unwrap();
         assert_eq!(raw_bytes, 1024 * 1024);
         retention_qualification_phase(&store, "eight-one-mib", "retire-validate-reopen", started);
+    }
+
+    #[test]
+    fn successor_generations_replay_predecessors_without_opening_their_databases() {
+        let root = tempdir().unwrap();
+        let first_seal = sha256_digest(b"first archive");
+        let second_seal = sha256_digest(b"second archive");
+        let (mut genesis, profile) = configured_store();
+        let old = retention_collection(&mut genesis, &profile, "retired", TIME);
+        let mut originally_retired = old.intake.clone();
+        commit_admitted_fixture(&mut genesis, old).unwrap();
+        let original = retention_collection(
+            &mut genesis, &profile, "original", "2100-01-02T00:00:00Z",
+        );
+        let originally_admitted = original.intake.clone();
+        commit_admitted_fixture(&mut genesis, original).unwrap();
+        genesis.expire_ordinary_before("2100-01-01T00:00:00Z").unwrap();
+        let fence = genesis.fence_rollover("test-successor", &first_seal).unwrap();
+        assert_eq!(genesis.fence_rollover("test-successor", &first_seal).unwrap(), fence);
+        assert!(genesis.fence_rollover("forked-successor", &first_seal).is_err());
+        assert!(genesis.preflight_provider_intake(&originally_admitted).is_err());
+        originally_retired.received_at = "2100-01-03T00:00:00Z".into();
+
+        let first_path = root.path().join("first.db");
+        let mut first = Store::initialize_replay_successor(
+            &first_path, 604800, Some(64 * 1024 * 1024), Some(0), Some(0),
+        ).unwrap();
+        let first_index = replay_index_path(&first_path);
+        let mut builder = ReplayIndexBuilder::create(&first_index).unwrap();
+        builder.append_verified_archive(&first_seal, &genesis).unwrap();
+        let digest = builder.finish().unwrap();
+        let first_activation = first.activate_replay_index(&digest).unwrap();
+        assert_eq!(first.activate_replay_index(&digest).unwrap(), first_activation);
+        first.require_replay_predecessor(Some(&first_seal)).unwrap();
+        assert!(first.require_replay_predecessor(Some("different-archive")).is_err());
+
+        let profile = append_fixture_descriptor(&mut first);
+        let next = retention_collection(&mut first, &profile, "next", TIME);
+        let next_input = next.intake.clone();
+        commit_admitted_fixture(&mut first, next).unwrap();
+        let mut fresh_receipt = originally_admitted.clone();
+        fresh_receipt.received_at = "2100-01-02T00:00:00Z".into();
+        let replay = first.preflight_provider_intake(&fresh_receipt).unwrap();
+        assert!(matches!(replay, ProviderIntakePreflight::Existing { .. }));
+        fresh_receipt.raw_bytes = b"conflicting historical capture".to_vec();
+        assert!(matches!(first.preflight_provider_intake(&fresh_receipt), Err(StoreError::ReplayConflict(_))));
+
+        let second_path = root.path().join("second.db");
+        let mut second = Store::initialize_replay_successor(
+            &second_path, 604800, Some(64 * 1024 * 1024), Some(0), Some(0),
+        ).unwrap();
+        assert!(second.require_replay_predecessor(Some(&second_seal)).is_err());
+        let second_index = replay_index_path(&second_path);
+        let mut builder = ReplayIndexBuilder::continue_from(&second_index, &first_index, &first_activation).unwrap();
+        builder.append_verified_archive(&second_seal, &first).unwrap();
+        let digest = builder.finish().unwrap();
+        let second_activation = second.activate_replay_index(&digest).unwrap();
+        let rebuilt_path = root.path().join("reconstructed-index");
+        let mut rebuilt = ReplayIndexBuilder::create(&rebuilt_path).unwrap();
+        rebuilt.append_verified_archive(&first_seal, &genesis).unwrap();
+        rebuilt.append_verified_archive(&second_seal, &first).unwrap();
+        assert_eq!(rebuilt.finish().unwrap(), digest);
+        drop(first);
+        drop(genesis);
+        assert_eq!(second_activation.archive_seals, [first_seal, second_seal]);
+        drop(second);
+        let second = Store::open(&second_path).unwrap();
+        for intake in [originally_admitted, next_input] {
+            assert!(matches!(second.preflight_provider_intake(&intake).unwrap(),
+                ProviderIntakePreflight::Existing { .. }));
+        }
+        assert!(matches!(
+            second.preflight_provider_intake(&originally_retired),
+            Err(StoreError::HistoricalEvidenceExpired(_))
+        ));
+        drop(second);
+        std::fs::rename(second_index, root.path().join("missing-index")).unwrap();
+        assert!(Store::open(&second_path).is_err());
     }
 
     #[test]
