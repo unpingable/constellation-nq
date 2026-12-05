@@ -84,6 +84,7 @@ pub use engine::{
     validate_provider_intake_history, validate_rejected_custody_history,
     validate_status_history_v2, validate_watcher_run_history,
 };
+pub use engine::EvaluationHistoryWalk;
 pub use evaluator_identity::{EvaluatorIdentityError, EvaluatorRuntimeIdentity};
 pub use identity::{
     ExecutionArtifact, ExecutionDirectory, ExecutionIdentity, MAX_LAUNCH_ARTIFACT_BYTES,

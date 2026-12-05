@@ -321,14 +321,14 @@ fn validate_historical_semantics(store: &Store) -> Result<HistoricalSemanticCoun
     let islands = usize::try_from(store.retained_evaluations_below_floor()?)
         .context("island count is negative")?;
     let mut public_evaluations = 0usize;
+    // Every public page in order, built by the public page reopener; the walk
+    // carries each lineage's finding state between pages instead of seeking
+    // it again on every page, and is re-proven against that seek at the end.
+    let mut walk = nq_core::EvaluationHistoryWalk::default();
     loop {
-        let page = nq_core::engine::evaluation_history_bounded(
-            store,
-            nq_store::MAX_PUBLIC_QUERY_ROWS,
-            after,
-            through,
-        )
-        .context("reopen public governed-evaluation history")?;
+        let page = walk
+            .next_page(store, nq_store::MAX_PUBLIC_QUERY_ROWS, after, through)
+            .context("reopen public governed-evaluation history")?;
         through = Some(page.through_sequence);
         public_evaluations = public_evaluations
             .checked_add(page.records.len())
@@ -341,6 +341,8 @@ fn validate_historical_semantics(store: &Store) -> Result<HistoricalSemanticCoun
                 .context("incomplete evaluation page lacks its continuation cursor")?,
         );
     }
+    walk.verify_against_store(store)
+        .context("re-prove carried public evaluation finding state")?;
     let public_evaluations = public_evaluations
         .checked_add(islands)
         .context("public evaluation history count overflowed")?;

@@ -11457,12 +11457,104 @@ where
 ///
 /// Returns for an invalid bound, unsupported page size, or any history whose
 /// canonical semantics and durable projections cannot be reopened exactly.
-#[allow(clippy::too_many_lines)]
 pub fn evaluation_history_bounded(
     store: &Store,
     limit: u32,
     after_sequence: Option<u64>,
     through_sequence: Option<u64>,
+) -> Result<EvaluationHistoryPageV1, EngineError> {
+    evaluation_history_page(
+        store,
+        limit,
+        after_sequence,
+        through_sequence,
+        &mut EvaluationHistoryWalk::default(),
+    )
+}
+
+/// Finding replay state carried between consecutive pages of one frozen
+/// evaluation history snapshot, so a caller reading every page in order (the
+/// archive's audit of the public pages) reopens each canonical lineage's
+/// prior finding once per walk instead of once per page.
+///
+/// The state is exact at the cursor where the last page ended: a lineage met
+/// on an earlier page carries its replayed finding through every later
+/// evaluation of the walk, and a lineage first met on a later page has no
+/// finding event between the walk's first cursor and that page's cursor (any
+/// such event belongs to an evaluation of that lineage the walk already
+/// reopened), so its seek at the later cursor returns exactly what a fresh
+/// page would. [`EvaluationHistoryWalk::verify_against_store`] re-proves the
+/// carried state against the public seek at the walk's end.
+#[derive(Default)]
+pub struct EvaluationHistoryWalk {
+    findings: BTreeMap<Vec<u8>, ReplayedFinding>,
+    lineages: BTreeMap<Vec<u8>, nq_store::EvaluationFindingLineage>,
+    position: Option<(i64, i64)>,
+}
+
+impl EvaluationHistoryWalk {
+    /// Return the next page of this walk, exactly as
+    /// [`evaluation_history_bounded`] would return it for the same arguments.
+    /// The walk must continue at the cursor and frozen bound where its last
+    /// page ended; a page that fails leaves the walk empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns everything [`evaluation_history_bounded`] returns, and refuses
+    /// a page that does not continue this walk.
+    pub fn next_page(
+        &mut self,
+        store: &Store,
+        limit: u32,
+        after_sequence: Option<u64>,
+        through_sequence: Option<u64>,
+    ) -> Result<EvaluationHistoryPageV1, EngineError> {
+        evaluation_history_page(store, limit, after_sequence, through_sequence, self)
+    }
+
+    /// Prove that every lineage's carried finding state equals what the
+    /// public per-page seek reopens at the cursor where the walk ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns when the walk has not read a page or any lineage's carried
+    /// state differs from the store's prior finding at the walk's cursor.
+    pub fn verify_against_store(&self, store: &Store) -> Result<(), EngineError> {
+        let Some((cursor, _)) = self.position else {
+            return Err(EngineError::Invariant(
+                "evaluation history walk has no completed page to verify".into(),
+            ));
+        };
+        for (key, lineage) in &self.lineages {
+            let sought = store.prior_finding_for_evaluation_lineage(cursor, lineage)?;
+            let carried = self.findings.get(key);
+            let same = match (&sought, carried) {
+                (None, None) => true,
+                (Some(prior), Some(replayed)) => {
+                    prior.finding_id == replayed.finding_id
+                        && prior.event_revision == replayed.event_revision
+                        && prior.condition_state == replayed.condition_state
+                }
+                _ => false,
+            };
+            if !same {
+                return Err(EngineError::Invariant(format!(
+                    "evaluation history walk carried finding state that differs from the \
+                     prior finding reopened at sequence {cursor}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluation_history_page(
+    store: &Store,
+    limit: u32,
+    after_sequence: Option<u64>,
+    through_sequence: Option<u64>,
+    walk: &mut EvaluationHistoryWalk,
 ) -> Result<EvaluationHistoryPageV1, EngineError> {
     if !(1..=nq_store::MAX_PUBLIC_QUERY_ROWS).contains(&limit) {
         return Err(EngineError::Invariant(format!(
@@ -11505,8 +11597,22 @@ pub fn evaluation_history_bounded(
             "evaluation history cursor or frozen upper bound is not present".into(),
         ));
     }
-    let page_rows = store.evaluation_refusal_history_bounded(limit, after, requested_through)?;
     let cursor = after.unwrap_or(0);
+    // Taken, so a page that fails or is refused leaves the walk empty rather
+    // than stale.
+    let resumes = walk.position.take();
+    let mut replay = std::mem::take(&mut walk.findings);
+    let mut lineages = std::mem::take(&mut walk.lineages);
+    match resumes {
+        None if lineages.is_empty() => {}
+        Some(position) if position == (cursor, requested_through) => {}
+        _ => {
+            return Err(EngineError::Invariant(
+                "evaluation history walk does not continue at this page's cursor".into(),
+            ));
+        }
+    }
+    let page_rows = store.evaluation_refusal_history_bounded(limit, after, requested_through)?;
     let available = requested_through.checked_sub(cursor).ok_or_else(|| {
         EngineError::Invariant("evaluation history snapshot arithmetic underflowed".into())
     })?;
@@ -11542,16 +11648,19 @@ pub fn evaluation_history_bounded(
 
     // A continuation page needs the finding state as it stood at its frozen
     // cursor, not today's `finding_current`. Reopen one prior event for each
-    // canonical lineage represented on this page; work and retained state are
+    // canonical lineage represented on this page (a lineage with no prior
+    // event is sought once, not once per row); work and retained state are
     // therefore bounded by `limit`, independent of total immutable history.
-    let mut replay = BTreeMap::new();
+    // A walk's earlier pages already carry the state of the lineages they met.
     for (_, envelope) in &reopened {
         let lineage_key = evaluation_lineage_key(envelope)?;
-        if replay.contains_key(&lineage_key) {
+        if lineages.contains_key(&lineage_key) {
             continue;
         }
         let lineage = evaluation_finding_lineage(envelope)?;
-        if let Some(prior) = store.prior_finding_for_evaluation_lineage(cursor, &lineage)? {
+        let prior = store.prior_finding_for_evaluation_lineage(cursor, &lineage)?;
+        lineages.insert(lineage_key.clone(), lineage);
+        if let Some(prior) = prior {
             if prior.event_revision <= 0 {
                 return Err(EngineError::Invariant(format!(
                     "finding event {} has invalid prior revision {}",
@@ -11588,6 +11697,12 @@ pub fn evaluation_history_bounded(
     } else {
         None
     };
+    // Rows were proven contiguous from `cursor`, so the page ends at or below
+    // the frozen bound.
+    let page_end = cursor + available.min(i64::from(limit));
+    walk.findings = replay;
+    walk.lineages = lineages;
+    walk.position = Some((page_end, requested_through));
     Ok(EvaluationHistoryPageV1 {
         schema: EVALUATION_HISTORY_SCHEMA.into(),
         generated_at: Utc::now(),
@@ -16243,6 +16358,101 @@ sys.stdout.write("\n")
             events.iter().all(|(_, _, expired, _)| *expired == 1),
             "a resolved finding without custody keeps only compact records: {events:?}"
         );
+    }
+
+    /// Walk every public evaluation page with carried finding state and with a
+    /// fresh per-page seek at each cursor, for several page sizes, before and
+    /// after expiry: both return the same pages, the same public count as the
+    /// typed verifier, and at every page boundary the carried state of every
+    /// lineage met equals the seek. Returns whether some boundary carried a
+    /// lineage without a prior finding and some boundary one with a finding.
+    fn assert_walk_matches_fresh_pages(store: &Store) -> (bool, bool) {
+        let typed = validate_evaluation_refusal_history(store).expect("typed history");
+        let islands = usize::try_from(store.retained_evaluations_below_floor().expect("islands"))
+            .expect("island count");
+        let boundary = store.retention_boundary().expect("boundary");
+        let (start_after, start_through) = if boundary.generation > 0 {
+            (
+                Some(u64::try_from(boundary.evaluation_floor).expect("floor")),
+                Some(
+                    u64::try_from(store.latest_evaluation_sequence().expect("latest"))
+                        .expect("latest"),
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let (mut saw_miss, mut saw_hit) = (false, false);
+        for limit in [1, 2, 3, nq_store::MAX_PUBLIC_QUERY_ROWS] {
+            let mut walk = EvaluationHistoryWalk::default();
+            let (mut after, mut through) = (start_after, start_through);
+            let mut public = 0usize;
+            loop {
+                let fresh = evaluation_history_bounded(store, limit, after, through)
+                    .expect("fresh public page");
+                let carried = walk
+                    .next_page(store, limit, after, through)
+                    .expect("carried public page");
+                assert_eq!(carried.records, fresh.records);
+                assert_eq!(carried.through_sequence, fresh.through_sequence);
+                assert_eq!(carried.next_after_sequence, fresh.next_after_sequence);
+                assert_eq!(carried.complete, fresh.complete);
+                walk.verify_against_store(store)
+                    .expect("carried state equals the seek at this cursor");
+                saw_miss |= walk.findings.len() < walk.lineages.len();
+                saw_hit |= !walk.findings.is_empty();
+                public += carried.records.len();
+                through = Some(carried.through_sequence);
+                if carried.complete {
+                    break;
+                }
+                after = carried.next_after_sequence;
+            }
+            assert_eq!(public + islands, typed, "page size {limit}");
+        }
+        (saw_miss, saw_hit)
+    }
+
+    #[test]
+    fn evaluation_history_walk_carries_exactly_the_per_page_prior_findings() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let path = directory.path().join("walk.db");
+        let (mut store, config) =
+            holes_fixture(&path, &[1.0, 8.0, 8.0, 1.0, 8.0, 1.0, 1.0, 8.0], "walk");
+        assert_eq!(
+            assert_walk_matches_fresh_pages(&store),
+            (true, true),
+            "boundaries both before and after a lineage's first finding"
+        );
+
+        // A walk refuses a page that does not continue where it ended.
+        let mut walk = EvaluationHistoryWalk::default();
+        let first = walk.next_page(&store, 2, None, None).expect("first page");
+        assert!(matches!(
+            walk.next_page(&store, 2, Some(1), Some(first.through_sequence)),
+            Err(EngineError::Invariant(message))
+                if message == "evaluation history walk does not continue at this page's cursor"
+        ));
+        // A failed page leaves the walk empty, so it restarts like a fresh page.
+        walk.next_page(&store, 2, Some(1), Some(first.through_sequence))
+            .expect("emptied walk restarts at any cursor");
+        // Carried state that differs from the seek is refused.
+        let (_, finding) = walk.findings.iter_mut().next().expect("a carried finding");
+        finding.event_revision += 1;
+        assert!(walk.verify_against_store(&store).is_err());
+
+        // After expiry the walk starts at the floor and seeds from the seek there.
+        holes_expire(&mut store);
+        for (index, load) in [8.0, 1.0, 8.0].into_iter().enumerate() {
+            holes_collect(&mut store, &config, &format!("walk-after-{index}"), load);
+        }
+        let floor = store
+            .retention_boundary()
+            .expect("boundary")
+            .evaluation_floor;
+        assert!(floor > 0);
+        let (_, seeded) = assert_walk_matches_fresh_pages(&store);
+        assert!(seeded, "the floor seek reopens the prior finding");
     }
 
     /// Owner boundary 4: notification custody holds a finding event's closure
