@@ -2428,6 +2428,17 @@ impl Store {
         require_full: Option<bool>,
         require_replay_index: bool,
     ) -> Result<(Self, (u64, u64)), StoreError> {
+        Self::prepare_writable_with(path, require_full, require_replay_index, true)
+    }
+
+    /// `validate_history` false is private to [`Self::freeze_archive_copy`],
+    /// which fully validates the copy before any history is read from it.
+    fn prepare_writable_with(
+        path: &Path,
+        require_full: Option<bool>,
+        require_replay_index: bool,
+        validate_history: bool,
+    ) -> Result<(Self, (u64, u64)), StoreError> {
         if !path.is_file() || std::fs::metadata(path)?.len() == 0 {
             return Err(StoreError::NotInitialized(path.to_path_buf()));
         }
@@ -2492,17 +2503,22 @@ impl Store {
             prepared_handle: std::sync::Arc::new(()),
             capacity: Some(envelope),
         };
-        if let Some(full) = require_full {
-            store.validate_on_open(full)?;
-            store.validation.may_record = true;
-        } else {
-            let journal: String = store.connection.query_row(
-                "PRAGMA journal_mode", [], |row| row.get(0),
-            )?;
-            // A non-WAL store retains the original full refusal checks before
-            // converting its journal. The concurrent read path is for WAL.
-            if !journal.eq_ignore_ascii_case("wal") {
-                store.validate_on_open(true)?;
+        match (validate_history, require_full) {
+            // The archive freeze validates the copy in full before reading it.
+            (false, _) => {}
+            (true, Some(full)) => {
+                store.validate_on_open(full)?;
+                store.validation.may_record = true;
+            }
+            (true, None) => {
+                let journal: String = store.connection.query_row(
+                    "PRAGMA journal_mode", [], |row| row.get(0),
+                )?;
+                // A non-WAL store retains the original full refusal checks before
+                // converting its journal. The concurrent read path is for WAL.
+                if !journal.eq_ignore_ascii_case("wal") {
+                    store.validate_on_open(true)?;
+                }
             }
         }
         // Evaluation-only opens do not hash historical custody. Collection
@@ -2707,14 +2723,17 @@ impl Store {
 
     /// Freeze a private archive staging copy. Its predecessor replay index is
     /// not part of the archived generation's own SQLite bytes.
+    ///
+    /// The copy is checkpointed out of WAL mode and fully validated first, so
+    /// `validate` reads exactly the bytes that are then sealed; no history is
+    /// read from the copy before that full validation.
     pub fn freeze_archive_copy<T, E: From<StoreError>>(
         path: &Path,
         validate: impl FnOnce(&Store) -> Result<T, E>,
     ) -> Result<T, E> {
-        let (copy, _) = Self::prepare_writable(path, Some(true), false)?;
-        let result = validate(&copy)?;
+        let (copy, _) = Self::prepare_writable_with(path, Some(true), false, false)?;
         copy.prepare_archive_copy()?;
-        Ok(result)
+        validate(&copy)
     }
 
     /// Checkpoint a writable backup copy and leave it in rollback-journal mode
@@ -6742,7 +6761,23 @@ impl Store {
         destination: impl AsRef<Path>,
     ) -> Result<BackupArtifact, StoreError> {
         self.validate()?;
-        let destination = destination.as_ref();
+        self.backup_to(destination.as_ref(), true)?
+            .ok_or_else(|| StoreError::Invariant("verified backup has no artifact".into()))
+    }
+
+    /// Copy this already validated store for an archive without validating
+    /// it again or reopening the copy. The copy is unproven until
+    /// [`Self::freeze_archive_copy`] fully validates it; only that consumer
+    /// may rely on it.
+    pub fn backup_for_archive(&self, destination: impl AsRef<Path>) -> Result<(), StoreError> {
+        self.backup_to(destination.as_ref(), false).map(drop)
+    }
+
+    fn backup_to(
+        &self,
+        destination: &Path,
+        verify: bool,
+    ) -> Result<Option<BackupArtifact>, StoreError> {
         let _source_guard = self
             .path
             .as_deref()
@@ -6781,6 +6816,9 @@ impl Store {
             }
             drop(source_snapshot);
             drop(target);
+            if !verify {
+                return Ok(None);
+            }
             #[cfg(test)]
             if BACKUP_VERIFY_FAULT_FOR_TEST.with(|armed| armed.replace(false)) {
                 return Err(StoreError::Integrity("injected backup verification fault".into()));
@@ -6790,11 +6828,11 @@ impl Store {
             drop(Self::open_read_only(destination)?);
             let size_bytes = std::fs::metadata(destination)?.len();
             let sha256 = sha256_file(destination)?;
-            Ok(BackupArtifact {
+            Ok(Some(BackupArtifact {
                 path: destination.to_path_buf(),
                 sha256,
                 size_bytes,
-            })
+            }))
         })();
         if result.is_err() {
             remove_database_artifact(destination);

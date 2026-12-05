@@ -1511,9 +1511,13 @@ nq_helper_command --config /etc/nq/nq.toml admin archive \
 /SAFE/ARCHIVES/nq-ARCHIVE-ID/bin/nq admin archive-verify /SAFE/ARCHIVES/nq-ARCHIVE-ID
 ```
 
-Creation uses a verified online backup, checkpoints the standalone copy out of
-WAL mode, normalizes the preserved verifier to mode `0755`, and seals an exact
-file inventory. The staged copy's own capacity lock and any empty WAL or SHM
+Creation admits the live store by a full validation, takes an online backup,
+checkpoints the standalone copy out of WAL mode, and then proves that frozen
+copy once: full store validation followed by the exhaustive historical pass
+described below for verification. A copy that fails either refuses the
+archive. It normalizes the preserved verifier to mode `0755`, writes the
+manifest, and re-checks the staged inventory, digests and seal before sealing
+an exact file inventory. The staged copy's own capacity lock and any empty WAL or SHM
 belong to the staging copy and are removed under that copy's lock once its
 connections close; a staged WAL that still holds frames refuses the archive.
 The live store's lock and sidecars are never touched, and a writer holding

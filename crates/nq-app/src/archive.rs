@@ -858,16 +858,23 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
     };
     let mut retention = None;
     let source_openable = if let Some(store) = opened {
-        validate_historical_semantics(&store)
-            .context("validate source database semantics before archiving")?;
-        retention = Some(retention_declaration(&store)?);
-        store.backup_verified(&db)?;
+        // The source is admitted by its full open validation above. Its
+        // history is proven once, on the frozen copy that is sealed: the
+        // freeze fully validates the copy's final bytes before this semantic
+        // pass reads them, and a copy that fails either refuses the archive.
+        store.backup_for_archive(&db)?;
         #[cfg(test)]
         inject_staging_fault(StagingFault::CorruptStagedDatabase, &db);
-        Store::freeze_archive_copy(&db, |copy| {
-            validate_historical_semantics(copy)
-                .context("validate copied database semantics before sealing")
-        }).context("freeze copied archive database before sealing")?;
+        #[cfg(test)]
+        inject_staging_fault(StagingFault::SemanticallyInvalidStagedDatabase, &db);
+        retention = Some(
+            Store::freeze_archive_copy(&db, |copy| {
+                validate_historical_semantics(copy)
+                    .context("validate copied database semantics before sealing")?;
+                retention_declaration(copy)
+            })
+            .context("freeze copied archive database before sealing")?,
+        );
         true
     } else {
         Store::backup_incompatible(&config.database_path, &db)?;
@@ -912,9 +919,14 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
 
     #[cfg(test)]
     inject_staging_fault(StagingFault::UnmanifestedStagedEntry, &db);
-    // Re-verify the fully staged archive before it can be sealed.
-    let verified = verify_archive(staging)?;
-    if !verified.integrity_verified {
+    // Re-check the fully staged inventory, manifest digests and seal before
+    // the archive can be sealed. An openable copy's store and history were
+    // proven above on these exact bytes, which nothing has written since;
+    // `archive-verify` repeats that proof independently. An incompatible
+    // copy is still checked to refuse the current store.
+    if source_openable {
+        check_archive_integrity(staging, Some(&seal))?;
+    } else if !verify_archive(staging)?.integrity_verified {
         bail!("freshly staged archive failed its own integrity check");
     }
     Ok(ArchiveReport {
@@ -929,6 +941,7 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StagingFault {
     CorruptStagedDatabase,
+    SemanticallyInvalidStagedDatabase,
     UnmanifestedStagedEntry,
 }
 
@@ -946,6 +959,20 @@ fn inject_staging_fault(fault: StagingFault, db: &Path) {
     match fault {
         StagingFault::CorruptStagedDatabase => {
             fs::write(db, vec![0_u8; 4096]).expect("corrupt staged database");
+        }
+        StagingFault::SemanticallyInvalidStagedDatabase => {
+            // Structurally valid, so only the copy's semantic pass refuses it.
+            let mut store = Store::open(db).expect("open staged copy");
+            nq_core::engine::record_component_status(
+                &mut store,
+                "instance",
+                "legacy-instance",
+                "failed",
+                "legacy_failure",
+                &serde_json::json!({"legacy": "unversioned status detail"}),
+            )
+            .expect("append structurally valid legacy status");
+            store.validate().expect("generic validation accepts it");
         }
         StagingFault::UnmanifestedStagedEntry => {
             let mut shm = db.as_os_str().to_owned();
@@ -3968,6 +3995,14 @@ mod tests {
         failed_archive_preserves_the_live_store(
             StagingFault::CorruptStagedDatabase,
             "freeze copied archive database before sealing: SQLite error: file is not a database",
+        );
+    }
+
+    #[test]
+    fn a_semantically_invalid_staged_copy_leaves_no_archive_and_the_live_lock_effective() {
+        failed_archive_preserves_the_live_store(
+            StagingFault::SemanticallyInvalidStagedDatabase,
+            "validate copied database semantics before sealing: reopen typed status semantics",
         );
     }
 
