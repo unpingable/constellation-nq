@@ -1450,9 +1450,10 @@ copy `nq.db` and `nq.db-wal` together; `nq backup` has no such caveat.
 
 Restore validates the source and refuses to replace an existing destination.
 It copies through SQLite's online backup operation rather than copying only the
-source's main file, so committed source WAL state is included. Keep the
-previous database and WAL sidecars quarantined until validation and service
-startup both succeed:
+source's main file, so committed source WAL state is included. The copy holds
+one source read snapshot across page batches, including for preserved stores
+whose SQLite files are read-only. Keep the previous database and WAL sidecars
+quarantined until validation and service startup both succeed.
 
 ```sh
 sudo systemctl stop nqd.service

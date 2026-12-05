@@ -3965,7 +3965,7 @@ mod tests {
     fn a_corrupted_staged_database_leaves_no_archive_and_the_live_lock_effective() {
         failed_archive_preserves_the_live_store(
             StagingFault::CorruptStagedDatabase,
-            "open archive database backup for freeze",
+            "freeze copied archive database before sealing: SQLite error: file is not a database",
         );
     }
 

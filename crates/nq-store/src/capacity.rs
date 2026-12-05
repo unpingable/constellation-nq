@@ -1263,6 +1263,38 @@ mod tests {
     }
 
     #[test]
+    fn verified_backup_advances_on_a_read_only_wal_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (completed, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (root, path, mut store) = tiny_store();
+            store.record_status(&status(0, 1024)).unwrap();
+            let expected = stored_status_ids(&store);
+            assert!(std::fs::metadata(&path).unwrap().len() > 64 * 4096);
+            store.checkpoint_wal().unwrap();
+            drop(store);
+            for member in [&path, &sidecar(&path, "-wal"), &sidecar(&path, "-shm")] {
+                std::fs::set_permissions(member, std::fs::Permissions::from_mode(0o400)).unwrap();
+            }
+
+            let source = crate::Store::open_read_only(&path).unwrap();
+            let direct = root.path().join("backup.db");
+            let pinned = root.path().join("pinned.db");
+            source.backup_verified(&direct).unwrap();
+            source.with_read_snapshot(|snapshot, _| snapshot.backup_verified(&pinned)).unwrap();
+            for copy in [direct, pinned] {
+                let copy = crate::Store::open_read_only(copy).unwrap();
+                assert_eq!(stored_status_ids(&copy), expected);
+            }
+            completed.send(()).unwrap();
+        });
+        result.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("backup must advance past its first page batch");
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn closed_private_copy_sidecars_are_retired_under_their_own_guard() {
         let (_root, path, mut store) = tiny_store();
         store.record_status(&status(0, 1024)).unwrap();

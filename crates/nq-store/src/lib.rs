@@ -6748,6 +6748,15 @@ impl Store {
             .as_deref()
             .map(capacity::operation_guard)
             .transpose()?;
+        // Keep one SQLite read snapshot for all backup steps. A quiescent
+        // read-only WAL can restart the copy at each step if SQLite opens a
+        // new source transaction each time. Leave any caller-owned transaction
+        // in place.
+        let source_snapshot = self
+            .connection
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred))
+            .transpose()?;
         let (_destination_guard, destination_envelope) =
             capacity::admit_backup_from_connection(&self.connection, destination)?;
         if destination.exists() {
@@ -6770,6 +6779,7 @@ impl Store {
                 let backup = rusqlite::backup::Backup::new(&self.connection, &mut target)?;
                 backup.run_to_completion(64, std::time::Duration::from_millis(10), None)?;
             }
+            drop(source_snapshot);
             drop(target);
             #[cfg(test)]
             if BACKUP_VERIFY_FAULT_FOR_TEST.with(|armed| armed.replace(false)) {
