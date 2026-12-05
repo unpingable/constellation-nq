@@ -398,6 +398,18 @@ pub enum AdminCommand {
         /// Archive directory to verify.
         archive: PathBuf,
     },
+    /// Raise the store's persisted capacity envelope offline. Only the byte
+    /// ceiling changes; it must grow, the config must already state it, and
+    /// the daemon and every reader must be stopped. Emits an
+    /// `nq.capacity_readmission.v1` receipt.
+    ReadmitEnvelope {
+        /// New aggregate byte ceiling; must equal `[retention].byte_ceiling`.
+        #[arg(long)]
+        byte_ceiling: u64,
+        /// Check admission and print the receipt without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Read one immutable sealed-snapshot database for rollover eligibility.
     /// Archive verification remains a separate embedded-binary procedure.
     RolloverInspect {
@@ -2847,6 +2859,37 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
         AdminCommand::ArchiveVerify { archive } => {
             let report = crate::archive::verify_archive(&archive)?;
             print_value(&serde_json::to_value(&report)?, json_output)
+        }
+        AdminCommand::ReadmitEnvelope {
+            byte_ceiling,
+            dry_run,
+        } => {
+            let config = NqConfig::load(config_path)?;
+            let operation = "admin-readmit-envelope";
+            let _ownership = crate::ownership::acquire(&config.database_path, operation)?;
+            let _instances = config
+                .watchers
+                .iter()
+                .map(|watcher| {
+                    nq_core::coordination::InstanceGuard::try_acquire(
+                        &config.database_path,
+                        &watcher.instance_id,
+                        operation,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let receipt = nq_store::capacity::readmit_byte_ceiling(
+                &config.database_path,
+                byte_ceiling,
+                &nq_store::capacity::ConfiguredRetention {
+                    horizon_seconds: config.retention.horizon_seconds,
+                    byte_ceiling: config.retention.byte_ceiling,
+                    reserve_bytes: config.retention.reserve_bytes,
+                    auxiliary_bytes: config.retention.auxiliary_bytes,
+                },
+                dry_run,
+            )?;
+            print_value(&receipt, json_output)
         }
         AdminCommand::RolloverInspect {
             database,

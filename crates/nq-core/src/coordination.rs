@@ -63,6 +63,42 @@ impl InstanceGuard {
         instance_id: &str,
         operation: &str,
     ) -> Result<Self, CoordinationError> {
+        Self::acquire_with(
+            database_path,
+            instance_id,
+            operation,
+            FlockArg::LockExclusive,
+        )
+    }
+
+    /// Acquire the instance lifecycle only if no process holds it now.
+    ///
+    /// Offline maintenance uses this to refuse, without waiting, while a
+    /// collection or admission transition is in progress.
+    ///
+    /// # Errors
+    ///
+    /// As [`InstanceGuard::acquire`], and [`CoordinationError::Lock`] when
+    /// another process holds the instance lock.
+    pub fn try_acquire(
+        database_path: &Path,
+        instance_id: &str,
+        operation: &str,
+    ) -> Result<Self, CoordinationError> {
+        Self::acquire_with(
+            database_path,
+            instance_id,
+            operation,
+            FlockArg::LockExclusiveNonblock,
+        )
+    }
+
+    fn acquire_with(
+        database_path: &Path,
+        instance_id: &str,
+        operation: &str,
+        mode: FlockArg,
+    ) -> Result<Self, CoordinationError> {
         if !valid_instance_id(instance_id) {
             return Err(CoordinationError::InvalidInstance(instance_id.to_owned()));
         }
@@ -92,11 +128,9 @@ impl InstanceGuard {
                 ),
             });
         }
-        let mut lock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, error)| {
-            CoordinationError::Lock {
-                path: path.clone(),
-                message: error.to_string(),
-            }
+        let mut lock = Flock::lock(file, mode).map_err(|(_, error)| CoordinationError::Lock {
+            path: path.clone(),
+            message: error.to_string(),
         })?;
         lock.set_len(0).map_err(|source| io_error(&path, source))?;
         lock.seek(SeekFrom::Start(0))
@@ -260,6 +294,22 @@ mod tests {
         let started = Instant::now();
         let _second = InstanceGuard::acquire(&database, "second", "test").expect("second");
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn try_acquire_refuses_a_held_instance_without_waiting() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = directory.path().join("nq.db");
+        std::fs::write(&database, b"database identity").expect("database fixture");
+        let held = InstanceGuard::acquire(&database, "busy", "collect").expect("holder");
+        let started = Instant::now();
+        assert!(matches!(
+            InstanceGuard::try_acquire(&database, "busy", "maintenance"),
+            Err(CoordinationError::Lock { .. })
+        ));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(held);
+        drop(InstanceGuard::try_acquire(&database, "busy", "maintenance").expect("released"));
     }
 
     #[test]

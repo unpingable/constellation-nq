@@ -1972,3 +1972,176 @@ fn doctor_and_restore_refuse_corrupt_supported_artifact_bytes() {
         "corrupt source refusal must precede restore destination creation"
     );
 }
+
+fn write_retention_config(root: &Path, name: &str, database: &Path, ceiling: u64) -> PathBuf {
+    let config = write_config(root, name, database);
+    let contents = fs::read_to_string(&config).expect("read test configuration");
+    fs::write(
+        &config,
+        format!(
+            "{contents}\n[retention]\nbyte_ceiling = {ceiling}\nreserve_bytes = 1048576\nauxiliary_bytes = 1048576\n"
+        ),
+    )
+    .expect("write retention configuration");
+    config
+}
+
+/// Main database and WAL bytes; refusals and dry runs must not change them.
+fn store_bytes(database: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let mut wal = database.as_os_str().to_owned();
+    wal.push("-wal");
+    (
+        fs::read(database).expect("read database"),
+        fs::read(PathBuf::from(wal)).ok(),
+    )
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn readmit_envelope_grows_the_ceiling_offline_and_reopens_with_the_new_config() {
+    const OLD: u64 = 16 * 1024 * 1024;
+    const NEW: u64 = 32 * 1024 * 1024;
+    let nq = env!("CARGO_BIN_EXE_nq");
+    let directory = tempfile::tempdir().expect("temporary test directory");
+    let root = directory.path();
+    let database = root.join("nq.db");
+    let old_config = write_retention_config(root, "old", &database, OLD);
+    let new_config = write_retention_config(root, "new", &database, NEW);
+    success(run(nq, &old_config, &["init"]));
+    let before_doctor = success(run(nq, &old_config, &["doctor"]));
+    assert_eq!(before_doctor["capacity"]["aggregate_bytes"], OLD);
+    let new_ceiling = NEW.to_string();
+    let readmit = |config: &Path, extra: &[&str]| {
+        let mut arguments = vec!["admin", "readmit-envelope", "--byte-ceiling", &new_ceiling];
+        arguments.extend_from_slice(extra);
+        run(nq, config, &arguments)
+    };
+    let before = store_bytes(&database);
+
+    // The config must already state the new ceiling.
+    let stale = failure(readmit(&old_config, &[]));
+    assert!(
+        stale.contains("[retention].byte_ceiling = 33554432"),
+        "{stale}"
+    );
+
+    // Any open reader refuses without waiting.
+    let reader = Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("reader");
+    reader.execute_batch("BEGIN").expect("begin read");
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM retention_state", [], |row| row.get(0))
+        .expect("read");
+    let held = failure(readmit(&new_config, &["--dry-run"]));
+    assert!(
+        held.contains("capacity refused: another reader or writer holds the store"),
+        "{held}"
+    );
+    drop(reader);
+
+    // A running nqd (its owner lock) refuses too.
+    let canonical = fs::canonicalize(&database).expect("canonical database");
+    let identity = fs::metadata(&canonical).expect("database metadata");
+    let owner_lock = PathBuf::from(format!(
+        "{}.{:x}-{:x}.nqd.lock",
+        canonical.display(),
+        std::os::unix::fs::MetadataExt::dev(&identity),
+        std::os::unix::fs::MetadataExt::ino(&identity)
+    ));
+    let owner = nix::fcntl::Flock::lock(
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&owner_lock)
+            .expect("owner lock"),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .map_err(|(_, error)| error)
+    .expect("hold owner lock");
+    let daemon_refusal = failure(readmit(&new_config, &[]));
+    assert!(
+        daemon_refusal.contains("cannot acquire exclusive database ownership"),
+        "{daemon_refusal}"
+    );
+    drop(owner);
+    assert_eq!(store_bytes(&database), before, "a refusal wrote");
+
+    let dry = success(readmit(&new_config, &["--dry-run"]));
+    assert_eq!(dry["schema"], "nq.capacity_readmission.v1");
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["outcome"], "would_grow");
+    assert_eq!(store_bytes(&database), before, "dry run wrote");
+
+    let applied = success(readmit(&new_config, &[]));
+    eprintln!(
+        "readmission receipt: {}",
+        serde_json::to_string_pretty(&applied).expect("receipt JSON")
+    );
+    assert_eq!(applied["schema"], "nq.capacity_readmission.v1");
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["outcome"], "grown");
+    assert_eq!(applied["database"], database.to_str().unwrap());
+    assert_eq!(applied["prior"]["policy"]["byte_ceiling"], OLD);
+    assert_eq!(applied["current"]["policy"]["byte_ceiling"], NEW);
+    assert_eq!(applied["current"]["observed"], applied["prior"]["observed"]);
+    assert_eq!(applied["prior_sha256"], dry["prior_sha256"]);
+    assert_eq!(applied["current_sha256"], dry["current_sha256"]);
+    assert!(
+        applied["current"]["max_pages"].as_u64().unwrap()
+            > applied["prior"]["max_pages"].as_u64().unwrap()
+    );
+    let persisted: Vec<u8> =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("inspect")
+            .query_row(
+                "SELECT capacity_json FROM retention_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("persisted envelope");
+    assert_eq!(
+        format!("sha256:{:x}", Sha256::digest(&persisted)),
+        applied["current_sha256"].as_str().unwrap()
+    );
+
+    // Equal request: unchanged. Lower request: refused.
+    let again = success(readmit(&new_config, &[]));
+    assert_eq!(again["outcome"], "unchanged");
+    assert_eq!(again["applied"], false);
+    let shrink = failure(run(
+        nq,
+        &old_config,
+        &[
+            "admin",
+            "readmit-envelope",
+            "--byte-ceiling",
+            &OLD.to_string(),
+        ],
+    ));
+    assert!(shrink.contains("only grows"), "{shrink}");
+
+    // Configured open paths: the old config is refused, the new one accepted.
+    let refused = failure(run(
+        nq,
+        &old_config,
+        &["backup", root.join("old.db").to_str().unwrap()],
+    ));
+    assert!(
+        refused.contains("explicit re-admission required"),
+        "{refused}"
+    );
+    let doctor = success(run(nq, &new_config, &["doctor"]));
+    assert_eq!(doctor["database"], "healthy");
+    assert_eq!(doctor["capacity"]["preflight"], "admit");
+    assert_eq!(doctor["capacity"]["aggregate_bytes"], NEW);
+    let validated = success(run(nq, &new_config, &["admin", "validate", "--full"]));
+    assert_eq!(validated["validated"], "full");
+    let backup = success(run(
+        nq,
+        &new_config,
+        &["backup", root.join("new.db").to_str().unwrap()],
+    ));
+    assert_eq!(backup["verified"], true);
+}

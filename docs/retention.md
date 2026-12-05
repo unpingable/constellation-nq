@@ -41,8 +41,10 @@ that envelope without growing or shrinking it when free space changes.
 Configuration is matched against its recorded admission observation. Changing
 retention keys on an existing store does not resize it: differing policy is
 refused. Set overrides before `init` or before an explicitly supported schema
-upgrade establishes its first envelope. There is no general live resize
-command. A crash leaving initialized schema without a complete envelope is
+upgrade establishes its first envelope. There is no live resize; the only
+supported change to an established envelope is the offline, growth-only
+`nq admin readmit-envelope` described in
+[Raise the byte ceiling offline](#raise-the-byte-ceiling-offline). A crash leaving initialized schema without a complete envelope is
 refused; ordinary open does not guess a replacement policy.
 
 ## Initialize with the intended service limits
@@ -413,6 +415,32 @@ claims complete history.
 
 [Historical reads](HISTORICAL_READS.md#reading-across-a-declared-retention-gap) lists
 each surface.
+
+## Raise the byte ceiling offline
+
+`nq admin readmit-envelope --byte-ceiling BYTES [--dry-run]` replaces only the
+persisted `byte_ceiling`. Horizon, reserve, reserve origin, auxiliary
+allowance and the original admission observation are kept; every derived
+field (`aggregate_bytes`, `max_pages`, `main_bytes`, `wal_bytes`) is derived
+again from them. The command refuses, writing nothing, when:
+
+- the daemon's owner lock, a watcher instance lock, the capacity lock, or any
+  open SQLite connection (reader or writer) is held; it does not wait;
+- the persisted envelope disagrees with its own derivation;
+- the configuration does not already state the new policy: `[retention]
+  byte_ceiling` must equal `--byte-ceiling` and the other retention keys must
+  match the persisted policy;
+- the new envelope would not admit the current filesystem reserve, per-file
+  limit or existing files, exactly as an ordinary open checks them;
+- it would lower `max_pages` or the aggregate ceiling (growth only). An equal
+  request reports `unchanged`.
+
+On success it commits the canonical envelope in one transaction, truncates the
+WAL, and prints an `nq.capacity_readmission.v1` receipt with the prior and
+current envelopes, their SHA-256 digests, page and freelist counts, and the
+current observation used for the admission check. `--dry-run` prints the same
+receipt with `"applied": false`. The operator procedure is in
+[OPERATIONS.md, “Raise the store byte ceiling”](OPERATIONS.md#raise-the-store-byte-ceiling).
 
 ## Backup and explicit restore
 
