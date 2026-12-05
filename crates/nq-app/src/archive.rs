@@ -857,6 +857,7 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
         opened => opened.ok(),
     };
     let mut retention = None;
+    let mut proven_database = None;
     let source_openable = if let Some(store) = opened {
         // The source is admitted by its full open validation above. Its
         // history is proven once, on the frozen copy that is sealed: the
@@ -867,14 +868,14 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
         inject_staging_fault(StagingFault::CorruptStagedDatabase, &db);
         #[cfg(test)]
         inject_staging_fault(StagingFault::SemanticallyInvalidStagedDatabase, &db);
-        retention = Some(
-            Store::freeze_archive_copy(&db, |copy| {
-                validate_historical_semantics(copy)
-                    .context("validate copied database semantics before sealing")?;
-                retention_declaration(copy)
-            })
-            .context("freeze copied archive database before sealing")?,
-        );
+        let (declared, proven_sha256) = Store::freeze_archive_copy(&db, |copy| {
+            validate_historical_semantics(copy)
+                .context("validate copied database semantics before sealing")?;
+            retention_declaration(copy)
+        })
+        .context("freeze copied archive database before sealing")?;
+        retention = Some(declared);
+        proven_database = Some(proven_sha256);
         true
     } else {
         Store::backup_incompatible(&config.database_path, &db)?;
@@ -886,6 +887,8 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
     // holds the main file alone: a WAL with frames refuses instead.
     nq_store::capacity::retire_private_copy_sidecars(&db)
         .context("release the staged database copy's sidecars")?;
+    #[cfg(test)]
+    inject_staging_fault(StagingFault::StagedDatabaseWrittenAfterProof, &db);
 
     // The exact verifier binary and interpretation config.
     let binary = std::env::current_exe()?;
@@ -921,11 +924,18 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
     inject_staging_fault(StagingFault::UnmanifestedStagedEntry, &db);
     // Re-check the fully staged inventory, manifest digests and seal before
     // the archive can be sealed. An openable copy's store and history were
-    // proven above on these exact bytes, which nothing has written since;
-    // `archive-verify` repeats that proof independently. An incompatible
-    // copy is still checked to refuse the current store.
-    if source_openable {
-        check_archive_integrity(staging, Some(&seal))?;
+    // proven by the freeze; the manifested database must be exactly the bytes
+    // it proved, so a write after the proof refuses the seal. `archive-verify`
+    // repeats the whole proof independently. An incompatible copy is still
+    // checked to refuse the current store.
+    if let Some(proven) = proven_database {
+        let checked = check_archive_integrity(staging, Some(&seal))?;
+        if checked.database_digest != proven {
+            bail!(
+                "staged database changed after it was proven: manifested {}, proven {proven}",
+                checked.database_digest
+            );
+        }
     } else if !verify_archive(staging)?.integrity_verified {
         bail!("freshly staged archive failed its own integrity check");
     }
@@ -942,6 +952,7 @@ fn build_staging(config: &NqConfig, config_path: &Path, staging: &Path) -> Resul
 enum StagingFault {
     CorruptStagedDatabase,
     SemanticallyInvalidStagedDatabase,
+    StagedDatabaseWrittenAfterProof,
     UnmanifestedStagedEntry,
 }
 
@@ -959,6 +970,18 @@ fn inject_staging_fault(fault: StagingFault, db: &Path) {
     match fault {
         StagingFault::CorruptStagedDatabase => {
             fs::write(db, vec![0_u8; 4096]).expect("corrupt staged database");
+        }
+        StagingFault::StagedDatabaseWrittenAfterProof => {
+            // A structurally valid write in the copy's own rollback-journal
+            // mode, so no sidecar is left behind to refuse it first.
+            let connection = rusqlite::Connection::open(db).expect("open staged copy");
+            let version: i64 = connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read the staged copy");
+            connection
+                .execute_batch(&format!("PRAGMA user_version = {};", version + 1))
+                .expect("write the staged copy");
+            drop(connection);
         }
         StagingFault::SemanticallyInvalidStagedDatabase => {
             // Structurally valid, so only the copy's semantic pass refuses it.
@@ -4003,6 +4026,14 @@ mod tests {
         failed_archive_preserves_the_live_store(
             StagingFault::SemanticallyInvalidStagedDatabase,
             "validate copied database semantics before sealing: reopen typed status semantics",
+        );
+    }
+
+    #[test]
+    fn a_staged_copy_written_after_its_proof_leaves_no_archive_and_the_live_lock_effective() {
+        failed_archive_preserves_the_live_store(
+            StagingFault::StagedDatabaseWrittenAfterProof,
+            "staged database changed after it was proven",
         );
     }
 

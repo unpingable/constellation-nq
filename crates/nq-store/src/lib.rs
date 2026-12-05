@@ -2726,14 +2726,19 @@ impl Store {
     ///
     /// The copy is checkpointed out of WAL mode and fully validated first, so
     /// `validate` reads exactly the bytes that are then sealed; no history is
-    /// read from the copy before that full validation.
+    /// read from the copy before that full validation. Returns the digest of
+    /// the file as proven, taken while this connection still holds it, so the
+    /// caller can refuse to seal any other bytes.
     pub fn freeze_archive_copy<T, E: From<StoreError>>(
         path: &Path,
         validate: impl FnOnce(&Store) -> Result<T, E>,
-    ) -> Result<T, E> {
+    ) -> Result<(T, String), E> {
         let (copy, _) = Self::prepare_writable_with(path, Some(true), false, false)?;
         copy.prepare_archive_copy()?;
-        validate(&copy)
+        let result = validate(&copy)?;
+        let proven_sha256 = sha256_file(path)?;
+        drop(copy);
+        Ok((result, proven_sha256))
     }
 
     /// Checkpoint a writable backup copy and leave it in rollback-journal mode
