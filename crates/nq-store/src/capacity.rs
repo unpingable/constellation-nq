@@ -788,6 +788,63 @@ mod tests {
         (root, path, store)
     }
 
+    /// The backup destination spills over a bounded cache in rollback-journal
+    /// mode under the envelope's page ceiling, and its bytes equal a copy made
+    /// with spill disabled, even when every page is forced through a spill.
+    #[test]
+    fn backup_target_spills_over_bounded_cache_with_identical_bytes() {
+        let (root, _path, mut store) = tiny_store();
+        for index in 0..16 {
+            store.record_status(&status(index, 64 * 1024)).unwrap();
+        }
+        let copy = |name: &str, spill: bool| {
+            let destination = root.path().join(name);
+            let (_guard, envelope) =
+                admit_backup_from_connection(&store.connection, &destination).unwrap();
+            let mut target = Connection::open(&destination).unwrap();
+            if spill {
+                configure_backup_target(&target, &envelope).unwrap();
+                let pragma = |name: &str| -> i64 {
+                    target
+                        .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                        .unwrap()
+                };
+                assert_eq!(pragma("cache_size"), -BACKUP_TARGET_CACHE_KIB);
+                assert!(pragma("cache_spill") > 0, "spill enabled");
+                assert_eq!(
+                    u64::try_from(pragma("max_page_count")).unwrap(),
+                    envelope.max_pages
+                );
+                let mode: String = target
+                    .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "delete");
+                // Force every page through a spill before commit.
+                target.pragma_update(None, "cache_size", 1).unwrap();
+            } else {
+                target
+                    .pragma_update(None, "page_size", envelope.page_size)
+                    .unwrap();
+                configure(&target, &envelope).unwrap();
+            }
+            rusqlite::backup::Backup::new(&store.connection, &mut target)
+                .unwrap()
+                .run_to_completion(64, std::time::Duration::from_millis(0), None)
+                .unwrap();
+            drop(target);
+            assert!(!root.path().join(format!("{name}-journal")).exists());
+            std::fs::read(&destination).unwrap()
+        };
+        let spilled = copy("spilled.db", true);
+        let unspilled = copy("unspilled.db", false);
+        assert!(spilled.len() > 1024 * 1024);
+        assert!(spilled == unspilled, "spilled backup bytes differ");
+        let artifact = store
+            .backup_verified(root.path().join("verified.db"))
+            .unwrap();
+        assert_eq!(std::fs::read(artifact.path).unwrap(), unspilled);
+    }
+
     fn stored_status_ids(store: &crate::Store) -> Vec<String> {
         store
             .connection
@@ -1962,12 +2019,32 @@ pub(crate) fn admit_backup_destination(
     Ok((source_guard, destination_guard, envelope))
 }
 
+/// Page cache of a backup destination connection, in KiB.
+pub(crate) const BACKUP_TARGET_CACHE_KIB: i64 = 64 * 1024;
+
+/// Configure a fresh, private backup destination. [`configure`] disables
+/// cache spill so a live store's WAL transaction appends at most one frame per
+/// page; a destination is instead written in one rollback-journal transaction
+/// over an empty file, which journals no page and whose spilled pages land in
+/// the main file under the same page ceiling. Spill is therefore re-enabled
+/// over a bounded page cache, so the copy's memory no longer grows with the
+/// store it copies.
 pub(crate) fn configure_backup_target(
     connection: &Connection,
     envelope: &OperatingEnvelope,
 ) -> Result<(), StoreError> {
     connection.pragma_update(None, "page_size", envelope.page_size)?;
-    configure(connection, envelope)
+    configure(connection, envelope)?;
+    let journal_mode: String =
+        connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !journal_mode.eq_ignore_ascii_case("delete") {
+        return Err(envelope_fault(
+            "backup destination is not in rollback-journal mode",
+        ));
+    }
+    connection.pragma_update(None, "cache_size", -BACKUP_TARGET_CACHE_KIB)?;
+    connection.pragma_update(None, "cache_spill", "ON")?;
+    Ok(())
 }
 
 pub(crate) fn admit_backup_from_connection(
