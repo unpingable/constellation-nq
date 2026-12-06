@@ -2577,15 +2577,7 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "query_only", "ON")?;
         connection.execute_batch("BEGIN DEFERRED")?;
-        let store = Self {
-            connection,
-            path: Some(path.to_path_buf()),
-            schema_mode: StoreSchemaMode::Current,
-            predecessor_index: std::cell::OnceCell::new(),
-            validation: ValidationState::default(),
-            prepared_handle: std::sync::Arc::new(()),
-            capacity: None,
-        };
+        let store = Self::for_capacity_inspection(connection, path);
         store.validate_identity()?;
         store.validate_shape()?;
         let metadata_bytes: i64 = store.connection.query_row(
@@ -2598,6 +2590,18 @@ impl Store {
             ));
         }
         store.capacity_report()
+    }
+
+    fn for_capacity_inspection(connection: Connection, path: &Path) -> Self {
+        Self {
+            connection,
+            path: Some(path.to_path_buf()),
+            schema_mode: StoreSchemaMode::Current,
+            predecessor_index: std::cell::OnceCell::new(),
+            validation: ValidationState::default(),
+            prepared_handle: std::sync::Arc::new(()),
+            capacity: None,
+        }
     }
 
     /// Open a sealed archive database through SQLite's immutable URI mode.

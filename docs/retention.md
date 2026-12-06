@@ -496,22 +496,26 @@ allowance and the original admission observation are kept; every derived
 field (`aggregate_bytes`, `max_pages`, `main_bytes`, `wal_bytes`) is derived
 again from them. The command refuses, writing nothing, when:
 
-- the daemon's owner lock, a watcher instance lock, the capacity lock, or any
-  open SQLite connection (reader or writer) is held; it does not wait;
+- the daemon's owner lock, a watcher instance lock, the capacity lock, or
+  SQLite reader or writer locks prevent exclusive access. The command does
+  not wait;
+- the database's application identity or schema differs from the supported
+  store;
 - the persisted envelope disagrees with its own derivation;
 - the configuration does not already state the new policy: `[retention]
   byte_ceiling` must equal `--byte-ceiling` and the other retention keys must
   match the persisted policy;
 - the new envelope would not admit the current filesystem reserve, per-file
   limit or existing files, exactly as an ordinary open checks them;
-- it would lower `max_pages` or the aggregate ceiling (growth only). An equal
-  request reports `unchanged`.
+- it would lower `max_pages` or change the policy without increasing the
+  aggregate ceiling. A repeat with the same policy reports `unchanged`.
 
 On success it commits the canonical envelope in one transaction, truncates the
 WAL, and prints an `nq.capacity_readmission.v1` receipt with the prior and
 current envelopes, their SHA-256 digests, page and freelist counts, and the
-current observation used for the admission check. `--dry-run` prints the same
-receipt with `"applied": false`. The operator procedure is in
+current observation captured after admission preflight. `--dry-run` prints the
+same receipt with `"applied": false` and leaves database and WAL data unchanged.
+SQLite can create an empty WAL during inspection. The operator procedure is in
 [OPERATIONS.md, “Raise the store byte ceiling”](OPERATIONS.md#raise-the-store-byte-ceiling).
 
 ## Backup and explicit restore

@@ -1852,6 +1852,28 @@ mod tests {
     }
 
     #[test]
+    fn readmission_refuses_to_fix_an_automatic_ceiling_without_growth() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("nq.db");
+        let store = crate::Store::initialize_with_capacity(
+            &path,
+            DEFAULT_HORIZON_SECONDS,
+            None,
+            Some(0),
+            Some(0),
+        )
+        .unwrap();
+        let ceiling = store.capacity.as_ref().unwrap().aggregate_bytes;
+        drop(store);
+        let before = store_bytes(&path);
+
+        let error = readmit_byte_ceiling(&path, ceiling, &configured(ceiling), false)
+            .expect_err("changing an automatic ceiling to an equal fixed ceiling is not growth");
+        assert!(matches!(&error, StoreError::Invariant(message) if message.contains("only grows")));
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    #[test]
     fn readmission_refuses_configuration_that_does_not_state_the_new_policy() {
         let (_root, path) = closed_tiny_store();
         let before = store_bytes(&path);
@@ -1875,6 +1897,64 @@ mod tests {
                 "{error:?}"
             );
         }
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    #[test]
+    fn readmission_refuses_foreign_application_identity() {
+        let (_root, path) = closed_tiny_store();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        connection.pragma_update(None, "application_id", 0).unwrap();
+        drop(connection);
+        let before = store_bytes(&path);
+
+        let error = readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), false)
+            .expect_err("a foreign application ID must prevent capacity changes");
+        assert!(matches!(error, StoreError::ApplicationIdMismatch { .. }));
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    #[test]
+    fn readmission_refuses_drifted_schema() {
+        let (_root, path) = closed_tiny_store();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        connection
+            .execute_batch("CREATE TABLE unexpected_schema_object (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        drop(connection);
+        let before = store_bytes(&path);
+
+        let error = readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), false)
+            .expect_err("schema drift must prevent capacity changes");
+        assert!(matches!(error, StoreError::Integrity(_)), "{error:?}");
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    #[test]
+    fn readmission_dry_run_refuses_readers_in_rollback_journal_mode() {
+        let (_root, path) = closed_tiny_store();
+        let connection = Connection::open(&path).unwrap();
+        let mode: String = connection
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        drop(connection);
+        let reader = hold_reader(&path);
+        let before = store_bytes(&path);
+
+        let error = readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), true)
+            .expect_err("dry run must require exclusive access in rollback journal mode");
+        assert!(is_contention(&error), "{error:?}");
+        assert_eq!(store_bytes(&path), before);
+        drop(reader);
+        let receipt = readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), true).unwrap();
+        assert_eq!(receipt.outcome, "would_grow");
         assert_eq!(store_bytes(&path), before);
     }
 
@@ -2650,9 +2730,9 @@ pub struct CapacityReadmission {
     pub page_count: u64,
     /// Free pages within `page_count` when admitted.
     pub freelist_count: u64,
-    /// Current filesystem and file-limit observation the replacement envelope
-    /// was checked against. The envelope keeps its original admission
-    /// observation in `current.observed`.
+    /// Current filesystem and file-limit observation captured after preflight.
+    /// The envelope keeps its original admission observation in
+    /// `current.observed`.
     pub admission_check_observation: CapacityObservation,
     /// RFC 3339 time of the decision.
     pub readmitted_at: String,
@@ -2670,8 +2750,13 @@ pub struct CapacityReadmission {
 ///
 /// The store must be offline: the cooperating operation guard is taken
 /// without waiting and the database is read under SQLite's exclusive locking
-/// mode with no busy wait, so any other open connection (reader or writer, in
-/// any process) refuses the operation as contention. A dry run writes nothing.
+/// mode with no busy wait, so an active SQLite reader or writer refuses the
+/// operation as contention. A dry run neither commits nor checkpoints data.
+///
+/// # Errors
+///
+/// Refuses an unsupported or busy store, a changed non-ceiling policy,
+/// a ceiling that fails growth or resource admission, or a failed write.
 #[allow(clippy::too_many_lines)]
 pub fn readmit_byte_ceiling(
     path: &Path,
@@ -2694,14 +2779,15 @@ pub fn readmit_byte_ceiling(
             "store has a hot rollback journal; open it normally once before re-admission",
         ));
     }
-    let mut connection = exclusive_connection(path)?;
-    let bytes: Vec<u8> = connection
-        .query_row(
-            "SELECT capacity_json FROM retention_state WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(exclusive_contention)?;
+    let mut store = crate::Store::for_capacity_inspection(exclusive_connection(path)?, path);
+    store.validate_identity()?;
+    store.validate_shape()?;
+    let connection = &mut store.connection;
+    let bytes: Vec<u8> = connection.query_row(
+        "SELECT capacity_json FROM retention_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
     let prior_document = crate::CanonicalDocument::from_canonical_bytes(bytes.clone())?;
     let prior: OperatingEnvelope = serde_json::from_slice(&bytes).map_err(|error| {
         StoreError::Invariant(format!("persisted capacity envelope invalid: {error}"))
@@ -2749,17 +2835,19 @@ pub fn readmit_byte_ceiling(
         )));
     }
     let current = OperatingEnvelope::derive(policy, prior.observed.clone(), page_size, page_count)?;
-    if current.max_pages < prior.max_pages || current.aggregate_bytes < prior.aggregate_bytes {
+    let unchanged = current == prior;
+    if current.max_pages < prior.max_pages
+        || (!unchanged && current.aggregate_bytes <= prior.aggregate_bytes)
+    {
         return Err(StoreError::Invariant(format!(
-            "re-admission only grows the envelope: requested max_pages {} and aggregate {} \
-             are below persisted max_pages {} or aggregate {}",
-            current.max_pages, current.aggregate_bytes, prior.max_pages, prior.aggregate_bytes
+            "re-admission only grows the envelope: requested max_pages {} must not lower \
+             persisted max_pages {}, and requested aggregate {} must exceed persisted aggregate {}",
+            current.max_pages, prior.max_pages, current.aggregate_bytes, prior.aggregate_bytes
         )));
     }
     current.preflight(path)?;
     let admission_check_observation = observe(path)?;
     let current_document = crate::CanonicalDocument::from_serializable(&current)?;
-    let unchanged = current == prior;
     let mut receipt = CapacityReadmission {
         schema: CAPACITY_READMISSION_SCHEMA.to_owned(),
         database: path.to_path_buf(),
@@ -2777,8 +2865,8 @@ pub fn readmit_byte_ceiling(
     if unchanged || dry_run {
         return Ok(receipt);
     }
-    configure(&connection, &receipt.current)?;
-    checkpoint_before_write(&connection, path, &receipt.current)?;
+    configure(connection, &receipt.current)?;
+    checkpoint_before_write(connection, path, &receipt.current)?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
     let latest: Vec<u8> = transaction.query_row(
@@ -2794,16 +2882,14 @@ pub fn readmit_byte_ceiling(
         [current_document.as_bytes()],
     )?;
     transaction.commit()?;
-    checkpoint_before_write(&connection, path, &receipt.current)?;
-    drop(connection);
+    checkpoint_before_write(connection, path, &receipt.current)?;
+    drop(store);
     receipt.applied = true;
     "grown".clone_into(&mut receipt.outcome);
     Ok(receipt)
 }
 
 /// A read/write connection that has taken SQLite's exclusive database lock.
-/// Every other connection to a WAL database holds a shared lock once it has
-/// read, so any open reader or writer makes this refuse immediately.
 fn exclusive_connection(path: &Path) -> Result<Connection, StoreError> {
     let connection = Connection::open_with_flags(
         path,
@@ -2819,6 +2905,12 @@ fn exclusive_connection(path: &Path) -> Result<Connection, StoreError> {
     if !mode.eq_ignore_ascii_case("exclusive") {
         return Err(envelope_fault("SQLite refused exclusive locking mode"));
     }
+    // In rollback-journal mode a read alone may only take a shared lock.
+    // Take the exclusive lock without changing data. Exclusive locking mode
+    // retains it after rollback, through preflight and both checkpoints.
+    connection
+        .execute_batch("BEGIN EXCLUSIVE; ROLLBACK;")
+        .map_err(exclusive_contention)?;
     Ok(connection)
 }
 
