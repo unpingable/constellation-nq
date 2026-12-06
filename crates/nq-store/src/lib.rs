@@ -1981,6 +1981,8 @@ struct ValidationState {
     /// whose rowids SQLite then reuses; when the boundary differs, the
     /// frontiers are re-anchored before they scope any validation.
     observed_retention: Option<RetentionWitness>,
+    /// A clean FK audit carried through this handle's last qualified expiry.
+    expiry_fk_baseline: Option<retention::ExpiryReferenceBaseline>,
     /// The watermark this handle verified at open or recorded itself: the
     /// only certification its incremental paths and its expiry rely on.
     certified: std::cell::RefCell<Option<Box<ValidationWatermark>>>,
@@ -2005,6 +2007,7 @@ impl Default for ValidationState {
             prior_superseded: false,
             open_retention: None,
             observed_retention: None,
+            expiry_fk_baseline: None,
             certified: std::cell::RefCell::new(None),
             run_evaluations: std::cell::RefCell::new(None),
             run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -2898,6 +2901,7 @@ impl Store {
                 None => retention::witness(&self.connection)?,
             }),
             observed_retention: None,
+            expiry_fk_baseline: None,
             certified: std::cell::RefCell::new(certified),
             run_evaluations: std::cell::RefCell::new(None),
             run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -16730,6 +16734,146 @@ mod tests {
                 for id in &c.intake_ids { s.provider_intake_raw_bytes(id)?; }
                 Ok(())
             }))
+    }
+
+    #[test]
+    fn expiry_reuses_fk_baseline_only_on_the_proven_connection_state() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("fk-baseline.db");
+        let mut store = retention_window_fixture(&path, 12);
+        let expire = |store: &mut Store| {
+            store.expire_ordinary_before_promoting(
+                "2100-01-03T00:00:00Z",
+                "fixture-engine-rules",
+                Some(1),
+                |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                Some(|_: &Store, _: &ExpiryCandidates| Ok(())),
+            )
+        };
+        let first = expire(&mut store).unwrap();
+        assert!(first.candidates_remaining && first.deleted_rows > 0);
+        let audit_called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let called = audit_called.clone();
+        retention::EXPIRY_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "baseline_foreign_key_check",
+                Box::new(move |_| {
+                    called.set(true);
+                    Ok(())
+                }),
+            ));
+        });
+        let second = expire(&mut store).unwrap();
+        retention::EXPIRY_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        assert!(second.candidates_remaining && second.deleted_rows > 0);
+        assert_eq!(second.boundary.generation, first.boundary.generation + 1);
+        assert!(
+            !audit_called.get(),
+            "the adjacent expiry can reuse the clean FK baseline"
+        );
+
+        let mut other = Connection::open(&path).unwrap();
+        let tamper = other.transaction().unwrap();
+        let trigger: String = tamper.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='immutable_provider_intake_attempts_update'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        tamper
+            .execute_batch("DROP TRIGGER immutable_provider_intake_attempts_update")
+            .unwrap();
+        let changed = tamper
+            .execute(
+                "UPDATE provider_intake_attempts SET retired_identity_digest=?1
+             WHERE intake_sequence=(SELECT MIN(intake_sequence) FROM provider_intake_attempts
+                                    WHERE history_expired=1)",
+                [digest("tampered retired identity")],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        tamper.execute_batch(&trigger).unwrap();
+        tamper.commit().unwrap();
+        let error = Store::open_validating_fully(&path)
+            .err()
+            .expect("daily full validation re-proves the retired commitment");
+        assert!(matches!(error, StoreError::Integrity(message)
+            if message.contains("expired provider identity commitment") && message.contains("changed")));
+
+        other
+            .execute(
+                "INSERT INTO status_events
+                   (status_sequence,status_event_id,component_kind,component_id,state,code,detail_json,observed_at)
+                 SELECT MAX(status_sequence)+2,'corrupt-tail','daemon','fixture','healthy','observed',X'7B7D',?1
+                 FROM status_events",
+                [TIME],
+            )
+            .unwrap();
+        let error =
+            expire(&mut store).expect_err("a gap beyond the carried frontier refuses expiry");
+        assert!(matches!(error, StoreError::Integrity(message)
+            if message.contains("status_events has an undeclared retained coverage gap")));
+        assert_eq!(store.retention_boundary().unwrap(), second.boundary);
+
+        other
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+             INSERT INTO evaluation_watermarks VALUES('missing-evaluation','fixture-a',0,NULL)",
+            )
+            .unwrap();
+        let error = expire(&mut store).expect_err("an external orphan invalidates the baseline");
+        assert!(
+            matches!(error, StoreError::Integrity(message) if message.contains("foreign-key violations"))
+        );
+        assert_eq!(store.retention_boundary().unwrap(), second.boundary);
+        assert_eq!(sidecar(&path).retention, store.retention_witness().unwrap());
+    }
+
+    #[test]
+    fn expiry_retry_refuses_an_exact_retention_witness_change() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("witness.db");
+        let mut store = retention_window_fixture(&path, 12);
+        let before = store.retention_boundary().unwrap();
+        let published = sidecar(&path);
+        retention::EXPIRY_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "before_lookup_creation",
+                Box::new(|_| {
+                    retention::EXPIRY_TEST_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some((
+                            "before_scalar_retry",
+                            Box::new(|connection| {
+                                // Same connection and generation, same valid floor values,
+                                // and the exact persisted lineage floors now hash differently.
+                                connection.execute_batch(
+                            "UPDATE retention_state SET lineage_floors_json=CAST(' []' AS BLOB)",
+                        )?;
+                                Ok(())
+                            }),
+                        ));
+                    });
+                    Err(StoreError::Refused(Refusal::Contention(
+                        "retry fixture".into(),
+                    )))
+                }),
+            ));
+        });
+        let result = store.expire_ordinary_before_promoting(
+            "2100-01-01T00:00:00Z",
+            "fixture-engine-rules",
+            Some(3),
+            |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+            Some(|_: &Store, _: &ExpiryCandidates| Ok(())),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(StoreError::Refused(Refusal::HistoryChanged("after")))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(store.retention_boundary().unwrap(), before);
+        assert_eq!(sidecar(&path), published);
     }
 
     #[test]

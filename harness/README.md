@@ -48,3 +48,41 @@ Use a result matrix only if `environment.jsonl` ends with
 `type=complete`. Failed cases retain their private files and stderr;
 successful cases remove the copied database. Keep production files
 and configurations out of the benchmark.
+
+## Committing expiry CLI benchmark on gojira
+
+Run the shipped `nq admin expire-due` against the captured offline database
+and its adjacent validation watermark. The harness builds the exact local
+commit with its locked Rust dependencies from the local Cargo registry
+cache. It creates a private run directory under the given NVMe scratch root.
+If the capture's capacity envelope names another device, it uses the
+shipped restore workflow on a private copy before timing. Allow space for
+the build and up to five database copies.
+
+```bash
+harness/expiry-cycle-gojira.sh /path/to/offline/nq.db \
+  --scratch-root /path/to/nvme-scratch --commit <full-commit-sha> \
+  --at 2026-12-06T18:28:00Z \
+  --faketime /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+```
+
+Run the same command for the baseline and changed commit. The time override
+affects only the CLI process's wall clock. It keeps the real monotonic clock
+for phase timings and batch budgets. Without the override, the command is
+due according to the host clock. Use `--cycles N` with an overridden clock
+to exercise N separate CLI opens, one logical hour apart. A partial commit
+can still leave candidates due when the daemon next collects. Inspect
+`candidates_remaining` before calling any sample caught up. This workload
+excludes acquisition and the daemon's resident continuation loop.
+
+The default caps are 4G, 5G and 6G, with swap disabled and verified zero
+resident pages on each private DB inode before its first run. A global
+`type=complete` in `environment.jsonl` identifies an observed committing
+run at each requested limit. Each `*.phases.jsonl` records inclusive elapsed
+times and I/O sampled from `/proc/PID/io` when stderr reports phase
+boundaries. Short or adjacent phases can race those samples. Samples after
+the process has exited are unavailable. Use the final Linux process block
+input count for total reads and the phase samples to locate large reads.
+The process row also contains cgroup memory event deltas
+and file refaults. Aborted or refused commands leave their private evidence
+without a complete receipt.
