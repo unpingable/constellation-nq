@@ -25306,9 +25306,8 @@ sys.stdout.write("\n")
         );
     }
 
-    /// Successor acquisitions inside the committed quantum (each defers its
-    /// expiry), so the next due expiry has an aged ordinary prefix beyond the
-    /// retained newest successor.
+    /// Seed successors without another scheduled expiry so the next explicit
+    /// expiry has an aged prefix beyond the retained newest successor.
     fn add_ordinary_successors(
         config: &NqConfig,
         watcher: &WatcherConfig,
@@ -25317,6 +25316,9 @@ sys.stdout.write("\n")
     ) {
         let mut engine = reopen_with_test_identity(config).expect("fresh engine");
         for index in 0..count {
+            // Keep fixture setup inside the quantum even when a capped test
+            // run spends more than a minute creating the full history.
+            engine.last_expiry_attempt = Some(std::time::Instant::now());
             engine
                 .diagnostic_acquire_successor_local(watcher, &format!("{label}-extra-{index}"))
                 .expect("successor inside the quantum");
