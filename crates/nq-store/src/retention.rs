@@ -826,6 +826,10 @@ fn plan_expiry(
     })
 }
 
+// Keep the bounded deletion plan outermost. SQLite can otherwise scan every
+// live intake link to discover the few links touched by this batch.
+const EXPIRY_LINKS_SQL: &str = "INSERT INTO expiry_links SELECT l.intake_id,l.run_id,r.submission_id,a.report_id,a.semantic_digest FROM expiry_dead_runs e CROSS JOIN local_watcher_provider_intakes l ON l.run_id=e.run_id LEFT JOIN raw_submissions r ON r.run_id=l.run_id LEFT JOIN admitted_reports a ON a.submission_id=r.submission_id";
+
 const INDEXED_EXPIRY_PRUNE_SQL: &str = "DELETE FROM expiry_runs AS x WHERE
             EXISTS(SELECT 1 FROM evaluation_runs e INDEXED BY expiry_evaluation_runs_trigger_lookup WHERE e.trigger_run_id=x.run_id AND e.evaluation_sequence>?1)
             OR EXISTS(SELECT 1 FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id=x.run_id AND a.report_sequence>?2)
@@ -1705,7 +1709,8 @@ impl Store {
             (&a.detector_id, &a.detector_version).cmp(&(&b.detector_id, &b.detector_version))
         });
         let document = CanonicalDocument::from_serializable(&floors)?;
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);DELETE FROM expiry_links;INSERT INTO expiry_links SELECT l.intake_id,l.run_id,r.submission_id,a.report_id,a.semantic_digest FROM local_watcher_provider_intakes l JOIN expiry_dead_runs e ON e.run_id=l.run_id LEFT JOIN raw_submissions r ON r.run_id=l.run_id LEFT JOIN admitted_reports a ON a.submission_id=r.submission_id;")?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);DELETE FROM expiry_links;")?;
+        tx.execute(EXPIRY_LINKS_SQL, [])?;
         // Evaluations whose full row this expiry deletes or compacts: a
         // certified evaluation head among them cannot be carried forward.
         let affected_sequences: std::collections::BTreeSet<i64> = tx
@@ -2327,6 +2332,58 @@ mod planning_tests {
         }
         c.execute_batch("ROLLBACK").unwrap();
         store.validate().unwrap();
+    }
+
+    #[test]
+    fn expiry_links_visit_only_candidate_runs() {
+        use rusqlite::StatementStatus;
+
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE local_watcher_provider_intakes(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL UNIQUE);
+             CREATE TABLE raw_submissions(submission_id TEXT PRIMARY KEY,run_id TEXT NOT NULL UNIQUE);
+             CREATE TABLE admitted_reports(report_id TEXT PRIMARY KEY,submission_id TEXT UNIQUE,semantic_digest TEXT);
+             CREATE TEMP TABLE expiry_dead_runs(run_id TEXT PRIMARY KEY,anchor INTEGER NOT NULL);
+             CREATE TEMP TABLE expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);
+             WITH RECURSIVE tail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM tail WHERE n<4096)
+             INSERT INTO local_watcher_provider_intakes SELECT 'intake-'||n, 'run-'||n FROM tail;
+             INSERT INTO expiry_dead_runs VALUES('run-17',0),('run-24',1),('no-intake',0);
+             INSERT INTO raw_submissions VALUES('s','run-17');
+             INSERT INTO admitted_reports VALUES('r','s','digest');"
+        ).unwrap();
+
+        let mut insert = connection.prepare(EXPIRY_LINKS_SQL).unwrap();
+        assert_eq!(insert.execute([]).unwrap(), 2);
+        let rows = connection
+            .prepare("SELECT intake_id,run_id,submission_id,report_id,semantic_digest FROM expiry_links ORDER BY intake_id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "intake-17".into(),
+                    "run-17".into(),
+                    Some("s".into()),
+                    Some("r".into()),
+                    Some("digest".into()),
+                ),
+                ("intake-24".into(), "run-24".into(), None, None, None),
+            ]
+        );
+        let scans = insert.get_status(StatementStatus::FullscanStep);
+        assert!(scans <= 3, "walk the three planned runs, observed {scans} full-scan steps");
     }
 
     #[test]
