@@ -107,6 +107,8 @@ struct NotificationIdentity {
     created_at: String,
     event_count: usize,
     delivery_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement: Option<nq_store::NotificationDisposition>,
     events: Vec<NotificationEventIdentity>,
 }
 
@@ -467,7 +469,8 @@ fn scan_notifications(store: &Store) -> Result<(Vec<NotificationIdentity>, Vec<R
             }
             let events = all_notification_events(store, &intent.notification_id)?;
             let state = notification_state(&events)?;
-            if matches!(state, "pending" | "unknown") {
+            let settlement = store.notification_settlement(&intent.notification_id)?;
+            if settlement.is_none() && matches!(state, "pending" | "unknown") {
                 refusals.push(RolloverRefusal {
                     kind: "notification",
                     identity: intent.notification_id.clone(),
@@ -488,6 +491,7 @@ fn scan_notifications(store: &Store) -> Result<(Vec<NotificationIdentity>, Vec<R
                 created_at: intent.created_at,
                 event_count: events.len(),
                 delivery_state: state,
+                settlement,
                 events: events
                     .into_iter()
                     .map(|event| NotificationEventIdentity {
@@ -976,6 +980,345 @@ mod tests {
         assert!(!report.eligible);
         assert!(report.refusals.iter().any(|r| r.state == "pending"));
         assert!(report.refusals.iter().any(|r| r.state == "unknown"));
+    }
+
+    async fn settle_fixture(
+        root: &Path,
+        command: &[&str],
+        receipt: &str,
+        reason: &str,
+        dry_run: bool,
+    ) -> Result<Value> {
+        use clap::Parser;
+
+        let config = root.join("settlement.toml");
+        fs::write(
+            &config,
+            format!(
+                "schema = \"nq.config.v1\"\ndatabase_path = \"{}\"\nsocket_path = \"{}\"\n\
+                 admissions_dir = \"{}\"\nhelper_runtime_dir = \"{}\"\n",
+                root.join("nq.db").display(),
+                root.join("nqd.sock").display(),
+                root.join("admissions").display(),
+                root.join("helpers").display(),
+            ),
+        )?;
+        let receipt = root.join(receipt);
+        let mut args = vec!["nq", "--config", config.to_str().unwrap(), "admin"];
+        args.extend_from_slice(command);
+        args.extend([
+            "--receipt",
+            receipt.to_str().unwrap(),
+            "--reason",
+            reason,
+            "--actor",
+            "test-operator",
+            "--occurred-at",
+            AT,
+            "--evidence-reference",
+            "fixture://reconciliation",
+        ]);
+        if dry_run {
+            args.push("--dry-run");
+        }
+        crate::cli::run(crate::cli::Nq::try_parse_from(args)?).await?;
+        Ok(serde_json::from_slice(&fs::read(receipt)?)?)
+    }
+
+    #[tokio::test]
+    async fn settlement_pending_notification_clears_rollover_without_a_failure() {
+        let (root, mut store) = store();
+        notification(&mut store, "pending");
+        assert!(
+            !inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into())
+                .unwrap()
+                .permits_activation()
+        );
+        drop(store);
+
+        let args = [
+            "settle-notification",
+            "--notification-id",
+            "pending",
+            "--disposition",
+            "never-dispatched",
+        ];
+        let preview = settle_fixture(root.path(), &args, "dry.json", "stale", true)
+            .await
+            .unwrap();
+        assert_eq!(preview["would_append"][0]["outcome"], "refused");
+        assert!(preview["rows_appended"].as_array().unwrap().is_empty());
+        let report = settle_fixture(root.path(), &args, "apply.json", "stale", false)
+            .await
+            .unwrap();
+        assert_eq!(report["rows_appended"], preview["would_append"]);
+        assert_eq!(report["before_digest"], preview["before_digest"]);
+        assert_eq!(report["after_digest"], preview["after_digest"]);
+
+        let store = Store::open(root.path().join("nq.db")).unwrap();
+        store.checkpoint_wal().unwrap();
+        assert!(
+            inspect_rollover(&root.path().join("nq.db"), AT)
+                .unwrap()
+                .permits_activation()
+        );
+        let status =
+            serde_json::to_value(nq_core::engine::status_snapshot_v3(&store).unwrap()).unwrap();
+        let outbox = status["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|component| component["id"] == "outbox")
+            .unwrap();
+        assert_eq!(outbox["code"], "delivery_custody_current");
+        let status = store
+            .notification_delivery_status(Some("pending"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(status.delivery_state, "refused");
+    }
+
+    #[tokio::test]
+    async fn settlement_claimed_notifications_are_distinct_from_observed_outcomes() {
+        let (root, mut store) = store();
+        let cases = [
+            ("delivered", "verified-delivered", "verified_delivered"),
+            ("failed", "verified-failed", "verified_failed"),
+            ("ambiguous", "ambiguous-dispatch", "ambiguous_dispatch"),
+            (
+                "missing",
+                "indeterminate-evidence-absent",
+                "indeterminate_evidence_absent",
+            ),
+            ("obsolete", "superseded", "superseded"),
+        ];
+        for id in cases.iter().map(|case| case.0).chain(["ordinary-unknown"]) {
+            notification(&mut store, id);
+            store
+                .append_notification_delivery_event(&NotificationDeliveryEventInput {
+                    notification_id: id.into(),
+                    event_number: 1,
+                    occurred_at: "2026-09-14T11:01:00Z".into(),
+                    outcome: "claimed".into(),
+                    detail: document(json!({"transport":"fixture"})),
+                })
+                .unwrap();
+        }
+        store
+            .append_notification_delivery_event(&NotificationDeliveryEventInput {
+                notification_id: "ordinary-unknown".into(),
+                event_number: 2,
+                occurred_at: "2026-09-14T11:02:00Z".into(),
+                outcome: "unknown".into(),
+                detail: document(json!({"reason":"timeout"})),
+            })
+            .unwrap();
+        assert_eq!(
+            inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into())
+                .unwrap()
+                .refusals
+                .len(),
+            6
+        );
+        drop(store);
+
+        for (id, variant, _) in cases {
+            let args = [
+                "settle-notification",
+                "--notification-id",
+                id,
+                "--disposition",
+                variant,
+            ];
+            settle_fixture(
+                root.path(),
+                &args,
+                &format!("{id}.json"),
+                "reconciled",
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let args = [
+            "settle-notification",
+            "--notification-id",
+            "ordinary-unknown",
+            "--disposition",
+            "superseded",
+        ];
+        assert!(
+            settle_fixture(root.path(), &args, "unknown.json", "reconciled", false)
+                .await
+                .is_err()
+        );
+        let store = Store::open(root.path().join("nq.db")).unwrap();
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert_eq!(report.refusals.len(), 1);
+        assert_eq!(report.refusals[0].identity, "ordinary-unknown");
+        let summary = serde_json::to_value(
+            store
+                .notification_delivery_summary(parse_time(AT, "at").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let route = &summary["routes"]["route-fixture"];
+        assert_eq!(route["accepted"], 0);
+        assert_eq!(route["unresolved"].as_array().unwrap().len(), 1);
+        let config =
+            nq_core::config::NqConfig::load(root.path().join("settlement.toml").as_path()).unwrap();
+        for (id, _, disposition) in cases {
+            assert_eq!(
+                crate::notification::inspect(&config, Some(id)).unwrap()[0]["settlement"],
+                disposition
+            );
+            assert_eq!(route["settlements"][disposition], 1);
+            let status = store
+                .notification_delivery_status(Some(id))
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(status.delivery_state, "unknown");
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_saved_check_is_exact_idempotent_and_atomic() {
+        let (root, mut store) = store();
+        install_definition(&mut store);
+        claim(&mut store, "check-a");
+        claim(&mut store, "check-b");
+        assert!(
+            !inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into())
+                .unwrap()
+                .permits_activation()
+        );
+        drop(store);
+        let args = [
+            "settle-saved-check-claim",
+            "--evaluation-id",
+            "check-a",
+            "--evaluation-id",
+            "missing",
+        ];
+        assert!(
+            settle_fixture(root.path(), &args, "missing.json", "retired", false)
+                .await
+                .is_err()
+        );
+        let store = Store::open_read_only(root.path().join("nq.db")).unwrap();
+        assert_eq!(
+            store
+                .saved_check_evaluation_by_id("check-a")
+                .unwrap()
+                .unwrap()
+                .outcome,
+            "claimed"
+        );
+        drop(store);
+
+        let args = [
+            "settle-saved-check-claim",
+            "--evaluation-id",
+            "check-a",
+            "--evaluation-id",
+            "check-b",
+        ];
+        let report = settle_fixture(root.path(), &args, "apply.json", "retired", false)
+            .await
+            .unwrap();
+        assert_eq!(report["rows_appended"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            report["rows_appended"][0]["detail"]["binding"],
+            json!({"fixture":true})
+        );
+        let replay = settle_fixture(root.path(), &args, "replay.json", "retired", false)
+            .await
+            .unwrap();
+        assert_eq!(replay["rows_appended"], json!([]));
+        assert_eq!(replay["already_settled"], report["rows_appended"]);
+        assert_eq!(replay["before_digest"], report["after_digest"]);
+        assert_eq!(replay["after_digest"], report["after_digest"]);
+        assert!(
+            settle_fixture(root.path(), &args, "conflict.json", "changed", false)
+                .await
+                .is_err()
+        );
+        let store = Store::open(root.path().join("nq.db")).unwrap();
+        store.checkpoint_wal().unwrap();
+        let inspection = inspect_rollover(&root.path().join("nq.db"), AT).unwrap();
+        assert!(inspection.permits_activation());
+        assert!(
+            inspection
+                .evaluations
+                .iter()
+                .all(|row| row.outcome == "refused")
+        );
+        drop(store);
+        let mut store = Store::open(root.path().join("nq.db")).unwrap();
+        store
+            .fence_rollover(
+                "fixture-successor",
+                nq_protocol::sha256_bytes(b"fixture").as_str(),
+            )
+            .unwrap();
+        drop(store);
+        let refusal = settle_fixture(root.path(), &args, "after-fence.json", "retired", false)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.to_string().contains("fenced for rollover"),
+            "{refusal:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn settlement_refuses_while_database_owner_is_live() {
+        let (root, mut store) = store();
+        notification(&mut store, "pending");
+        drop(store);
+        let owner = crate::ownership::acquire(&root.path().join("nq.db"), "fixture").unwrap();
+        let args = [
+            "settle-notification",
+            "--notification-id",
+            "pending",
+            "--disposition",
+            "never-dispatched",
+        ];
+        let error = settle_fixture(root.path(), &args, "busy.json", "retired", false)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot acquire exclusive database ownership"),
+            "{error:#}"
+        );
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(root.path().join("busy.json")).unwrap()).unwrap();
+        assert_eq!(receipt["result"], "refused");
+        assert_eq!(receipt["rows_appended"], json!([]));
+        assert!(receipt["before_digest"].is_null() && receipt["after_digest"].is_null());
+        drop(owner);
+        let writer = crate::ownership::custody_writer(&root.path().join("nq.db")).unwrap();
+        let error = settle_fixture(root.path(), &args, "dispatch.json", "retired", false)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot acquire exclusive custody lock"),
+            "{error:#}"
+        );
+        drop(writer);
+        let store = Store::open_read_only(root.path().join("nq.db")).unwrap();
+        assert!(
+            store
+                .notification_delivery_events_bounded("pending", 2, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

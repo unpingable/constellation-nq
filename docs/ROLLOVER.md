@@ -48,7 +48,23 @@ backup pathname and digest, and
 the backup and command result. This upgrades the selected source; it does not
 activate a successor or convert an existing sealed archive.
 
-## 3. Create, verify, and inspect the archive
+## 3. Settle stranded custody before sealing
+
+Use the settlement commands only on the stopped, unfenced source. Take a
+quiesced snapshot or a regular `admin archive` and inspect it to identify
+exact IDs. Reconcile those IDs with the evidence before applying any
+settlement. [Notification settlement](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover)
+and [saved-check settlement](SAVED_CHECKS.md#settle-an-abandoned-claim)
+describe the permitted dispositions and arguments.
+
+Run each batch first with `--dry-run`. Review the proposed rows, apply using
+a new receipt path, and retain both receipts. If the command was interrupted,
+repeat the exact inputs with a fresh receipt path to reconcile what committed.
+Both commands append existing ledger event rows. They make no SQLite schema
+change and grant no delivery, evaluation or successor authority. Create and
+verify a fresh archive after settlement and check its eligibility.
+
+## 4. Create, verify, and inspect the archive
 
 ```sh
 "$NQ" --config "$SOURCE_CONFIG" --json admin archive \
@@ -69,8 +85,11 @@ verification.
 The scanner validates every definition and exact identity, saved-check terminal
 outcome, notification terminal state, local-successor acquisition phase, and
 maintenance declaration. `current_maintenance` is evaluated at `INSPECTED_AT`.
-Pending, claimed-only, missing, malformed, contradictory, or unknown retained
-state refuses eligibility. Preserve this JSON as the transfer inventory.
+Unsettled pending or claimed-only records and ordinary terminal `unknown`
+outcomes refuse eligibility. Valid administrative notification settlement
+detail and saved-check refusals close the corresponding custody. Missing,
+malformed or contradictory history still refuses. Preserve this JSON as the
+transfer inventory.
 
 Each `local_successor_acquisitions` entry carries a `state`. `completed` is the
 exact two-phase fence. `completed_unrecorded` is a fence whose artifact
@@ -137,7 +156,7 @@ input to verifying a successor index. Successor admission still
 requires an exact match for the complete predecessor set and a durable
 activation boundary. The command installs no index and grants no authority.
 
-## 4. Prepare the inactive successor
+## 5. Prepare the inactive successor
 
 Create a new configuration whose `database_path` names an absent database and
 whose socket, admissions, helper-runtime and route paths are new. Initialize
@@ -186,7 +205,7 @@ declaration or window renewal.
 An empty successor notification list is expected: delivery custody remains in
 the archive. Do not copy notification rows or saved-check results by hand.
 
-## 5. Retain evidence; decide activation separately
+## 6. Retain evidence; decide activation separately
 
 Retain the upgrade result and backup, archive creation and verification,
 rollover inspection, definition mapping, maintenance receipts, successor

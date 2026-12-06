@@ -36,6 +36,11 @@ mod current_evidence;
 pub use current_evidence::PreparedCurrentEvidenceSnapshot;
 mod history_scope;
 mod retention;
+mod settlement;
+pub use settlement::{
+    NotificationDisposition, SettlementProvenance, SettlementReceipt, SettlementRequest,
+    SettlementTargets,
+};
 mod replay_index;
 pub use replay_index::{ReplayActivation, ReplayIndexBuilder, ReplayProjectionCommitment, RolloverFence, REPLAY_PROJECTION_SCHEMA, index_path as replay_index_path};
 pub use retention::{
@@ -3252,6 +3257,7 @@ impl Store {
         retention::validate_boundary_scoped(&self.connection, scope)?;
         retention::validate_cited_report_sequences(&self.connection, scope)?;
         validate_stored_digests(&self.connection, scope)?;
+        settlement::for_notification_settlements(&self.connection, scope, |_, _| {})?;
         validate_upgrade_receipts(&self.connection)?;
         validate_all_admission_context_digests(&self.connection)?;
         validate_local_provider_admissions(&self.connection)?;
@@ -6365,6 +6371,9 @@ pub struct NotificationRouteDeliverySummary {
     pub failed: u64,
     pub unknown: u64,
     pub accepted: u64,
+    /// Administrative dispositions, also included in their retained event counts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub settlements: BTreeMap<NotificationDisposition, u64>,
     pub newest_accepted_at: Option<String>,
     /// For each condition (the route, plus the v2 condition when present)
     /// whose newest terminal outcome is a failure, that failure, oldest
@@ -8814,6 +8823,7 @@ impl Store {
         &mut self,
         event: &NotificationDeliveryEventInput,
     ) -> Result<(), StoreError> {
+        settlement::refuse_reserved_detail(&event.detail, true)?;
         let transaction = self.immediate_transaction()?;
         transaction.execute("INSERT INTO notification_delivery_events (notification_id, event_number, occurred_at, outcome, detail_json) VALUES (?1, ?2, ?3, ?4, ?5)", params![event.notification_id, event.event_number, event.occurred_at, event.outcome, event.detail.as_bytes()])?;
         transaction.commit()?;
@@ -8904,6 +8914,19 @@ impl Store {
         if !has_custody {
             return Ok(summary);
         }
+        settlement::for_notification_settlements(
+            &self.connection,
+            Scope::FULL,
+            |route, disposition| {
+                *summary
+                    .routes
+                    .entry(route)
+                    .or_default()
+                    .settlements
+                    .entry(disposition)
+                    .or_default() += 1;
+            },
+        )?;
         let mut statement = self.connection.prepare(
             "SELECT route_reference, event_count, delivery_state, COUNT(*) FROM public_notification_delivery_status_v1 GROUP BY route_reference, event_count, delivery_state",
         )?;
@@ -8938,9 +8961,10 @@ impl Store {
                 CASE WHEN json_extract(CAST(i.intent_json AS TEXT), '$.schema') = 'nq.notification_delivery_intent.v2' \
                   THEN json_extract(CAST(i.intent_json AS TEXT), '$.condition.site') || ':' || json_extract(CAST(i.intent_json AS TEXT), '$.condition.component') || ':' || json_extract(CAST(i.intent_json AS TEXT), '$.condition.rule') || COALESCE(':' || json_extract(CAST(i.intent_json AS TEXT), '$.condition.target_class'), '') END \
              FROM notification_delivery_events AS e JOIN notification_delivery_intents AS i ON i.notification_id = e.notification_id \
-             WHERE e.outcome IN ('failed', 'unknown', 'accepted') \
+             WHERE COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.schema'), '') <> 'nq.notification_settlement.v1' \
+               AND (e.outcome IN ('failed', 'unknown', 'accepted') \
                 OR (e.outcome = 'refused' AND COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.reason'), '') NOT IN ('network_dispatch_not_explicitly_enabled', 'saved_check_attention_event_not_current', 'saved_check_attention_event_time_invalid')) \
-                OR (e.outcome = 'claimed' AND NOT EXISTS (SELECT 1 FROM notification_delivery_events AS t WHERE t.notification_id = e.notification_id AND t.event_number > e.event_number)) \
+                OR (e.outcome = 'claimed' AND NOT EXISTS (SELECT 1 FROM notification_delivery_events AS t WHERE t.notification_id = e.notification_id AND t.event_number > e.event_number))) \
              ORDER BY e.occurred_at, e.rowid",
         )?;
         let rows = statement.query_map([], |row| {
@@ -9171,6 +9195,7 @@ impl Store {
         &mut self,
         input: &SavedCheckEventInput,
     ) -> Result<(), StoreError> {
+        settlement::refuse_reserved_detail(&input.detail, false)?;
         if !matches!(input.outcome.as_str(), "refused" | "passed" | "failed") {
             return Err(StoreError::Invariant(
                 "saved check event outcome is unsupported".into(),

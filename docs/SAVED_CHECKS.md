@@ -100,6 +100,28 @@ a 2-second SQLite progress deadline and bounded lock waits. These are not a hard
 wall-clock guarantee for a stalled filesystem; use bounded process supervision
 where a whole-command deadline is necessary.
 
+## Settle an abandoned claim
+
+With all writers stopped and before any rollover fence, an operator can
+close a claim with no terminal result when its subject or schedule has
+been retired. Reconcile the selected claim IDs first.
+
+```sh
+nq --config "$SOURCE_CONFIG" admin settle-saved-check-claim \
+  --evaluation-id "$EVALUATION_ID" --actor "$OPERATOR" \
+  --occurred-at "$SETTLED_AT" --reason "$REASON" \
+  --evidence-reference "$RETIREMENT_RECORD" --dry-run --receipt "$PREVIEW"
+```
+
+The command appends a `refused` event with reason
+`claim_abandoned_operator_settled` and the original claim's exact binding.
+The result remains unestablished. No source is opened and no check is
+evaluated. Remove `--dry-run` and supply a fresh receipt path after
+reviewing the preview. Repeat `--evaluation-id` for an atomic batch.
+Optional `--evidence-digest sha256:<hex>` pins the evidence reference.
+Use the same actor, reason, evidence and time for an idempotent replay.
+A conflicting terminal event refuses the batch.
+
 ## Project a retained result into a caller condition
 
 This command and the extended local example are qualified at source

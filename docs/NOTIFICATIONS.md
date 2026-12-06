@@ -220,9 +220,9 @@ interrupted), `refused`, `failed`, `unknown` and `accepted` records, the time
 of the newest acceptance, and the unresolved failures. A failure is
 unresolved when it is the newest terminal outcome of its condition: the
 route, plus for a PagerDuty record its `site:component:rule[:target_class]`.
-A failure here is `failed`, `unknown`, a stale claim, or any refusal except
-three, so a missing or malformed routing key and `response_class_not_page`
-count. The exceptions are the
+A failure here is an unsettled `failed`, `unknown`, stale claim, or refusal,
+with three other refusal exceptions. A missing or malformed routing key and
+`response_class_not_page` count. The other exceptions are the
 deliberate `network_dispatch_not_explicitly_enabled` and the saved-check
 refusals `saved_check_attention_event_not_current` and
 `saved_check_attention_event_time_invalid`. Those two refuse an owner decision
@@ -232,7 +232,10 @@ count and in `inspect`. An acceptance on another route or for another
 condition does not resolve a failure. Each listed failure shows its id,
 condition, outcome, time and only the closed fields `reason`, `http_status`
 and `retry_class`. At most ten are listed per route, newest first; the count
-is exact.
+is exact. Administrative dispositions are shown under the route's optional
+`settlements` object and also remain in the `refused` or `unknown` event
+counts. Settlement neither creates an acceptance nor clears an unrelated
+unresolved failure for the same condition.
 
 A claim without an outcome is in flight for 120 seconds: the longest route
 timeout (60 s) plus a margin. After that no send can still be running, so the
@@ -400,7 +403,7 @@ condition happens at the same moment, both can proceed; serialize manual
 recovery for a condition.
 
 It accepts `failed`, `unknown`, `refused` and `pending` records that are the
-newest for their condition.
+newest for their condition and have no administrative settlement.
 
 The newest-only rule matters because PagerDuty matches a dedup key only
 against an open alert. Resending an older trigger after a later resolve was
@@ -426,8 +429,56 @@ sent again by NQ. Under the newest-only rule, an `unknown` (or `pending`)
 PagerDuty record is safe to resubmit: if the first request did reach
 PagerDuty, the second carries the same dedup key and updates the same alert.
 
-Rollover refuses while any `pending` or `unknown` record exists, and
-resubmission leaves the original record as it is. Timeouts make `unknown` a
-normal PagerDuty outcome, so a single one blocks rollover for the life of that
-store. The current contract has no way to mark such a record superseded; that
-is a known follow-up.
+## Settle stranded notification custody before rollover
+
+Use `nq admin settle-notification` with all store writers stopped and before
+creating a rollover fence. The command takes the daemon ownership lock,
+excludes settlement-aware dispatch and saved-check evaluation between their
+claim and outcome, and uses a guarded write transaction. Reconcile with retained provider or destination
+evidence first. A closed incident does not establish delivery, and a durable
+claim by itself does not establish that a request left the sender.
+
+| CLI disposition | Required retained state | Meaning |
+|---|---|---|
+| `never-dispatched` | Pending, no claim | The retained notification was never sent. |
+| `verified-delivered` | Claim only | The operator cites affirmative delivery evidence. |
+| `verified-failed` | Claim only | The operator cites evidence of failure. |
+| `ambiguous-dispatch` | Claim only | Evidence shows dispatch, with an uncertain result. |
+| `indeterminate-evidence-absent` | Claim only | The operator cites the exhausted evidence search. |
+| `superseded` | Pending or claim only | The operator cites why the notification is obsolete. |
+
+```sh
+nq --config "$SOURCE_CONFIG" admin settle-notification \
+  --notification-id "$ID" --disposition indeterminate-evidence-absent \
+  --actor "$OPERATOR" --occurred-at "$SETTLED_AT" \
+  --reason "$REASON" --evidence-reference "$EVIDENCE_REFERENCE" \
+  --dry-run --receipt "$PREVIEW"
+```
+
+Review the preview. Use identical inputs without `--dry-run` and a fresh
+`--receipt` path to apply. Repeat `--notification-id` for an atomic batch
+with the same disposition and provenance. `--evidence-digest sha256:<hex>`
+can pin the referenced evidence. The command prints and writes a JSON receipt
+with exact rows, prior settlements and before/after digests over the selected
+history. On dry-run the after digest is projected. A refused operation with a
+writable receipt path records the refusal and leaves unproven digests null.
+If the commit result is unconfirmed, replay the exact inputs with a fresh
+receipt path. An exact retry appends nothing. A changed settlement for a
+closed record refuses the whole batch.
+
+Pending settlement appends a first `refused` event. Claim-only settlement
+appends a terminal `unknown` event with versioned administrative detail
+bound to the immutable intent and the exact claim. `notification inspect`
+and `rollover-inspect` expose the disposition separately from that event
+outcome. A verified-delivered disposition records the cited operator
+finding. The dispatcher-observed `accepted` count remains independent.
+Settlement performs no delivery, and the settled intent is ineligible for
+resubmission.
+
+A valid settlement closes custody for retention and rollover. Pending and
+claimed-only records without settlement still block rollover. A previously
+recorded ordinary terminal `unknown`, including a timeout, also still
+blocks rollover. This command takes only records with no prior outcome.
+Older binaries read the event carriers and continue to treat `unknown`
+as unresolved. Use the settlement-aware binary for inspection, archive
+verification, and rollover.

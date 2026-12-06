@@ -16,29 +16,10 @@ pub(crate) type DatabaseOwnership = Flock<File>;
 /// Acquire the nonblocking database owner lock used by `nqd` and explicit
 /// schema maintenance.
 pub(crate) fn acquire(database: &Path, operation: &str) -> Result<DatabaseOwnership> {
-    let path = lock_path(database)?;
-    let parent = path
-        .parent()
-        .context("database owner lock must have a parent directory")?;
-    std::fs::create_dir_all(parent)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("cannot open database owner lock {}", path.display()))?;
-    if !file.metadata()?.is_file() {
-        return Err(anyhow!(
-            "database owner lock {} is not a regular file",
-            path.display()
-        ));
-    }
-    let mut lock = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
-        anyhow!(
-            "cannot acquire exclusive database ownership for {operation} at {}: {error}",
+    let path = lock_path(database, "nqd")?;
+    let mut lock = acquire_lock(&path, FlockArg::LockExclusiveNonblock).with_context(|| {
+        format!(
+            "cannot acquire exclusive database ownership for {operation} at {}",
             path.display()
         )
     })?;
@@ -49,7 +30,40 @@ pub(crate) fn acquire(database: &Path, operation: &str) -> Result<DatabaseOwners
     Ok(lock)
 }
 
-fn lock_path(database: &Path) -> Result<PathBuf> {
+/// Multi-phase CLI writers keep this shared guard across dispatch or
+/// evaluation, including the interval between write transactions.
+pub(crate) fn custody_writer(database: &Path) -> Result<DatabaseOwnership> {
+    let path = lock_path(database, "custody")?;
+    acquire_lock(&path, FlockArg::LockSharedNonblock)
+        .with_context(|| format!("cannot acquire custody writer lock at {}", path.display()))
+}
+
+pub(crate) fn custody_settlement(database: &Path) -> Result<DatabaseOwnership> {
+    let path = lock_path(database, "custody")?;
+    acquire_lock(&path, FlockArg::LockExclusiveNonblock).with_context(|| {
+        format!(
+            "cannot acquire exclusive custody lock at {}",
+            path.display()
+        )
+    })
+}
+
+fn acquire_lock(path: &Path, mode: FlockArg) -> Result<DatabaseOwnership> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(anyhow!("database lock is not a regular file"));
+    }
+    Flock::lock(file, mode).map_err(|(_, error)| error.into())
+}
+
+fn lock_path(database: &Path, kind: &str) -> Result<PathBuf> {
     let canonical = std::fs::canonicalize(database)
         .with_context(|| format!("cannot identify database {}", database.display()))?;
     let metadata = std::fs::metadata(&canonical)?;
@@ -61,7 +75,7 @@ fn lock_path(database: &Path) -> Result<PathBuf> {
     }
     let mut value = OsString::from(canonical.as_os_str());
     value.push(format!(
-        ".{:x}-{:x}.nqd.lock",
+        ".{:x}-{:x}.{kind}.lock",
         metadata.dev(),
         metadata.ino()
     ));

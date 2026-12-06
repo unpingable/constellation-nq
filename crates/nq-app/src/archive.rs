@@ -686,6 +686,7 @@ fn validate_notification_delivery_history(store: &Store) -> Result<(usize, usize
                 }
                 event_after = rows.last().map(|row| row.event_number);
             }
+            store.notification_settlement(&intent.notification_id)?;
             let status = store
                 .notification_delivery_status(Some(&intent.notification_id))?
                 .pop()
@@ -2910,6 +2911,91 @@ mod tests {
         assert_eq!(
             report.historical_notification_delivery_events_verified,
             Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn settlement_archive_round_trips_through_verification_and_replay_commitment() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let database = root.join("nq.db");
+        drop(Store::initialize(&database).unwrap());
+        append_local_history(&database);
+        let config = write_config(root, &database);
+        crate::cli::run(
+            crate::cli::Nq::try_parse_from([
+                "nq",
+                "--config",
+                config.to_str().unwrap(),
+                "admin",
+                "settle-notification",
+                "--notification-id",
+                "fixture-notification",
+                "--disposition",
+                "indeterminate-evidence-absent",
+                "--evidence-reference",
+                "fixture://logs-exhausted",
+                "--actor",
+                "archive-test",
+                "--reason",
+                "no outcome retained",
+                "--occurred-at",
+                "2026-09-14T12:00:00Z",
+                "--receipt",
+                root.join("settlement.json").to_str().unwrap(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let archive = root.join("settled-archive");
+        create_archive(&config, &archive).unwrap();
+        let verified = verify_archive(&archive).unwrap();
+        assert_eq!(
+            verified.historical_notification_delivery_events_verified,
+            Some(2)
+        );
+        let commitment = replay_commitment(&archive, &verified.archive_seal).unwrap();
+        assert_eq!(commitment["archive_seal"], verified.archive_seal);
+        assert!(
+            crate::rollover::inspect_rollover(&archive.join("db/nq.db"), "2026-09-14T12:01:00Z")
+                .unwrap()
+                .permits_activation()
+        );
+    }
+
+    #[test]
+    fn settlement_archive_rejects_a_marker_bound_to_other_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let database = root.join("nq.db");
+        drop(Store::initialize(&database).unwrap());
+        append_local_history(&database);
+        let store = Store::open_read_only(&database).unwrap();
+        let forged = canonical(&serde_json::json!({
+            "schema":"nq.notification_settlement.v1",
+            "disposition":"indeterminate_evidence_absent",
+            "provenance":{
+                "actor":"archive-test","reason":"fixture","evidence_reference":"fixture://search",
+                "evidence_digest":null
+            },
+            "intent_digest":nq_protocol::sha256_bytes(b"wrong intent").as_str(),
+            "prior_event_digest":nq_protocol::sha256_bytes(b"wrong claim").as_str(),
+        }));
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute(
+                "INSERT INTO notification_delivery_events VALUES
+             ('fixture-notification',2,'2026-09-14T12:00:00Z','unknown',?1)",
+                [forged.as_bytes()],
+            )
+            .unwrap();
+        drop(connection);
+        let error = validate_notification_delivery_history(&store).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("settlement differs from its exact retained history")
         );
     }
 
