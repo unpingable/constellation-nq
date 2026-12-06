@@ -3262,6 +3262,7 @@ impl Store {
         retention::validate_cited_report_sequences(&self.connection, scope)?;
         validate_stored_digests(&self.connection, scope)?;
         settlement::for_notification_settlements(&self.connection, scope, |_, _| {})?;
+        settlement::validate_saved_check_settlements(&self.connection, scope)?;
         validate_upgrade_receipts(&self.connection)?;
         validate_all_admission_context_digests(&self.connection)?;
         validate_local_provider_admissions(&self.connection)?;
@@ -9168,6 +9169,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         validate_bounded_identity("saved check definition_id", definition_id)?;
         validate_bounded_identity("saved check evaluation_id", evaluation_id)?;
+        settlement::refuse_reserved_detail(detail, false)?;
         let claim: Value = serde_json::from_slice(detail.as_bytes())
             .map_err(|_| StoreError::Invariant("saved check claim detail is not JSON".into()))?;
         if !claim

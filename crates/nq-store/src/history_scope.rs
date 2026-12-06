@@ -64,7 +64,7 @@ pub const VALIDATION_WATERMARK_SCHEMA: &str = "nq.validation_watermark.v4";
 /// watermarks stop applying and the next open validates in full. Semantic
 /// rules layered above the store are bound separately through the engine
 /// rules a watermark records.
-pub const VALIDATION_RULES: &str = concat!("nq-store/", env!("CARGO_PKG_VERSION"), "/rules.4");
+pub const VALIDATION_RULES: &str = concat!("nq-store/", env!("CARGO_PKG_VERSION"), "/rules.5");
 
 /// Every append-only history table. The frontier covers all of them.
 pub(crate) const HISTORY_TABLES: &[&str] = &[

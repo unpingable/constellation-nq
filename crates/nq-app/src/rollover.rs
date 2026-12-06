@@ -282,6 +282,7 @@ fn scan_saved_checks(
     Vec<EvaluationIdentity>,
     Vec<RolloverRefusal>,
 )> {
+    store.validate_saved_check_settlements()?;
     let mut definitions = Vec::new();
     let mut claims: BTreeMap<String, ClaimState> = BTreeMap::new();
     let mut after = None;
@@ -1270,6 +1271,72 @@ mod tests {
         assert!(
             refusal.to_string().contains("fenced for rollover"),
             "{refusal:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_check_settlement_refuses_a_different_claim_digest() {
+        let (root, mut store) = store();
+        install_definition(&mut store);
+        claim(&mut store, "check-a");
+        drop(store);
+        settle_fixture(
+            root.path(),
+            &["settle-saved-check-claim", "--evaluation-id", "check-a"],
+            "settlement.json",
+            "retired",
+            false,
+        )
+        .await
+        .unwrap();
+
+        let database = root.path().join("nq.db");
+        let store = Store::open(&database).unwrap();
+        let inspected = parse_time(AT, "at").unwrap();
+        assert!(
+            inspect_store(&store, inspected, AT.into())
+                .unwrap()
+                .permits_activation()
+        );
+
+        let mut connection = rusqlite::Connection::open(&database).unwrap();
+        let transaction = connection.transaction().unwrap();
+        let trigger: String = transaction
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='immutable_saved_check_events_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let retained = store
+            .saved_check_evaluation_by_id("check-a")
+            .unwrap()
+            .unwrap();
+        let mut detail: Value = serde_json::from_slice(&retained.detail_json).unwrap();
+        detail["claim_digest"] = json!(nq_protocol::sha256_bytes(b"different claim").as_str());
+        transaction
+            .execute_batch("DROP TRIGGER immutable_saved_check_events_update")
+            .unwrap();
+        let changed = transaction
+            .execute(
+                "UPDATE saved_check_events SET detail_json=?1 WHERE evaluation_id='check-a' AND outcome='refused'",
+                [document(detail).as_bytes()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        transaction.execute_batch(&trigger).unwrap();
+        transaction.commit().unwrap();
+
+        let validated = store.validate();
+        let rollover = inspect_store(&store, inspected, AT.into());
+        assert!(
+            validated
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("claim digest"))
+                && rollover
+                    .as_ref()
+                    .is_err_and(|error| format!("{error:#}").contains("claim digest")),
+            "wrong claim digest was not refused by both readers: validation={validated:?}, rollover={rollover:?}"
         );
     }
 

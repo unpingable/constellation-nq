@@ -437,11 +437,7 @@ fn settle_notification<'a>(
     )
 }
 
-fn settle_saved_check<'a>(
-    connection: &Connection,
-    id: &'a str,
-    request: &SettlementRequest,
-) -> Result<(TargetState<'a>, EventRow, bool), StoreError> {
+fn saved_check_claim(connection: &Connection, id: &str) -> Result<(String, EventRow), StoreError> {
     let claim: Option<(String, EventRow)> = connection.query_row(
         "SELECT event_number, occurred_at, outcome, detail_json, definition_id FROM saved_check_events
          WHERE evaluation_id=?1 AND outcome='claimed'",
@@ -452,10 +448,17 @@ fn settle_saved_check<'a>(
             Ok((definition_id, read_event(row, key)?))
         },
     ).optional()?;
-    let (definition_id, claim) = claim.ok_or_else(|| {
+    claim.ok_or_else(|| {
         StoreError::Invariant(format!("saved-check evaluation {id} has no retained claim"))
-    })?;
-    require_time(&request.occurred_at, &claim.occurred_at)?;
+    })
+}
+
+fn saved_check_settlement_detail(
+    id: &str,
+    claim: &EventRow,
+    claim_digest: &str,
+    provenance: &SettlementProvenance,
+) -> Result<Value, StoreError> {
     let binding = claim
         .detail
         .get("binding")
@@ -463,6 +466,75 @@ fn settle_saved_check<'a>(
         .ok_or_else(|| {
             StoreError::Invariant(format!("saved-check evaluation {id} has no exact binding"))
         })?;
+    Ok(json!({
+        "schema": SAVED_CHECK_SCHEMA,
+        "binding": binding,
+        "refusal_reason": "claim_abandoned_operator_settled",
+        "read_attempted_at": null,
+        "provenance": provenance,
+        "claim_digest": claim_digest,
+    }))
+}
+
+pub(crate) fn validate_saved_check_settlements(
+    connection: &Connection,
+    scope: Scope<'_>,
+) -> Result<(), StoreError> {
+    let new_rows = scope.new_rows("saved_check_events", "e");
+    let mut query = connection.prepare(&format!(
+        "SELECT event_number, occurred_at, outcome, detail_json, definition_id, evaluation_id
+         FROM saved_check_events e
+         WHERE ({new_rows}) AND json_extract(CAST(detail_json AS TEXT), '$.schema') = ?1"
+    ))?;
+    let events = query.query_map([SAVED_CHECK_SCHEMA], |row| {
+        read_event(
+            row,
+            EventKey::SavedCheckEvents {
+                definition_id: row.get(4)?,
+                evaluation_id: row.get(5)?,
+            },
+        )
+    })?;
+    for event in events {
+        let event = event?;
+        let EventKey::SavedCheckEvents { evaluation_id, .. } = &event.key else {
+            unreachable!("saved-check settlement query selects saved-check events");
+        };
+        let (_, claim) = saved_check_claim(connection, evaluation_id)?;
+        let provenance: SettlementProvenance = serde_json::from_value(
+            event
+                .detail
+                .get("provenance")
+                .cloned()
+                .unwrap_or(Value::Null),
+        )
+        .map_err(|error| {
+            StoreError::Integrity(format!("saved-check settlement {evaluation_id}: {error}"))
+        })?;
+        provenance.validate()?;
+        require_time(&event.occurred_at, &claim.occurred_at)?;
+        let expected =
+            saved_check_settlement_detail(evaluation_id, &claim, &claim.digest()?, &provenance)?;
+        if event.key != claim.key
+            || event.event_number <= claim.event_number
+            || event.outcome != "refused"
+            || event.detail != expected
+        {
+            return Err(StoreError::Integrity(format!(
+                "saved-check settlement {evaluation_id} has a claim digest or event that differs from the exact retained claim"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn settle_saved_check<'a>(
+    connection: &Connection,
+    id: &'a str,
+    request: &SettlementRequest,
+) -> Result<(TargetState<'a>, EventRow, bool), StoreError> {
+    let (definition_id, claim) = saved_check_claim(connection, id)?;
+    require_time(&request.occurred_at, &claim.occurred_at)?;
     let existing = connection
         .query_row(
             "SELECT event_number, occurred_at, outcome, detail_json FROM saved_check_events
@@ -481,24 +553,27 @@ fn settle_saved_check<'a>(
         )?
     };
     let claim_digest = claim.digest()?;
+    let detail = saved_check_settlement_detail(id, &claim, &claim_digest, &request.provenance)?;
     let proposed = EventRow {
         key: claim.key,
         event_number,
         occurred_at: request.occurred_at.clone(),
         outcome: "refused".into(),
-        detail: json!({
-            "schema": SAVED_CHECK_SCHEMA,
-            "binding": binding,
-            "refusal_reason": "claim_abandoned_operator_settled",
-            "read_attempted_at": null,
-            "provenance": request.provenance,
-            "claim_digest": claim_digest,
-        }),
+        detail,
     };
     finish_target(id, claim_digest, None, proposed, existing.as_ref())
 }
 
 impl Store {
+    /// Verify the exact retained claims and provenance of saved-check settlements.
+    ///
+    /// # Errors
+    ///
+    /// Refuses settlement events that differ from their retained claims.
+    pub fn validate_saved_check_settlements(&self) -> Result<(), StoreError> {
+        validate_saved_check_settlements(&self.connection, Scope::FULL)
+    }
+
     /// Reopen a notification's administrative disposition and verify the exact
     /// intent and event it binds. The delivery observation stays unchanged.
     ///

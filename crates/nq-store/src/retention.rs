@@ -976,6 +976,7 @@ impl Store {
         let b = self.retention_boundary()?;
         let c = &self.connection;
         crate::settlement::for_notification_settlements(c, Scope::FULL, |_, _| {})?;
+        self.validate_saved_check_settlements()?;
         let cutoff: Option<String> =
             c.query_row("SELECT cutoff FROM retention_state WHERE singleton=1", [], |r| r.get(0))?;
         let horizon_seconds = self
@@ -1304,6 +1305,9 @@ impl Store {
                     ))));
                 }
             }
+            // Writer admission reconciles this snapshot before using settled
+            // claims to release custody. Read their ledger outside the lock.
+            store.validate_saved_check_settlements().map_err(E::from)?;
             let comparison = match engine_rules {
                 Some(rules) => store.promotion_comparison(bounds, rules).map_err(E::from)?,
                 None => None,
@@ -1628,6 +1632,9 @@ impl Store {
             }
         }
         crate::settlement::for_notification_settlements(&tx, Scope::FULL, |_, _| {})?;
+        if proof.is_none() {
+            crate::settlement::validate_saved_check_settlements(&tx, Scope::FULL)?;
+        }
         let before = boundary(&tx)?;
         drop(locked_timing);
         // The lookup also bounds planning's candidate-link probes. Build it
