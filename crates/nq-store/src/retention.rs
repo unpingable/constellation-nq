@@ -55,9 +55,35 @@ fn expiry_test_hook(connection: &Connection, phase: &str) -> Result<(), StoreErr
     Ok(())
 }
 
-// This is a full referential check, not an advisory watermark shortcut.
-// The qualified path runs it in its validated read snapshot; its exact
-// data_version/frontier/retention proof must still match under writer admission.
+/// A clean FK baseline is local to this SQLite connection. Foreign commits
+/// change data_version. Untracked local writes (including rolled-back writes)
+/// change total_changes, and local DDL changes the schema cookie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExpiryReferenceBaseline {
+    data_version: i64,
+    total_changes: u64,
+    schema_version: i64,
+    foreign_keys: bool,
+}
+
+impl ExpiryReferenceBaseline {
+    fn capture(connection: &Connection) -> Result<Self, StoreError> {
+        Ok(Self {
+            data_version: connection.query_row("PRAGMA data_version", [], |r| r.get(0))?,
+            total_changes: connection.total_changes(),
+            schema_version: connection.query_row("PRAGMA main.schema_version", [], |r| r.get(0))?,
+            foreign_keys: connection.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?,
+        })
+    }
+}
+
+struct ExpiryProof {
+    bounds: HistoryFrontier,
+    witness: RetentionWitness,
+    data_version: i64,
+}
+
+// The baseline needs its own proof. A validation sidecar is insufficient.
 fn expiry_foreign_key_violations(connection: &Connection) -> Result<i64, StoreError> {
     let _timing = PhaseTiming::start("expiry.foreign_key_check");
     #[cfg(test)]
@@ -82,7 +108,13 @@ pub(crate) fn boundary(connection: &Connection) -> Result<RetentionBoundary, Sto
 /// The retention witness a validation watermark is bound to: the boundary
 /// plus the digest of the exact persisted retired lineage floors.
 pub(crate) fn witness(connection: &Connection) -> Result<RetentionWitness, StoreError> {
-    let b = boundary(connection)?;
+    witness_at(connection, &boundary(connection)?)
+}
+
+fn witness_at(
+    connection: &Connection,
+    b: &RetentionBoundary,
+) -> Result<RetentionWitness, StoreError> {
     let floors: Vec<u8> = if present(connection)? {
         connection.query_row(
             "SELECT lineage_floors_json FROM retention_state WHERE singleton=1",
@@ -827,6 +859,10 @@ fn plan_expiry(
     })
 }
 
+// Keep the bounded deletion plan outermost. SQLite can otherwise scan every
+// live intake link to discover the few links touched by this batch.
+const EXPIRY_LINKS_SQL: &str = "INSERT INTO expiry_links SELECT l.intake_id,l.run_id,r.submission_id,a.report_id,a.semantic_digest FROM expiry_dead_runs e CROSS JOIN local_watcher_provider_intakes l ON l.run_id=e.run_id LEFT JOIN raw_submissions r ON r.run_id=l.run_id LEFT JOIN admitted_reports a ON a.submission_id=r.submission_id";
+
 const INDEXED_EXPIRY_PRUNE_SQL: &str = "DELETE FROM expiry_runs AS x WHERE
             EXISTS(SELECT 1 FROM evaluation_runs e INDEXED BY expiry_evaluation_runs_trigger_lookup WHERE e.trigger_run_id=x.run_id AND e.evaluation_sequence>?1)
             OR EXISTS(SELECT 1 FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id=x.run_id AND a.report_sequence>?2)
@@ -1242,26 +1278,31 @@ impl Store {
                 candidates_remaining: false,
             });
         }
+        let expected_witness = witness_at(&self.connection, &current).map_err(E::from)?;
         let snapshot_timing = PhaseTiming::start("expiry.snapshot_validation");
-        let (proof @ (_, _, snapshot_version), promoted) = self.with_read_snapshot(|store, bounds| {
+        let (proof, promoted) = self.with_read_snapshot(|store, bounds| {
             // Measure the version of the pinned read view. A writer that
             // committed before it was pinned is covered by this validation.
-            let data_version: i64 = store
-                .connection
-                .query_row("PRAGMA data_version", [], |r| r.get(0))
-                .map_err(StoreError::from)
-                .map_err(E::from)?;
-            let boundary = store.retention_boundary().map_err(E::from)?;
+            let baseline = ExpiryReferenceBaseline::capture(&store.connection).map_err(E::from)?;
+            let witness = witness(&store.connection).map_err(E::from)?;
             // A new expiry may retire or reuse rows below the frontier
             // observed before this snapshot. Re-anchor on the next attempt.
-            if boundary != current {
+            if witness != expected_witness {
                 return Err(E::from(StoreError::Refused(
                     crate::Refusal::HistoryChanged("during"),
                 )));
             }
-            let violations = expiry_foreign_key_violations(&store.connection).map_err(E::from)?;
-            if violations != 0 {
-                return Err(E::from(StoreError::Integrity(format!("{violations} foreign-key violations"))));
+            let reused_fk_baseline =
+                baseline.foreign_keys && store.validation.expiry_fk_baseline == Some(baseline);
+            snapshot_timing.value("reused_fk_baseline", i64::from(reused_fk_baseline));
+            if !reused_fk_baseline {
+                let violations =
+                    expiry_foreign_key_violations(&store.connection).map_err(E::from)?;
+                if violations != 0 {
+                    return Err(E::from(StoreError::Integrity(format!(
+                        "{violations} foreign-key violations"
+                    ))));
+                }
             }
             let comparison = match engine_rules {
                 Some(rules) => store.promotion_comparison(bounds, rules).map_err(E::from)?,
@@ -1275,7 +1316,11 @@ impl Store {
                 _ => None,
             };
             Ok::<_, E>((
-                (bounds.clone(), boundary, data_version),
+                ExpiryProof {
+                    bounds: bounds.clone(),
+                    witness,
+                    data_version: baseline.data_version,
+                },
                 promoted.map(|watermark| (watermark, bounds.clone())),
             ))
         })?;
@@ -1289,6 +1334,7 @@ impl Store {
             let prior_superseded = self.validation.prior_superseded;
             let open_retention = self.validation.open_retention.take();
             let observed_retention = self.validation.observed_retention.take();
+            let expiry_fk_baseline = self.validation.expiry_fk_baseline;
             self.validation = ValidationState {
                 opened: OpenValidation::SinceWatermark(Box::new(watermark.clone())),
                 open_frontier: Some(bounds.clone()),
@@ -1299,6 +1345,7 @@ impl Store {
                 prior_superseded,
                 open_retention,
                 observed_retention,
+                expiry_fk_baseline,
                 certified: std::cell::RefCell::new(Some(Box::new(watermark))),
                 run_evaluations: std::cell::RefCell::new(None),
                 run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -1311,7 +1358,7 @@ impl Store {
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(StoreError::from)
             .map_err(E::from)?;
-        if after != snapshot_version {
+        if after != proof.data_version {
             return Err(E::from(StoreError::Refused(
                 crate::Refusal::HistoryChanged("during"),
             )));
@@ -1476,7 +1523,7 @@ impl Store {
     fn expire_ordinary_before_checked(
         &mut self,
         cutoff: &str,
-        proof: Option<&(HistoryFrontier, RetentionBoundary, i64)>,
+        proof: Option<&ExpiryProof>,
         mut validate_candidates: Option<CandidateValidator<'_>>,
         max_candidate_runs: Option<usize>,
     ) -> Result<RetentionResult, StoreError> {
@@ -1511,7 +1558,7 @@ impl Store {
     fn expire_ordinary_before_attempt(
         &mut self,
         cutoff: &str,
-        proof: Option<&(HistoryFrontier, RetentionBoundary, i64)>,
+        proof: Option<&ExpiryProof>,
         validate_candidates: Option<CandidateValidator<'_>>,
         max_candidate_runs: Option<usize>,
         use_lookup: bool,
@@ -1537,6 +1584,16 @@ impl Store {
         let tx = store.shared_immediate_transaction()?;
         let locked_timing = PhaseTiming::start("expiry.locked_validation");
         let current = validate_boundary_header(&tx)?;
+        let before_witness = witness_at(&tx, &current)?;
+        if let Some(proof) = proof {
+            let current_version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if current_version != proof.data_version
+                || before_witness != proof.witness
+                || HistoryFrontier::capture_bounds(&tx)? != proof.bounds
+            {
+                return Err(StoreError::Refused(crate::Refusal::HistoryChanged("after")));
+            }
+        }
         if !prefix_may_advance(&tx, cutoff, &current)? {
             tx.rollback()?;
             return Ok(RetentionResult {
@@ -1545,20 +1602,10 @@ impl Store {
                 candidates_remaining: false,
             });
         }
-        if let Some((validated, validated_boundary, data_version)) = proof {
-            let current_version: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            if &current_version != data_version
-                || &current != validated_boundary
-                || &HistoryFrontier::capture_bounds(&tx)? != validated
-            {
-                return Err(StoreError::Refused(crate::Refusal::HistoryChanged("after")));
-            }
-        }
         // Deferred checks are effective only while this exact connection has
         // enforcement enabled. Without it, retain the original resulting scan.
         let foreign_keys_enabled: i64 = tx.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         let qualified_references = proof.is_some() && foreign_keys_enabled == 1;
-        let before_witness = witness(&tx)?;
         let carry = store.carriable_watermark(&before_witness);
         // Scoped in-lock validation requires both a certification this handle
         // established and a caller that validates every candidate closure in
@@ -1710,7 +1757,8 @@ impl Store {
             (&a.detector_id, &a.detector_version).cmp(&(&b.detector_id, &b.detector_version))
         });
         let document = CanonicalDocument::from_serializable(&floors)?;
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);DELETE FROM expiry_links;INSERT INTO expiry_links SELECT l.intake_id,l.run_id,r.submission_id,a.report_id,a.semantic_digest FROM local_watcher_provider_intakes l JOIN expiry_dead_runs e ON e.run_id=l.run_id LEFT JOIN raw_submissions r ON r.run_id=l.run_id LEFT JOIN admitted_reports a ON a.submission_id=r.submission_id;")?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);DELETE FROM expiry_links;")?;
+        tx.execute(EXPIRY_LINKS_SQL, [])?;
         // Evaluations whose full row this expiry deletes or compacts: a
         // certified evaluation head among them cannot be carried forward.
         let affected_sequences: std::collections::BTreeSet<i64> = tx
@@ -1828,8 +1876,8 @@ impl Store {
             validate_boundary(&tx)?;
         }
         drop(boundary_timing);
-        // A qualified ordinary expiry checked every baseline reference in its
-        // read snapshot and reconciled that exact source at writer admission.
+        // A qualified ordinary expiry proved a clean baseline in its read
+        // snapshot and reconciled that exact source at writer admission.
         // With foreign_keys enabled and deferred during repacking, SQLite's
         // commit rejects any surviving reference introduced by this transaction.
         // Unqualified Store-only calls retain the original full resulting check.
@@ -1863,6 +1911,12 @@ impl Store {
         crash_phase_for_test("inside_transaction", 72);
         drop(carry_timing);
         let commit_timing = PhaseTiming::start("expiry.commit");
+        // Capture while admission still excludes other SQLite writers. A
+        // successful FK-enforced commit carries the audit to precisely this
+        // state. Reading data_version after commit could bless a foreign write.
+        let expiry_fk_baseline = qualified_references
+            .then(|| ExpiryReferenceBaseline::capture(&tx))
+            .transpose()?;
         attempt.commit_started = true;
         #[cfg(test)]
         expiry_test_hook(&tx, "commit_boundary")?;
@@ -1902,6 +1956,7 @@ impl Store {
                     prior_superseded: false,
                     open_retention: Some(after_witness.clone()),
                     observed_retention: Some(after_witness.clone()),
+                    expiry_fk_baseline,
                     certified: std::cell::RefCell::new(Some(Box::new(watermark))),
                     run_evaluations: std::cell::RefCell::new(None),
                     run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -2364,6 +2419,58 @@ mod planning_tests {
         }
         c.execute_batch("ROLLBACK").unwrap();
         store.validate().unwrap();
+    }
+
+    #[test]
+    fn expiry_links_visit_only_candidate_runs() {
+        use rusqlite::StatementStatus;
+
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE local_watcher_provider_intakes(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL UNIQUE);
+             CREATE TABLE raw_submissions(submission_id TEXT PRIMARY KEY,run_id TEXT NOT NULL UNIQUE);
+             CREATE TABLE admitted_reports(report_id TEXT PRIMARY KEY,submission_id TEXT UNIQUE,semantic_digest TEXT);
+             CREATE TEMP TABLE expiry_dead_runs(run_id TEXT PRIMARY KEY,anchor INTEGER NOT NULL);
+             CREATE TEMP TABLE expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);
+             WITH RECURSIVE tail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM tail WHERE n<4096)
+             INSERT INTO local_watcher_provider_intakes SELECT 'intake-'||n, 'run-'||n FROM tail;
+             INSERT INTO expiry_dead_runs VALUES('run-17',0),('run-24',1),('no-intake',0);
+             INSERT INTO raw_submissions VALUES('s','run-17');
+             INSERT INTO admitted_reports VALUES('r','s','digest');"
+        ).unwrap();
+
+        let mut insert = connection.prepare(EXPIRY_LINKS_SQL).unwrap();
+        assert_eq!(insert.execute([]).unwrap(), 2);
+        let rows = connection
+            .prepare("SELECT intake_id,run_id,submission_id,report_id,semantic_digest FROM expiry_links ORDER BY intake_id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "intake-17".into(),
+                    "run-17".into(),
+                    Some("s".into()),
+                    Some("r".into()),
+                    Some("digest".into()),
+                ),
+                ("intake-24".into(), "run-24".into(), None, None, None),
+            ]
+        );
+        let scans = insert.get_status(StatementStatus::FullscanStep);
+        assert!(scans <= 3, "walk the three planned runs, observed {scans} full-scan steps");
     }
 
     #[test]

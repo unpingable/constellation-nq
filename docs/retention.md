@@ -438,6 +438,14 @@ anyone able to rewrite rows can rewrite the sidecar too; full validation
 re-checks every row by type regardless, so only the `prior_certification:
 compared` claim rests on it.
 
+A successful batch with foreign keys enforced can carry the clean reference
+audit to a later batch on the same SQLite connection. Reuse requires an
+unchanged SQLite data version, change count and schema cookie, with foreign
+keys still enabled. A new handle, a foreign commit or an untracked local
+write requires a fresh audit. The writer still reconciles the pinned
+snapshot's frontier and exact retention witness, validates the affected
+history and checks deferred foreign keys at commit.
+
 `nq admin validate --full` always validates every row. It compares the
 previous certification only when it holds under the same retention boundary
 and otherwise reports `"prior_certification": "superseded_by_generation"`.
