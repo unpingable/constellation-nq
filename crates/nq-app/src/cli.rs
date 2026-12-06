@@ -2462,7 +2462,7 @@ fn backup(config_path: &Path, destination: &Path, json_output: bool) -> Result<(
     if store.replay_activation()?.is_some() {
         bail!("activated successor backup requires sealed archive and exact replay index custody");
     }
-    store.validate()?;
+    // Store::backup_verified already validates the source structure in full.
     let source_artifacts = nq_core::engine::validate_diagnostic_artifact_history(&store)?;
     if destination.exists() {
         bail!(
@@ -3990,6 +3990,53 @@ socket_path = "/run/nq/nqd.sock"
 admissions_dir = "/var/lib/nq/admissions"
 helper_runtime_dir = "/run/nq/helpers"
 "#
+    }
+
+    #[test]
+    fn backup_cli_does_not_repeat_full_source_validation() {
+        let root = tempfile::tempdir().expect("temporary backup fixture");
+        let source = root.path().join("source.db");
+        let config = root.path().join("nq.toml");
+        let destination = root.path().join("backup.db");
+        fs::write(
+            &config,
+            config_fixture().replace("/var/lib/nq/nq.db", source.to_str().unwrap()),
+        )
+        .unwrap();
+        let mut store = Store::initialize(&source).unwrap();
+        nq_core::engine::append_genesis(&mut store, None).unwrap();
+        for index in 0..128 {
+            nq_core::engine::record_component_status(
+                &mut store,
+                "database",
+                "local",
+                "healthy",
+                "initialized",
+                &json!({"attempt": index}),
+            )
+            .unwrap();
+        }
+        nq_store::start_sql_work_count();
+        store.count_sql_work_on_this_handle();
+        store.validate().unwrap();
+        let structural = nq_store::stop_sql_work_count().unwrap();
+        nq_store::start_sql_work_count();
+        nq_core::engine::validate_semantic_history(&store).unwrap();
+        let semantic = nq_store::stop_sql_work_count().unwrap();
+        drop(store);
+        assert!(structural > 16_000 && semantic > 0);
+
+        nq_store::start_sql_work_count();
+        let result = backup(&config, &destination, true);
+        let work = nq_store::stop_sql_work_count().unwrap();
+        result.unwrap();
+        // Up to two source and four destination structural passes, plus both
+        // semantic passes and fixed overhead for the open and copy.
+        let budget = 6 * structural + 2 * semantic + 16_000;
+        assert!(
+            work <= budget,
+            "backup repeated full validation: work={work}, budget={budget}, structural={structural}, semantic={semantic}"
+        );
     }
 
     fn condition_test_store(
