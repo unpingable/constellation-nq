@@ -919,15 +919,16 @@ not interrupted: the process exits after it finishes, which can follow the
 `stopped` record, and systemd's `TimeoutStopSec` (45 s in the packaged unit)
 bounds the wait, after which SIGKILL rolls back any open transaction.
 
-Qualified ordinary expiry verifies the complete baseline foreign-key closure
-in its existing read snapshot before common writer admission. The exact
-SQLite data version, append frontier and retention boundary must still match
-under the guarded transaction; a concurrent commit refuses that preparation.
-Foreign keys remain enabled and deferred during atomic repacking, and SQLite
-commit rejects a surviving reference. Unqualified Store-only expiry retains
-its full resulting foreign-key check. This moves one retained-history scan
-outside the writer guard; it does not bound total expiry runtime or the other
-planning, candidate-validation and mutation phases.
+Qualified ordinary expiry reconciles its read snapshot's SQLite data
+version, append frontier and retention witness under the writer guard.
+Once it selects the mutation closure, it probes the referenced parent keys
+of those rows before changing history. SQLite enforces surviving references
+at commit, after deletes and repacking. Unknown or disabled enforcement
+requires a full audit. Full opens, recovery when a commit outruns watermark
+publication, and `nq admin validate --full` audit the entire store.
+Planning, typed validation and mutation have separate costs. The phase log
+identifies the bounded and full paths as
+`expiry.bounded_foreign_key_check` and `expiry.foreign_key_check`.
 
 ### Operational phase timing
 

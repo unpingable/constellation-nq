@@ -103,7 +103,7 @@ def process_io(pid):
         return None
 
 
-def measure(binary, config, cg, case, cycle, clock, faketime):
+def measure(binary, config, cg, case, cycle, clock, faketime, fk_audit):
     env = {**os.environ, "NQ_DIAGNOSTIC_PHASE_TIMING": "1"}
     if clock is not None:
         env.update(LD_PRELOAD=str(faketime), TZ="UTC",
@@ -113,6 +113,7 @@ def measure(binary, config, cg, case, cycle, clock, faketime):
     memory_before = kv(cg / "memory.stat")
     active = {}
     finished = []
+    audits = {"bounded": [], "full": []}
     last_io = None
     started = time.monotonic_ns()
     with ((case / f"{cycle}.stdout.json").open("x+") as stdout,
@@ -154,6 +155,11 @@ def measure(binary, config, cg, case, cycle, clock, faketime):
                             raise ValueError(f"process I/O counter regressed: {event}")
                         row[f"sampled_{field}"] = delta
                     finished.append(phase)
+                    for path, audit_phase in (
+                            ("bounded", "expiry.bounded_foreign_key_check"),
+                            ("full", "expiry.foreign_key_check")):
+                        if phase == audit_phase:
+                            audits[path].append(row["sampled_read_bytes"])
                 elif state != "value" or key not in active:
                     raise ValueError(f"unexpected phase event: {event}")
                 record(phases, **row)
@@ -188,10 +194,15 @@ def measure(binary, config, cg, case, cycle, clock, faketime):
         if generations <= 0 or any(finished.count(phase) != generations for phase in (
                 "expiry.certificate_carry", "expiry.commit", "expiry.after_commit")):
             raise ValueError(f"phase stream does not account for all committed batches: {report}")
-    return report
+        if fk_audit != "any":
+            other = "full" if fk_audit == "bounded" else "bounded"
+            if (len(audits[fk_audit]) != generations or audits[other]
+                    or any(sample is None for sample in audits[fk_audit])):
+                raise ValueError(f"expected one {fk_audit} FK audit sample per committed batch: {audits}")
+    return report, audits
 
 
-def worker(binary, case, limit, cycles, first_clock, faketime):
+def worker(binary, case, limit, cycles, first_clock, faketime, fk_audit):
     cg = cgroup(limit)
     db = case / "nq.db"
     witness, _, envelope = metadata(db, quiescent=True)
@@ -207,7 +218,7 @@ def worker(binary, case, limit, cycles, first_clock, faketime):
         if resident:
             raise ValueError("private DB inode still has resident pages before cold control")
         for i in range(1, cycles + 1):
-            report = measure(binary, config, cg, case, i, clock, faketime)
+            report, audits = measure(binary, config, cg, case, i, clock, faketime, fk_audit)
             after, cutoff, _ = metadata(db)
             if (report["generation_before"] != witness["generation"]
                     or report["generation_after"] != after["generation"]
@@ -217,7 +228,8 @@ def worker(binary, case, limit, cycles, first_clock, faketime):
             watermark = json.loads(Path(str(db) + WATERMARK).read_text())
             if watermark["retention"] != after or watermark["semantic"] is None:
                 raise ValueError("expiry did not publish a semantic watermark for its generation")
-            record(summary, cycle=i, clock=clock.isoformat() if clock else None, **report)
+            record(summary, cycle=i, clock=clock.isoformat() if clock else None,
+                   fk_audit_sampled_read_bytes=audits, **report)
             witness = after
             if clock is not None:
                 clock += QUANTUM
@@ -233,6 +245,8 @@ def main():
     parser.add_argument("--at", type=parse_clock, help="first CLI UTC instant, with an explicit UTC offset")
     parser.add_argument("--faketime", type=Path, help="absolute path to libfaketime.so.1")
     parser.add_argument("--cycles", type=int, default=1, help="number of CLI attempts, one logical hour apart")
+    parser.add_argument("--expect-fk-audit", choices=("any", "bounded", "full"), default="any",
+                        help="require the given audit path and an I/O sample for every batch")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("--commit must be a full lowercase SHA")
@@ -326,7 +340,7 @@ def main():
             record(log, type="case", limit=limit, database_sha256=copied)
             scope(unit + "-" + limit, limit,
                   [sys.executable, "-IB", Path(__file__).resolve(), "_worker", binary, case, limit,
-                   args.cycles, args.at.isoformat() if args.at else "-", args.faketime or "-"],
+                   args.cycles, args.at.isoformat() if args.at else "-", args.faketime or "-", args.expect_fk_audit],
                   cwd=case, env=env)
         record(log, type="complete")
 
@@ -334,9 +348,9 @@ def main():
 if __name__ == "__main__":
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "_worker":
-            _, _, binary, case, limit, cycles, stamp, library = sys.argv
+            _, _, binary, case, limit, cycles, stamp, library, fk_audit = sys.argv
             worker(Path(binary), Path(case), limit, int(cycles),
-                   parse_clock(stamp) if stamp != "-" else None, Path(library))
+                   parse_clock(stamp) if stamp != "-" else None, Path(library), fk_audit)
         else:
             main()
     except (ValueError, OSError, subprocess.CalledProcessError, sqlite3.Error) as error:

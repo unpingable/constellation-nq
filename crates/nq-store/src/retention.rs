@@ -55,35 +55,25 @@ fn expiry_test_hook(connection: &Connection, phase: &str) -> Result<(), StoreErr
     Ok(())
 }
 
-/// A clean FK baseline is local to this SQLite connection. Foreign commits
-/// change data_version. Untracked local writes (including rolled-back writes)
-/// change total_changes, and local DDL changes the schema cookie.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ExpiryReferenceBaseline {
-    data_version: i64,
-    total_changes: u64,
-    schema_version: i64,
-    foreign_keys: bool,
-}
-
-impl ExpiryReferenceBaseline {
-    fn capture(connection: &Connection) -> Result<Self, StoreError> {
-        Ok(Self {
-            data_version: connection.query_row("PRAGMA data_version", [], |r| r.get(0))?,
-            total_changes: connection.total_changes(),
-            schema_version: connection.query_row("PRAGMA main.schema_version", [], |r| r.get(0))?,
-            foreign_keys: connection.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?,
-        })
-    }
-}
-
 struct ExpiryProof {
     bounds: HistoryFrontier,
     witness: RetentionWitness,
     data_version: i64,
+    foreign_keys: bool,
 }
 
-// The baseline needs its own proof. A validation sidecar is insufficient.
+fn foreign_keys_enforced(connection: &Connection) -> bool {
+    matches!(connection.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)), Ok(1))
+}
+
+fn audit_full_reference_baseline(connection: &Connection) -> Result<(), StoreError> {
+    let violations = expiry_foreign_key_violations(connection)?;
+    if violations != 0 {
+        return Err(StoreError::Integrity(format!("{violations} foreign-key violations")));
+    }
+    Ok(())
+}
+
 fn expiry_foreign_key_violations(connection: &Connection) -> Result<i64, StoreError> {
     let _timing = PhaseTiming::start("expiry.foreign_key_check");
     #[cfg(test)]
@@ -1284,7 +1274,9 @@ impl Store {
         let (proof, promoted) = self.with_read_snapshot(|store, bounds| {
             // Measure the version of the pinned read view. A writer that
             // committed before it was pinned is covered by this validation.
-            let baseline = ExpiryReferenceBaseline::capture(&store.connection).map_err(E::from)?;
+            let data_version = store.connection.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(StoreError::from).map_err(E::from)?;
+            let foreign_keys = foreign_keys_enforced(&store.connection);
             let witness = witness(&store.connection).map_err(E::from)?;
             // A new expiry may retire or reuse rows below the frontier
             // observed before this snapshot. Re-anchor on the next attempt.
@@ -1293,18 +1285,15 @@ impl Store {
                     crate::Refusal::HistoryChanged("during"),
                 )));
             }
-            let reused_fk_baseline =
-                baseline.foreign_keys && store.validation.expiry_fk_baseline == Some(baseline);
-            snapshot_timing.value("reused_fk_baseline", i64::from(reused_fk_baseline));
-            if !reused_fk_baseline {
-                let violations =
-                    expiry_foreign_key_violations(&store.connection).map_err(E::from)?;
-                if violations != 0 {
-                    return Err(E::from(StoreError::Integrity(format!(
-                        "{violations} foreign-key violations"
-                    ))));
-                }
+            #[cfg(test)]
+            expiry_test_hook(&store.connection, "snapshot_reference_preparation").map_err(E::from)?;
+            // An unrecognized schema may contain triggers which write outside
+            // the candidate set. A clean FK scan cannot authorize that shape.
+            let shape = store.validate_shape();
+            if !foreign_keys || shape.is_err() {
+                audit_full_reference_baseline(&store.connection).map_err(E::from)?;
             }
+            shape.map_err(E::from)?;
             // Writer admission reconciles this snapshot before using settled
             // claims to release custody. Read their ledger outside the lock.
             store.validate_saved_check_settlements().map_err(E::from)?;
@@ -1323,7 +1312,8 @@ impl Store {
                 ExpiryProof {
                     bounds: bounds.clone(),
                     witness,
-                    data_version: baseline.data_version,
+                    data_version,
+                    foreign_keys,
                 },
                 promoted.map(|watermark| (watermark, bounds.clone())),
             ))
@@ -1338,7 +1328,6 @@ impl Store {
             let prior_superseded = self.validation.prior_superseded;
             let open_retention = self.validation.open_retention.take();
             let observed_retention = self.validation.observed_retention.take();
-            let expiry_fk_baseline = self.validation.expiry_fk_baseline;
             self.validation = ValidationState {
                 opened: OpenValidation::SinceWatermark(Box::new(watermark.clone())),
                 open_frontier: Some(bounds.clone()),
@@ -1349,7 +1338,6 @@ impl Store {
                 prior_superseded,
                 open_retention,
                 observed_retention,
-                expiry_fk_baseline,
                 certified: std::cell::RefCell::new(Some(Box::new(watermark))),
                 run_evaluations: std::cell::RefCell::new(None),
                 run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -1606,10 +1594,11 @@ impl Store {
                 candidates_remaining: false,
             });
         }
-        // Deferred checks are effective only while this exact connection has
-        // enforcement enabled. Without it, retain the original resulting scan.
-        let foreign_keys_enabled: i64 = tx.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
-        let qualified_references = proof.is_some() && foreign_keys_enabled == 1;
+        let bounded_reference_proof = proof.is_some_and(|p| p.foreign_keys);
+        let foreign_keys = foreign_keys_enforced(&tx);
+        if bounded_reference_proof && !foreign_keys {
+            audit_full_reference_baseline(&tx)?;
+        }
         let carry = store.carriable_watermark(&before_witness);
         // Scoped in-lock validation requires both a certification this handle
         // established and a caller that validates every candidate closure in
@@ -1715,6 +1704,48 @@ impl Store {
                 before.evaluation_floor
             )));
         }
+        // The refusal foreign keys have no lookup indexes. Select their
+        // rowids once for the delete, watermark delta and the bounded audit.
+        let closure_timing = PhaseTiming::start("expiry.reference_closure");
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);DELETE FROM expiry_links;")?;
+        tx.execute(EXPIRY_LINKS_SQL, [])?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS expiry_retired_intakes(intake_id TEXT PRIMARY KEY);
+             CREATE TEMP TABLE IF NOT EXISTS expiry_refusals(rowid INTEGER PRIMARY KEY);
+             DELETE FROM expiry_retired_intakes;
+             DELETE FROM expiry_refusals;
+             INSERT INTO expiry_refusals
+             SELECT rowid FROM main.refusals
+             WHERE evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island')
+                OR run_id IN (SELECT run_id FROM expiry_dead_runs)
+                OR submission_id IN (SELECT submission_id FROM raw_submissions
+                                     WHERE run_id IN (SELECT run_id FROM expiry_dead_runs));",
+        )?;
+        tx.execute(
+            "INSERT INTO expiry_retired_intakes
+             SELECT l.intake_id FROM expiry_links l CROSS JOIN provider_intake_attempts p
+             ON p.intake_id=l.intake_id WHERE p.history_expired=0 AND p.intake_sequence<=?1",
+            [inf],
+        )?;
+        drop(closure_timing);
+        let qualified_references = bounded_reference_proof && foreign_keys;
+        if qualified_references {
+            match audit_expiry_references(&tx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    audit_full_reference_baseline(&tx)?;
+                    return Err(StoreError::Invariant(
+                        "expiry cannot prove that the schema confines mutations to the planned rows".into(),
+                    ));
+                }
+                Err(error) => {
+                    if matches!(error, StoreError::Sqlite(_)) {
+                        audit_full_reference_baseline(&tx)?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
         if let Some(validate_candidates) = validate_candidates {
             let _candidate_timing = PhaseTiming::start("expiry.candidate_validation");
             let crossing = (!retires).then_some(&before);
@@ -1764,8 +1795,6 @@ impl Store {
             (&a.detector_id, &a.detector_version).cmp(&(&b.detector_id, &b.detector_version))
         });
         let document = CanonicalDocument::from_serializable(&floors)?;
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_links(intake_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,submission_id TEXT,report_id TEXT,semantic_digest TEXT);DELETE FROM expiry_links;")?;
-        tx.execute(EXPIRY_LINKS_SQL, [])?;
         // Evaluations whose full row this expiry deletes or compacts: a
         // certified evaluation head among them cannot be carried forward.
         let affected_sequences: std::collections::BTreeSet<i64> = tx
@@ -1775,10 +1804,7 @@ impl Store {
         let mut delta = carry.as_ref().map(|watermark| ExpiryDelta::new(&watermark.frontier));
         #[cfg(test)]
         crash_phase_for_test("before_mutations", 71);
-        tx.execute(
-            "UPDATE retention_state SET delete_enabled=1 WHERE singleton=1",
-            [],
-        )?;
+        tx.execute(&format!("UPDATE retention_state SET {EXPIRY_ENABLE_SET} WHERE singleton=1"), [])?;
         // Compaction deletes and re-inserts compact rows that finding,
         // evidence and anchor rows reference; the references are checked at
         // the end of the transaction (and by the explicit foreign-key check
@@ -1790,25 +1816,7 @@ impl Store {
         // Evaluations at or below the floor that are neither islands nor
         // compact decision records retire with their watermarks and refusals.
         // Each mutation records the covered rows it removes or rewrites.
-        for (table, mutation) in [
-            ("refusals", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island') OR run_id IN (SELECT run_id FROM expiry_dead_runs) OR submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("evaluation_watermarks", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island')")),
-            ("evaluation_runs", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='delete')")),
-            ("evaluation_runs", Mutation::Repack(Some("source_expired=1, detail_json=CAST('{}' AS BLOB)"), "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='compact')")),
-            ("observation_coverage", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("observations", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("report_coverage", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("report_errors", Mutation::Delete("report_id IN (SELECT a.report_id FROM admitted_reports a JOIN raw_submissions r ON r.submission_id=a.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
-            ("admitted_reports", Mutation::Delete("submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs)) AND report_id NOT IN (SELECT report_id FROM expiry_compact_reports)")),
-            ("admitted_reports", Mutation::Repack(Some("source_expired=1, canonical_json=CAST('{}' AS BLOB), validated_report_json=CAST('{}' AS BLOB), next_checkpoint_json=NULL"), "report_id IN (SELECT report_id FROM expiry_compact_reports)")),
-            ("provider_intake_acknowledgments", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("local_watcher_provider_intakes", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("legacy_v3_watcher_run_intake_gaps", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("raw_submissions", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs) AND submission_id NOT IN (SELECT a.submission_id FROM admitted_reports a JOIN expiry_compact_reports c ON c.report_id=a.report_id)")),
-            ("raw_submissions", Mutation::Repack(Some("source_expired=1, raw_bytes=X''"), "submission_id IN (SELECT a.submission_id FROM admitted_reports a JOIN expiry_compact_reports c ON c.report_id=a.report_id)")),
-            ("status_events", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
-            ("watcher_runs", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=0)")),
-        ] {
+        for (table, mutation) in EXPIRY_MUTATIONS {
             deleted += mutation.apply(&tx, table, delta.as_mut())?;
             #[cfg(test)]
             if indexed && deleted > 0 { expiry_test_hook(&tx, "after_mutation")?; }
@@ -1816,18 +1824,16 @@ impl Store {
         // Anchor runs are kept unchanged (not counted as deleted or
         // compacted); re-inserting them after their neighbours' deletion
         // packs them into fewer pages.
-        let anchors = Mutation::Repack(
-            None,
-            "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)",
-        )
-        .apply(&tx, "watcher_runs", delta.as_mut())?;
+        let anchors = EXPIRY_ANCHORS.apply(&tx, "watcher_runs", delta.as_mut())?;
 
         if indexed {
             tx.execute_batch("DROP INDEX expiry_evaluation_runs_trigger_lookup")?;
             #[cfg(test)]
             crash_phase_for_test("after_lookup_drop", 75);
         }
-        let retire_ids:Vec<String>=tx.prepare("SELECT intake_id FROM provider_intake_attempts WHERE history_expired=0 AND intake_sequence<=?1 AND intake_id IN (SELECT intake_id FROM expiry_links)")?.query_map([inf],|r|r.get(0))?.collect::<Result<_,_>>()?;
+        let retire_ids: Vec<String> = tx.prepare("SELECT intake_id FROM expiry_retired_intakes ORDER BY intake_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
         for id in &retire_ids {
             let (run,submission,report,digest):(String,Option<String>,Option<String>,Option<String>)=tx.query_row("SELECT run_id,submission_id,report_id,semantic_digest FROM expiry_links WHERE intake_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             let mut links = serde_json::Map::new();
@@ -1847,7 +1853,7 @@ impl Store {
                 Some(delta) => delta.covered_rows(&tx, "provider_intake_attempts", &predicate)?,
                 None => Vec::new(),
             };
-            deleted+=tx.execute("UPDATE provider_intake_attempts SET history_expired=1,raw_bytes=X'',context_json=CAST('{}' AS BLOB),interpretation_json=CAST('{}' AS BLOB),native_outcome_json=CAST('{}' AS BLOB),retired_identity_digest=?1,retired_run_id=?3,retired_submission_id=?4,retired_report_id=?5,retired_report_semantic_digest=?6 WHERE intake_id=?2",params![commitment,id,run,submission,report,digest])?;
+            deleted+=tx.execute(&format!("UPDATE provider_intake_attempts SET {EXPIRY_INTAKE_SET} WHERE intake_id=?2"),params![commitment,id,run,submission,report,digest])?;
             if let Some(delta) = delta.as_mut() {
                 let new_rows = delta.covered_rows(&tx, "provider_intake_attempts", &predicate)?;
                 delta.removed("provider_intake_attempts", &old_rows);
@@ -1856,22 +1862,14 @@ impl Store {
         }
         // Retired intake commitments shrank in place; re-insert them so the
         // pages their full bodies occupied are released.
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS expiry_retired_intakes(intake_id TEXT PRIMARY KEY); DELETE FROM expiry_retired_intakes;")?;
-        for id in &retire_ids {
-            tx.execute("INSERT INTO expiry_retired_intakes VALUES(?1)", [id])?;
-        }
-        let intakes = Mutation::Repack(
-            None,
-            "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)",
-        )
-        .apply(&tx, "provider_intake_attempts", delta.as_mut())?;
+        let intakes = EXPIRY_INTAKES.apply(&tx, "provider_intake_attempts", delta.as_mut())?;
         let changed = deleted.saturating_add(anchors).saturating_add(intakes);
         if !retires && changed != 0 {
             return Err(StoreError::Invariant(format!(
                 "an expiry batch with no retirement changed {changed} history rows"
             )));
         }
-        tx.execute("UPDATE retention_state SET generation=?1,evaluation_floor=?2,report_floor=?3,intake_floor=?4,status_floor=?5,cutoff=?6,lineage_floors_json=?7,delete_enabled=0 WHERE singleton=1",params![next.generation,ef,rf,inf,sf,cutoff,document.as_bytes()])?;
+        tx.execute(&format!("UPDATE retention_state SET {EXPIRY_BOUNDARY_SET} WHERE singleton=1"),params![next.generation,ef,rf,inf,sf,cutoff,document.as_bytes()])?;
         drop(mutation_timing);
         let boundary_timing = PhaseTiming::start("expiry.final_boundary_validation");
         // The resulting boundary is validated in full except for retired
@@ -1883,11 +1881,9 @@ impl Store {
             validate_boundary(&tx)?;
         }
         drop(boundary_timing);
-        // A qualified ordinary expiry proved a clean baseline in its read
-        // snapshot and reconciled that exact source at writer admission.
-        // With foreign_keys enabled and deferred during repacking, SQLite's
-        // commit rejects any surviving reference introduced by this transaction.
-        // Unqualified Store-only calls retain the original full resulting check.
+        // The bounded baseline and deferred enforcement cover all changes in
+        // this transaction. Keep the explicit resulting check for fallback
+        // and Store-only expiry.
         if !qualified_references && expiry_foreign_key_violations(&tx)? != 0 {
             return Err(StoreError::Integrity(
                 "expiry closure has surviving foreign-key references".into(),
@@ -1918,12 +1914,6 @@ impl Store {
         crash_phase_for_test("inside_transaction", 72);
         drop(carry_timing);
         let commit_timing = PhaseTiming::start("expiry.commit");
-        // Capture while admission still excludes other SQLite writers. A
-        // successful FK-enforced commit carries the audit to precisely this
-        // state. Reading data_version after commit could bless a foreign write.
-        let expiry_fk_baseline = qualified_references
-            .then(|| ExpiryReferenceBaseline::capture(&tx))
-            .transpose()?;
         attempt.commit_started = true;
         #[cfg(test)]
         expiry_test_hook(&tx, "commit_boundary")?;
@@ -1963,7 +1953,6 @@ impl Store {
                     prior_superseded: false,
                     open_retention: Some(after_witness.clone()),
                     observed_retention: Some(after_witness.clone()),
-                    expiry_fk_baseline,
                     certified: std::cell::RefCell::new(Some(Box::new(watermark))),
                     run_evaluations: std::cell::RefCell::new(None),
                     run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -2178,12 +2167,62 @@ fn carry_semantic(
     })
 }
 
+const EXPIRY_MUTATIONS: &[(&str, Mutation)] = &[
+    ("refusals", Mutation::Delete("rowid IN (SELECT rowid FROM expiry_refusals)")),
+    ("evaluation_watermarks", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island')")),
+    ("evaluation_runs", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='delete')")),
+    ("evaluation_runs", Mutation::Repack(Some("source_expired=1, detail_json=CAST('{}' AS BLOB)"), "evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition='compact')")),
+    ("observation_coverage", Mutation::Delete("report_id IN (SELECT a.report_id FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
+    ("observations", Mutation::Delete("report_id IN (SELECT a.report_id FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
+    ("report_coverage", Mutation::Delete("report_id IN (SELECT a.report_id FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
+    ("report_errors", Mutation::Delete("report_id IN (SELECT a.report_id FROM raw_submissions r CROSS JOIN admitted_reports a ON a.submission_id=r.submission_id WHERE r.run_id IN (SELECT run_id FROM expiry_dead_runs))")),
+    ("admitted_reports", Mutation::Delete("submission_id IN (SELECT submission_id FROM raw_submissions WHERE run_id IN (SELECT run_id FROM expiry_dead_runs)) AND report_id NOT IN (SELECT report_id FROM expiry_compact_reports)")),
+    ("admitted_reports", Mutation::Repack(Some("source_expired=1, canonical_json=CAST('{}' AS BLOB), validated_report_json=CAST('{}' AS BLOB), next_checkpoint_json=NULL"), "report_id IN (SELECT report_id FROM expiry_compact_reports)")),
+    ("provider_intake_acknowledgments", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
+    ("local_watcher_provider_intakes", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
+    ("legacy_v3_watcher_run_intake_gaps", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
+    ("raw_submissions", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs) AND submission_id NOT IN (SELECT a.submission_id FROM expiry_compact_reports c CROSS JOIN admitted_reports a ON a.report_id=c.report_id)")),
+    ("raw_submissions", Mutation::Repack(Some("source_expired=1, raw_bytes=X''"), "submission_id IN (SELECT a.submission_id FROM expiry_compact_reports c CROSS JOIN admitted_reports a ON a.report_id=c.report_id)")),
+    ("status_events", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs)")),
+    ("watcher_runs", Mutation::Delete("run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=0)")),
+];
+
+const EXPIRY_ANCHORS: Mutation = Mutation::Repack(None, "run_id IN (SELECT run_id FROM expiry_dead_runs WHERE anchor=1)");
+const EXPIRY_INTAKES: Mutation = Mutation::Repack(None, "intake_id IN (SELECT intake_id FROM expiry_retired_intakes)");
+const EXPIRY_INTAKE_SET: &str = "history_expired=1,raw_bytes=X'',context_json=CAST('{}' AS BLOB),interpretation_json=CAST('{}' AS BLOB),native_outcome_json=CAST('{}' AS BLOB),retired_identity_digest=?1,retired_run_id=?3,retired_submission_id=?4,retired_report_id=?5,retired_report_semantic_digest=?6";
+const EXPIRY_ENABLE_SET: &str = "delete_enabled=1";
+const EXPIRY_BOUNDARY_SET: &str = "generation=?1,evaluation_floor=?2,report_floor=?3,intake_floor=?4,status_floor=?5,cutoff=?6,lineage_floors_json=?7,delete_enabled=0";
+
+fn audit_expiry_references(tx: &Connection) -> Result<bool, StoreError> {
+    let timing = PhaseTiming::start("expiry.bounded_foreign_key_check");
+    let additional_mutations = [
+        ("watcher_runs", EXPIRY_ANCHORS),
+        ("provider_intake_attempts", Mutation::Update(EXPIRY_INTAKE_SET, EXPIRY_INTAKES.predicate())),
+        ("retention_state", Mutation::Update(EXPIRY_ENABLE_SET, "singleton=1")),
+        ("retention_state", Mutation::Update(EXPIRY_BOUNDARY_SET, "singleton=1")),
+    ];
+    let mutations = EXPIRY_MUTATIONS.iter().chain(&additional_mutations);
+    let Some(checks) = references::checks(tx, mutations)? else {
+        timing.value("supported", 0);
+        return Ok(false);
+    };
+    timing.value("supported", 1);
+    for check in checks {
+        if tx.query_row(&check.sql, [], |r| r.get::<_, bool>(0))? {
+            return Err(StoreError::Integrity(format!(
+                "expiry foreign-key violation: {} references {}", check.child, check.parent
+            )));
+        }
+    }
+    Ok(true)
+}
+
+mod references;
+
 /// One expiry mutation over a history table (alias-free predicate).
 enum Mutation {
     Delete(&'static str),
-    /// Rewrite the selected rows in place (kept for reference; compaction
-    /// uses [`Mutation::Repack`]).
-    #[allow(dead_code)]
+    /// Rewrite the selected rows in place.
     Update(&'static str, &'static str),
     /// Rewrite the selected rows as delete and re-insert with the same rowid
     /// and key columns, applying the optional `SET` to the re-inserted form.
@@ -2225,6 +2264,19 @@ fn repack(tx: &Connection, table: &str, set: Option<&str>, predicate: &str) -> R
 }
 
 impl Mutation {
+    const fn predicate(&self) -> &'static str {
+        match self {
+            Self::Delete(predicate) | Self::Update(_, predicate) | Self::Repack(_, predicate) => predicate,
+        }
+    }
+
+    const fn assignments(&self) -> Option<&'static str> {
+        match self {
+            Self::Update(set, _) | Self::Repack(Some(set), _) => Some(set),
+            Self::Delete(_) | Self::Repack(None, _) => None,
+        }
+    }
+
     fn apply(
         &self,
         tx: &Connection,

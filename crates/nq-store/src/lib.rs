@@ -1987,7 +1987,6 @@ struct ValidationState {
     /// frontiers are re-anchored before they scope any validation.
     observed_retention: Option<RetentionWitness>,
     /// A clean FK audit carried through this handle's last qualified expiry.
-    expiry_fk_baseline: Option<retention::ExpiryReferenceBaseline>,
     /// The watermark this handle verified at open or recorded itself: the
     /// only certification its incremental paths and its expiry rely on.
     certified: std::cell::RefCell<Option<Box<ValidationWatermark>>>,
@@ -2012,7 +2011,6 @@ impl Default for ValidationState {
             prior_superseded: false,
             open_retention: None,
             observed_retention: None,
-            expiry_fk_baseline: None,
             certified: std::cell::RefCell::new(None),
             run_evaluations: std::cell::RefCell::new(None),
             run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -2910,7 +2908,6 @@ impl Store {
                 None => retention::witness(&self.connection)?,
             }),
             observed_retention: None,
-            expiry_fk_baseline: None,
             certified: std::cell::RefCell::new(certified),
             run_evaluations: std::cell::RefCell::new(None),
             run_evaluations_beyond: std::cell::RefCell::new(None),
@@ -11643,7 +11640,7 @@ fn schema_fingerprint(connection: &Connection) -> Result<String, StoreError> {
     let mut statement = connection.prepare(
         "SELECT type, name, tbl_name, COALESCE(sql, '')
          FROM sqlite_schema
-         WHERE name NOT LIKE 'sqlite_%'
+         WHERE name NOT GLOB 'sqlite_*'
          ORDER BY type, name, tbl_name",
     )?;
     let rows = statement.query_map([], |row| {
@@ -16768,7 +16765,73 @@ mod tests {
     }
 
     #[test]
-    fn expiry_reuses_fk_baseline_only_on_the_proven_connection_state() {
+    fn expiry_fk_audit_isolates_composite_orphans_to_the_mutation_closure() {
+        for (suffix, in_closure) in [("window-old-0", true), ("window-recent-0", false)] {
+            let root = tempdir().unwrap();
+            let path = root.path().join("fk-closure.db");
+            let mut store = retention_window_fixture(&path, 12);
+            let before = store.retention_boundary().unwrap();
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            other.execute(
+                "INSERT INTO observation_coverage VALUES(?1,99999,0,'fixture','missing',X'7B7D')",
+                [format!("report-{suffix}")],
+            ).unwrap();
+            drop(other);
+
+            let result = store.expire_ordinary_before_promoting(
+                "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(3),
+                |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+                Some(|_: &Store, _: &ExpiryCandidates| Ok(())),
+            );
+            if in_closure {
+                let error = result.expect_err("the bounded check must refuse the touched orphan");
+                assert!(matches!(&error, StoreError::Integrity(message)
+                    if message.contains("expiry foreign-key violation") && message.contains("observation_coverage")), "{error}");
+                assert_eq!(store.retention_boundary().unwrap(), before);
+                assert_eq!(sidecar(&path).retention, store.retention_witness().unwrap());
+            } else {
+                let result = result.expect("an unrelated orphan must not force a full expiry audit");
+                assert!(result.deleted_rows > 0);
+                let error = Store::open_validating_fully(&path)
+                    .err().expect("daily full validation must detect the unrelated orphan");
+                assert!(matches!(error, StoreError::Integrity(message)
+                    if message.contains("foreign-key violations")));
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_fk_audit_falls_back_for_an_unrecognized_schema() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("unknown-fk.db");
+        let mut store = retention_window_fixture(&path, 12);
+        let before = store.retention_boundary().unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             CREATE TABLE future_edge(
+                 run_id TEXT REFERENCES watcher_runs(run_id) ON DELETE CASCADE
+             );
+             INSERT INTO future_edge VALUES('missing-run')",
+        ).unwrap();
+        let expire = |store: &mut Store| store.expire_ordinary_before_promoting(
+            "2100-01-01T00:00:00Z", "fixture-engine-rules", Some(3),
+            |_, _, _| Ok::<_, StoreError>(SemanticCertification::NotEstablished),
+            Some(|_: &Store, _: &ExpiryCandidates| Ok(())),
+        );
+        let error = expire(&mut store).expect_err("the full fallback must refuse the orphan in an unfamiliar schema");
+        assert!(matches!(error, StoreError::Integrity(message)
+            if message.contains("foreign-key violations")));
+        other.execute("DELETE FROM future_edge", []).unwrap();
+        let error = expire(&mut store).expect_err("a clean FK scan cannot authorize an unknown schema");
+        assert!(matches!(error, StoreError::Integrity(message)
+            if message.contains("schema definition fingerprint")));
+        assert_eq!(store.retention_boundary().unwrap(), before);
+    }
+
+    #[test]
+    fn expiry_still_checks_history_beyond_the_carried_frontier() {
         let root = tempdir().unwrap();
         let path = root.path().join("fk-baseline.db");
         let mut store = retention_window_fixture(&path, 12);
@@ -16781,27 +16844,8 @@ mod tests {
                 Some(|_: &Store, _: &ExpiryCandidates| Ok(())),
             )
         };
-        let first = expire(&mut store).unwrap();
-        assert!(first.candidates_remaining && first.deleted_rows > 0);
-        let audit_called = std::rc::Rc::new(std::cell::Cell::new(false));
-        let called = audit_called.clone();
-        retention::EXPIRY_TEST_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                "baseline_foreign_key_check",
-                Box::new(move |_| {
-                    called.set(true);
-                    Ok(())
-                }),
-            ));
-        });
         let second = expire(&mut store).unwrap();
-        retention::EXPIRY_TEST_HOOK.with(|slot| slot.borrow_mut().take());
         assert!(second.candidates_remaining && second.deleted_rows > 0);
-        assert_eq!(second.boundary.generation, first.boundary.generation + 1);
-        assert!(
-            !audit_called.get(),
-            "the adjacent expiry can reuse the clean FK baseline"
-        );
 
         let mut other = Connection::open(&path).unwrap();
         let tamper = other.transaction().unwrap();
@@ -16845,17 +16889,6 @@ mod tests {
             if message.contains("status_events has an undeclared retained coverage gap")));
         assert_eq!(store.retention_boundary().unwrap(), second.boundary);
 
-        other
-            .execute_batch(
-                "PRAGMA foreign_keys=OFF;
-             INSERT INTO evaluation_watermarks VALUES('missing-evaluation','fixture-a',0,NULL)",
-            )
-            .unwrap();
-        let error = expire(&mut store).expect_err("an external orphan invalidates the baseline");
-        assert!(
-            matches!(error, StoreError::Integrity(message) if message.contains("foreign-key violations"))
-        );
-        assert_eq!(store.retention_boundary().unwrap(), second.boundary);
         assert_eq!(sidecar(&path).retention, store.retention_witness().unwrap());
     }
 
@@ -16908,11 +16941,11 @@ mod tests {
     }
 
     #[test]
-    fn retention_baseline_fk_preparation_does_not_exclude_saved_check_writer() {
+    fn retention_snapshot_preparation_does_not_exclude_saved_check_writer() {
         let root=tempfile::tempdir().unwrap();let path=root.path().join("retention-window.db");
         let mut store=retention_window_fixture(&path,12);
         let before=store.retention_boundary().unwrap();let writer_path=path.clone();
-        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("baseline_foreign_key_check",Box::new(move |_| {
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("snapshot_reference_preparation",Box::new(move |_| {
             let began=std::time::Instant::now();
             let result=std::thread::spawn(move || {
                 let mut writer=Store::open(&writer_path)?;
@@ -16934,10 +16967,10 @@ mod tests {
     }
 
     #[test]
-    fn retention_foreign_generation_during_baseline_refuses_second_retirement() {
+    fn retention_foreign_generation_during_snapshot_refuses_second_retirement() {
         let root=tempfile::tempdir().unwrap();let path=root.path().join("foreign-retirement.db");
         let mut store=retention_window_fixture(&path,12);let other=path.clone();
-        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("baseline_foreign_key_check",Box::new(move |_| {
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("snapshot_reference_preparation",Box::new(move |_| {
             std::thread::spawn(move || {
                 let mut writer=Store::open(other)?;
                 let retired=writer.expire_ordinary_before("2100-01-01T00:00:00Z")?;
@@ -17014,6 +17047,7 @@ mod tests {
             let reports:i64=store.connection.query_row("SELECT COUNT(*) FROM admitted_reports",[],|r|r.get(0)).unwrap();
             let orphan="INSERT INTO evaluation_watermarks VALUES('missing-evaluation','fixture-a',0,NULL)";
             if malformed {
+                store.connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
                 let c=Connection::open(&path).unwrap();c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();c.execute_batch(orphan).unwrap();
             } else {
                 retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("commit_boundary",Box::new(move |c| {

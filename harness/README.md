@@ -83,6 +83,11 @@ times and I/O sampled from `/proc/PID/io` when stderr reports phase
 boundaries. Short or adjacent phases can race those samples. Samples after
 the process has exited are unavailable. Use the final Linux process block
 input count for total reads and the phase samples to locate large reads.
-The process row also contains cgroup memory event deltas
-and file refaults. Aborted or refused commands leave their private evidence
-without a complete receipt.
+Use `--expect-fk-audit bounded` for the bounded build to require one
+`expiry.bounded_foreign_key_check` phase and its read sample for each
+committed batch. The cycle summary includes per-audit sampled read bytes
+under `fk_audit_sampled_read_bytes`. For a cold baseline with one batch,
+`--expect-fk-audit full` requires the corresponding full audit sample.
+The process row also contains cgroup memory event deltas and file refaults.
+Aborted or refused commands leave their private evidence without a complete
+receipt.
