@@ -25,6 +25,7 @@ HORIZON = 604800
 QUANTUM = dt.timedelta(hours=1)
 WATERMARK = ".validation-watermark.json"
 RETENTION_FIELDS = ("generation", "evaluation_floor", "report_floor", "intake_floor", "status_floor")
+RUST = "1.94.0"
 
 
 def metadata(db, *, quiescent=False):
@@ -73,6 +74,21 @@ def parse_clock(value):
     if stamp.utcoffset() != dt.timedelta(0) or stamp.microsecond:
         raise ValueError("the benchmark clock must be UTC at whole-second precision")
     return stamp
+
+
+def installed_toolchain():
+    status = run("rustup", "show", capture_output=True).stdout
+    host = re.search(r"^Default host: (\S+)$", status, re.MULTILINE)
+    native = f"{RUST}-{host[1]}" if host else None
+    if not native or native not in status.split():
+        raise ValueError(f"install the native Rust {RUST} toolchain before benchmarking")
+    cargo = run("rustup", "which", "--toolchain", native, "cargo",
+                capture_output=True).stdout.strip()
+    return Path(cargo).resolve(strict=True).parent
+
+
+def ignore_symlinks(directory, members):
+    return [member for member in members if (Path(directory) / member).is_symlink()]
 
 
 def process_io(pid):
@@ -239,6 +255,7 @@ def main():
     if run("git", "-C", str(repo), "cat-file", "-t", args.commit,
            capture_output=True).stdout.strip() != "commit":
         parser.error("--commit must identify a local commit object")
+    toolchain_bin = installed_toolchain()
 
     output = Path(tempfile.mkdtemp(prefix="nq-expiry-cycle-", dir=root))
     print(output, flush=True)
@@ -253,20 +270,23 @@ def main():
     # Only public registry material is copied. Cargo writes all cache state to
     # its private home, with networking disabled.
     for directory in ("cache", "index"):
-        shutil.copytree(cached / "registry" / directory, cargo_home / "registry" / directory)
+        shutil.copytree(cached / "registry" / directory, cargo_home / "registry" / directory,
+                        ignore=ignore_symlinks)
     target = output / "target"
     tmp = output / "tmp"
     tmp.mkdir()
     env = dict(os.environ, CARGO_HOME=str(cargo_home), CARGO_TARGET_DIR=str(target),
-               TMPDIR=str(tmp), CARGO_NET_OFFLINE="true")
-    for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+               TMPDIR=str(tmp), CARGO_NET_OFFLINE="true",
+               PATH=str(toolchain_bin) + os.pathsep + os.environ["PATH"],
+               RUSTC=str(toolchain_bin / "rustc"))
+    for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                 "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
         env.pop(key, None)
-    toolchain = run("rustc", "+1.94.0", "-vV", cwd=source, env=env,
+    toolchain = run(str(toolchain_bin / "rustc"), "-vV", cwd=source, env=env,
                     capture_output=True).stdout.strip()
     with (output / "build.log").open("x") as log:
         scope(unit + "-build", "8G",
-              ["cargo", "+1.94.0", "build", "--release", "--offline", "--locked", "-j", "4",
+              [toolchain_bin / "cargo", "build", "--release", "--offline", "--locked", "-j", "4",
                "-p", "nq-app", "--bin", "nq"],
               cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT)
     binary = target / "release/nq"
