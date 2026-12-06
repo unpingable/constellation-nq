@@ -1631,6 +1631,347 @@ mod tests {
         }
     }
 
+    const MIB: u64 = 1024 * 1024;
+
+    fn configured(ceiling: u64) -> ConfiguredRetention {
+        ConfiguredRetention {
+            horizon_seconds: DEFAULT_HORIZON_SECONDS,
+            byte_ceiling: Some(ceiling),
+            reserve_bytes: Some(0),
+            auxiliary_bytes: Some(0),
+        }
+    }
+
+    fn persisted_capacity_bytes(path: &Path) -> Vec<u8> {
+        let read =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        read.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        read.query_row(
+            "SELECT capacity_json FROM retention_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Main and WAL bytes; a no-write operation must leave both unchanged.
+    fn store_bytes(path: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+        (
+            std::fs::read(path).unwrap(),
+            std::fs::read(sidecar(path, "-wal")).ok(),
+        )
+    }
+
+    fn closed_tiny_store() -> (tempfile::TempDir, PathBuf) {
+        let (root, path, mut store) = tiny_store();
+        store.record_status(&status(0, 1024)).unwrap();
+        drop(store);
+        (root, path)
+    }
+
+    fn is_contention(error: &StoreError) -> bool {
+        matches!(error, StoreError::Refused(crate::Refusal::Contention(_)))
+    }
+
+    #[test]
+    fn readmission_grows_the_ceiling_with_canonical_rederived_envelope() {
+        let (_root, path) = closed_tiny_store();
+        let receipt = readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), false).unwrap();
+        assert!(receipt.applied);
+        assert_eq!(receipt.outcome, "grown");
+        assert_eq!(receipt.schema, CAPACITY_READMISSION_SCHEMA);
+        let prior = &receipt.prior;
+        let current = &receipt.current;
+        assert_eq!(prior.policy.byte_ceiling, Some(8 * MIB));
+        assert_eq!(
+            current.policy,
+            CapacityPolicy {
+                byte_ceiling: Some(16 * MIB),
+                ..prior.policy.clone()
+            }
+        );
+        assert_eq!(
+            current.observed, prior.observed,
+            "admission observation kept"
+        );
+        assert_eq!(
+            current,
+            &OperatingEnvelope::derive(
+                current.policy.clone(),
+                prior.observed.clone(),
+                prior.page_size,
+                0
+            )
+            .unwrap()
+        );
+        assert!(current.max_pages > prior.max_pages);
+        let bytes = persisted_capacity_bytes(&path);
+        let document = crate::CanonicalDocument::from_canonical_bytes(bytes.clone()).unwrap();
+        assert_eq!(
+            bytes,
+            crate::CanonicalDocument::from_serializable(current)
+                .unwrap()
+                .as_bytes()
+        );
+        assert_eq!(document.digest(), receipt.current_sha256);
+        assert_ne!(receipt.prior_sha256, receipt.current_sha256);
+        assert_eq!(
+            std::fs::metadata(sidecar(&path, "-wal")).map_or(0, |metadata| metadata.len()),
+            0,
+            "re-admission leaves a truncated WAL"
+        );
+
+        let old = crate::Store::open_with_capacity(
+            &path,
+            DEFAULT_HORIZON_SECONDS,
+            Some(8 * MIB),
+            Some(0),
+            Some(0),
+        )
+        .err()
+        .expect("old configuration refused");
+        assert!(
+            old.to_string().contains("explicit re-admission required"),
+            "{old}"
+        );
+        let mut reopened = crate::Store::open_with_capacity(
+            &path,
+            DEFAULT_HORIZON_SECONDS,
+            Some(16 * MIB),
+            Some(0),
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(reopened.capacity.as_ref(), Some(current));
+        assert_eq!(max_page_count(&reopened), current.max_pages);
+        reopened.record_status(&status(1, 1024)).unwrap();
+        assert_eq!(stored_status_ids(&reopened).len(), 2);
+        reopened.validate().unwrap();
+    }
+
+    #[test]
+    fn readmission_arithmetic_matches_the_production_figures() {
+        let mut requested = policy(12 * 1024 * MIB);
+        requested.auxiliary_bytes = 64 * MIB;
+        let prior =
+            OperatingEnvelope::derive(requested.clone(), observation(200 * 1024 * MIB), 4096, 0)
+                .unwrap();
+        assert_eq!(prior.max_pages, 1_558_061);
+        requested.byte_ceiling = Some(14 * 1024 * MIB);
+        let grown = OperatingEnvelope::derive(requested, prior.observed, 4096, 0).unwrap();
+        assert_eq!(
+            (grown.max_pages, grown.main_bytes, grown.wal_bytes),
+            (1_819_185, 7_451_381_760, 7_495_108_152)
+        );
+    }
+
+    #[test]
+    fn readmission_dry_run_and_equal_envelope_write_nothing() {
+        let (_root, path) = closed_tiny_store();
+        let before = store_bytes(&path);
+        let dry = readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), true).unwrap();
+        assert!(!dry.applied);
+        assert_eq!(dry.outcome, "would_grow");
+        assert_eq!(dry.current.policy.byte_ceiling, Some(16 * MIB));
+        assert_eq!(store_bytes(&path), before, "dry run changed store bytes");
+
+        let same = readmit_byte_ceiling(&path, 8 * MIB, &configured(8 * MIB), false).unwrap();
+        assert!(!same.applied);
+        assert_eq!(same.outcome, "unchanged");
+        assert_eq!(same.current, same.prior);
+        assert_eq!(same.current_sha256, same.prior_sha256);
+        assert_eq!(
+            store_bytes(&path),
+            before,
+            "unchanged envelope was rewritten"
+        );
+    }
+
+    #[test]
+    fn readmission_refuses_while_a_writer_or_reader_holds_the_store() {
+        let (_root, path) = closed_tiny_store();
+        let before = store_bytes(&path);
+        let request =
+            |dry_run| readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), dry_run);
+
+        let open = crate::Store::open(&path).unwrap();
+        for dry_run in [true, false] {
+            let error = request(dry_run).unwrap_err();
+            assert!(is_contention(&error), "{error:?}");
+        }
+        drop(open);
+
+        let reader = hold_reader(&path);
+        let error = request(false).unwrap_err();
+        assert!(is_contention(&error), "{error:?}");
+        reader.execute_batch("ROLLBACK").unwrap();
+        drop(reader);
+
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let error = request(false).unwrap_err();
+        assert!(is_contention(&error), "{error:?}");
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+
+        let guard = operation_guard(&path).unwrap();
+        let started = std::time::Instant::now();
+        let error = request(false).unwrap_err();
+        assert!(is_contention(&error), "{error:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "waited"
+        );
+        drop(guard);
+
+        assert_eq!(store_bytes(&path), before, "a refusal wrote");
+        assert!(request(false).unwrap().applied);
+    }
+
+    #[test]
+    fn readmission_refuses_shrink_and_ceilings_below_current_pages() {
+        let (_root, path) = closed_tiny_store();
+        readmit_byte_ceiling(&path, 32 * MIB, &configured(32 * MIB), false).unwrap();
+        let before = store_bytes(&path);
+        let shrink =
+            readmit_byte_ceiling(&path, 16 * MIB, &configured(16 * MIB), false).unwrap_err();
+        assert!(
+            matches!(&shrink, StoreError::Invariant(text) if text.contains("only grows")),
+            "{shrink:?}"
+        );
+        let tiny = readmit_byte_ceiling(&path, MIB, &configured(MIB), false).unwrap_err();
+        assert!(
+            matches!(tiny, StoreError::Refused(crate::Refusal::Capacity(_))),
+            "{tiny:?}"
+        );
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    #[test]
+    fn readmission_refuses_configuration_that_does_not_state_the_new_policy() {
+        let (_root, path) = closed_tiny_store();
+        let before = store_bytes(&path);
+        let mut stale = configured(8 * MIB);
+        let mut horizon = configured(16 * MIB);
+        horizon.horizon_seconds += 1;
+        let mut automatic_reserve = configured(16 * MIB);
+        automatic_reserve.reserve_bytes = None;
+        let mut auxiliary = configured(16 * MIB);
+        auxiliary.auxiliary_bytes = None;
+        for configuration in [
+            &mut stale,
+            &mut horizon,
+            &mut automatic_reserve,
+            &mut auxiliary,
+        ] {
+            let error = readmit_byte_ceiling(&path, 16 * MIB, configuration, false).unwrap_err();
+            assert!(
+                matches!(&error, StoreError::Invariant(text)
+                    if text.contains("[retention].byte_ceiling = 16777216")),
+                "{error:?}"
+            );
+        }
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    /// Replace the persisted envelope of a closed store, canonically.
+    fn persist_envelope(path: &Path, envelope: &OperatingEnvelope) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE retention_state SET capacity_json=?1 WHERE singleton=1",
+                [crate::CanonicalDocument::from_serializable(envelope)
+                    .unwrap()
+                    .as_bytes()],
+            )
+            .unwrap();
+        connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+
+    #[test]
+    fn readmission_refuses_when_the_filesystem_reserve_would_not_admit() {
+        let (_root, path) = closed_tiny_store();
+        // Recorded admission saw far more free space than exists now, with an
+        // explicit reserve equal to today's free bytes: the persisted envelope
+        // is internally consistent, but growth cannot keep the reserve.
+        let now = observe(&path).unwrap();
+        let mut admitted = now.clone();
+        admitted.available_bytes += 64 * 1024 * MIB;
+        let policy = CapacityPolicy {
+            horizon_seconds: DEFAULT_HORIZON_SECONDS,
+            byte_ceiling: Some(8 * MIB),
+            reserve_bytes: now.available_bytes,
+            reserve_is_automatic: false,
+            auxiliary_bytes: 0,
+        };
+        let envelope = OperatingEnvelope::derive(policy, admitted, 4096, 0).unwrap();
+        persist_envelope(&path, &envelope);
+        let before = store_bytes(&path);
+        let configuration = ConfiguredRetention {
+            reserve_bytes: Some(now.available_bytes),
+            ..configured(1024 * MIB)
+        };
+        let error = readmit_byte_ceiling(&path, 1024 * MIB, &configuration, false).unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Refused(crate::Refusal::Capacity(text))
+                if text.contains("reserve")),
+            "{error:?}"
+        );
+        assert_eq!(store_bytes(&path), before);
+    }
+
+    #[test]
+    fn readmission_refuses_when_the_file_limit_would_not_admit() {
+        let (_root, path) = closed_tiny_store();
+        let before = store_bytes(&path);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "capacity::tests::readmission_file_limit_helper",
+                "--ignored",
+            ])
+            .env("NQ_READMISSION_FILE_LIMIT_FIXTURE", &path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        assert_eq!(store_bytes(&path), before);
+        assert!(
+            readmit_byte_ceiling(&path, 32 * MIB, &configured(32 * MIB), false)
+                .unwrap()
+                .applied
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess qualification helper"]
+    fn readmission_file_limit_helper() {
+        let Ok(path) = std::env::var("NQ_READMISSION_FILE_LIMIT_FIXTURE") else {
+            return;
+        };
+        nix::sys::resource::setrlimit(Resource::RLIMIT_FSIZE, 4 * MIB, 4 * MIB).unwrap();
+        let error = readmit_byte_ceiling(Path::new(&path), 32 * MIB, &configured(32 * MIB), false)
+            .unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Refused(crate::Refusal::Capacity(text))
+                if text.contains("per-file limit")),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn capacity_inspection_is_schema_checked_without_claiming_history_integrity() {
         let (_root, path, store) = tiny_store();
@@ -2267,6 +2608,234 @@ fn policy_for_restore(
         Some(prior.auxiliary_bytes),
         target,
     )
+}
+
+/// Receipt schema for an explicit capacity re-admission.
+pub const CAPACITY_READMISSION_SCHEMA: &str = "nq.capacity_readmission.v1";
+
+/// The operator's configured `[retention]` intent, exactly as the config
+/// file states it (absent values stay absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredRetention {
+    /// `[retention].horizon_seconds`.
+    pub horizon_seconds: u64,
+    /// `[retention].byte_ceiling`.
+    pub byte_ceiling: Option<u64>,
+    /// `[retention].reserve_bytes`.
+    pub reserve_bytes: Option<u64>,
+    /// `[retention].auxiliary_bytes`.
+    pub auxiliary_bytes: Option<u64>,
+}
+
+/// Receipt of an explicit offline byte-ceiling re-admission.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapacityReadmission {
+    /// Always [`CAPACITY_READMISSION_SCHEMA`].
+    pub schema: String,
+    /// Database whose persisted envelope was inspected.
+    pub database: PathBuf,
+    /// Whether the replacement envelope was committed.
+    pub applied: bool,
+    /// `grown` (applied), `would_grow` (dry run) or `unchanged`.
+    pub outcome: String,
+    /// Envelope persisted before this operation.
+    pub prior: OperatingEnvelope,
+    /// Envelope persisted after this operation (or that would be).
+    pub current: OperatingEnvelope,
+    /// SHA-256 of the prior canonical `capacity_json` bytes.
+    pub prior_sha256: String,
+    /// SHA-256 of the replacement canonical `capacity_json` bytes.
+    pub current_sha256: String,
+    /// Main-file pages when admitted.
+    pub page_count: u64,
+    /// Free pages within `page_count` when admitted.
+    pub freelist_count: u64,
+    /// Current filesystem and file-limit observation the replacement envelope
+    /// was checked against. The envelope keeps its original admission
+    /// observation in `current.observed`.
+    pub admission_check_observation: CapacityObservation,
+    /// RFC 3339 time of the decision.
+    pub readmitted_at: String,
+}
+
+/// Raise the persisted byte ceiling of an offline store.
+///
+/// Only `byte_ceiling` changes: horizon, reserve, reserve origin, auxiliary
+/// allowance and the original admission observation are kept, and every
+/// derived field is re-derived with [`OperatingEnvelope::derive`]. The
+/// replacement must admit the current filesystem and per-file limit exactly
+/// as [`OperatingEnvelope::preflight`] does, must not lower `max_pages` or the
+/// aggregate ceiling, and `configured` must already state the new ceiling and
+/// otherwise the persisted policy.
+///
+/// The store must be offline: the cooperating operation guard is taken
+/// without waiting and the database is read under SQLite's exclusive locking
+/// mode with no busy wait, so any other open connection (reader or writer, in
+/// any process) refuses the operation as contention. A dry run writes nothing.
+#[allow(clippy::too_many_lines)]
+pub fn readmit_byte_ceiling(
+    path: &Path,
+    byte_ceiling: u64,
+    configured: &ConfiguredRetention,
+    dry_run: bool,
+) -> Result<CapacityReadmission, StoreError> {
+    if !path.is_file() || std::fs::metadata(path)?.len() == 0 {
+        return Err(StoreError::NotInitialized(path.to_path_buf()));
+    }
+    let observed = observe(path)?;
+    if observed.file_limit_bytes.is_some_and(|limit| limit < 8192) {
+        return Err(refusal(
+            "per-file limit cannot admit re-admission inspection",
+        ));
+    }
+    let _guard = operation_guard_with_timeout(path, std::time::Duration::ZERO)?;
+    if bootstrap_preflight(path)?.is_some() {
+        return Err(envelope_fault(
+            "store has a hot rollback journal; open it normally once before re-admission",
+        ));
+    }
+    let mut connection = exclusive_connection(path)?;
+    let bytes: Vec<u8> = connection
+        .query_row(
+            "SELECT capacity_json FROM retention_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(exclusive_contention)?;
+    let prior_document = crate::CanonicalDocument::from_canonical_bytes(bytes.clone())?;
+    let prior: OperatingEnvelope = serde_json::from_slice(&bytes).map_err(|error| {
+        StoreError::Invariant(format!("persisted capacity envelope invalid: {error}"))
+    })?;
+    let page_size: u64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let page_count: u64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let freelist_count: u64 =
+        connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    let consistent = OperatingEnvelope::derive(
+        prior.policy.clone(),
+        prior.observed.clone(),
+        prior.page_size,
+        0,
+    )?;
+    if consistent != prior || prior.schema_version != 2 || prior.page_size != page_size {
+        return Err(envelope_fault(
+            "persisted envelope fields disagree with derivation",
+        ));
+    }
+    let policy = CapacityPolicy {
+        byte_ceiling: Some(byte_ceiling),
+        ..prior.policy.clone()
+    };
+    if configured.byte_ceiling != Some(byte_ceiling)
+        || resolve_policy(
+            configured.horizon_seconds,
+            configured.byte_ceiling,
+            configured.reserve_bytes,
+            configured.auxiliary_bytes,
+            &prior.observed,
+        )? != policy
+    {
+        return Err(StoreError::Invariant(format!(
+            "configuration does not state the re-admitted policy; set [retention].byte_ceiling = \
+             {byte_ceiling} and keep horizon_seconds, reserve_bytes and auxiliary_bytes as \
+             persisted (horizon_seconds = {}, reserve_bytes = {}, auxiliary_bytes = {}), then \
+             rerun",
+            prior.policy.horizon_seconds,
+            if prior.policy.reserve_is_automatic {
+                "absent (automatic)".to_owned()
+            } else {
+                prior.policy.reserve_bytes.to_string()
+            },
+            prior.policy.auxiliary_bytes,
+        )));
+    }
+    let current = OperatingEnvelope::derive(policy, prior.observed.clone(), page_size, page_count)?;
+    if current.max_pages < prior.max_pages || current.aggregate_bytes < prior.aggregate_bytes {
+        return Err(StoreError::Invariant(format!(
+            "re-admission only grows the envelope: requested max_pages {} and aggregate {} \
+             are below persisted max_pages {} or aggregate {}",
+            current.max_pages, current.aggregate_bytes, prior.max_pages, prior.aggregate_bytes
+        )));
+    }
+    current.preflight(path)?;
+    let admission_check_observation = observe(path)?;
+    let current_document = crate::CanonicalDocument::from_serializable(&current)?;
+    let unchanged = current == prior;
+    let mut receipt = CapacityReadmission {
+        schema: CAPACITY_READMISSION_SCHEMA.to_owned(),
+        database: path.to_path_buf(),
+        applied: false,
+        outcome: if unchanged { "unchanged" } else { "would_grow" }.to_owned(),
+        prior,
+        current,
+        prior_sha256: prior_document.digest().to_owned(),
+        current_sha256: current_document.digest().to_owned(),
+        page_count,
+        freelist_count,
+        admission_check_observation,
+        readmitted_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    };
+    if unchanged || dry_run {
+        return Ok(receipt);
+    }
+    configure(&connection, &receipt.current)?;
+    checkpoint_before_write(&connection, path, &receipt.current)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
+    let latest: Vec<u8> = transaction.query_row(
+        "SELECT capacity_json FROM retention_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if latest != bytes {
+        return Err(contention("capacity envelope changed after inspection"));
+    }
+    transaction.execute(
+        "UPDATE retention_state SET capacity_json=?1 WHERE singleton=1",
+        [current_document.as_bytes()],
+    )?;
+    transaction.commit()?;
+    checkpoint_before_write(&connection, path, &receipt.current)?;
+    drop(connection);
+    receipt.applied = true;
+    "grown".clone_into(&mut receipt.outcome);
+    Ok(receipt)
+}
+
+/// A read/write connection that has taken SQLite's exclusive database lock.
+/// Every other connection to a WAL database holds a shared lock once it has
+/// read, so any open reader or writer makes this refuse immediately.
+fn exclusive_connection(path: &Path) -> Result<Connection, StoreError> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    connection.pragma_update(None, "cache_spill", "OFF")?;
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
+    connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+    let mode: String =
+        connection.query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("exclusive") {
+        return Err(envelope_fault("SQLite refused exclusive locking mode"));
+    }
+    Ok(connection)
+}
+
+fn exclusive_contention(error: rusqlite::Error) -> StoreError {
+    match &error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            contention(format!(
+                "another reader or writer holds the store; stop every consumer first ({error})"
+            ))
+        }
+        _ => StoreError::from(error),
+    }
 }
 
 // SQLite first rollback header bounds original dbSize; later journal records

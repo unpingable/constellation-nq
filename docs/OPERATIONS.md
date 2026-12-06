@@ -1446,6 +1446,52 @@ in `nq.db-wal` (after a refused stop checkpoint, or after any `nq` CLI write).
 If a file-level copy is unavoidable, take it while no `nq` process runs and
 copy `nq.db` and `nq.db-wal` together; `nq backup` has no such caveat.
 
+## Raise the store byte ceiling
+
+`nq admin readmit-envelope` raises the persisted capacity ceiling of an
+existing store. It is offline and growth only; see
+[retention.md](retention.md#raise-the-byte-ceiling-offline) for exactly what
+it changes and refuses.
+
+1. Stop the writer and every consumer of the store. Stopping a timer does not
+   stop a service it already started: check that each timer-triggered service
+   has exited, not only that its timer is inactive.
+
+   ```sh
+   sudo systemctl stop nqd.service
+   systemctl list-units --state=active,activating,deactivating 'nq*'
+   sudo fuser -v /var/lib/nq/nq.db /var/lib/nq/nq.db-wal  # expect no users
+   ```
+
+2. Take a backup (see [Backup](#backup)) and keep it with its digest. It is
+   the only rollback.
+3. Edit `[retention].byte_ceiling` in the configuration to the new value.
+   Leave `horizon_seconds`, `reserve_bytes` and `auxiliary_bytes` as they
+   are.
+4. Dry-run, then apply, under the service's limits (the per-file limit check
+   must see the same `LimitFSIZE` the service will run with):
+
+   ```sh
+   nq_helper_command --config /etc/nq/nq.toml --json \
+     admin readmit-envelope --byte-ceiling 15032385536 --dry-run
+   nq_helper_command --config /etc/nq/nq.toml --json \
+     admin readmit-envelope --byte-ceiling 15032385536 \
+     > /var/lib/nq/backups/readmission-$(date -u +%Y%m%dT%H%M%SZ).json
+   ```
+
+   Keep the receipt (`"applied": true`) with the backup.
+5. Verify, then restart the writer and consumers:
+
+   ```sh
+   nq_helper_command --config /etc/nq/nq.toml doctor
+   nq_helper_command --config /etc/nq/nq.toml admin validate --full
+   sudo systemctl start nqd.service
+   ```
+
+There is no shrink. To roll back, restore the previous configuration and the
+pre-change backup (see [Restore](#restore)); the old configuration is refused
+against the grown store.
+
 ## Restore
 
 Restore validates the source and refuses to replace an existing destination.
