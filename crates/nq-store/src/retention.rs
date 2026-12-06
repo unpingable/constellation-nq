@@ -680,8 +680,9 @@ pub(crate) fn non_anchor_run_condition(
 /// terminal exactly as `public_notification_status_v1` reports it: an attempt
 /// delivered, or its attempts reached `max_attempts`. A legacy `failed`
 /// attempt below `max_attempts` reads as pending there and keeps custody
-/// here. `unknown` and pending keep it.
-const CUSTODY_TERMINAL: &str = "((EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND EXISTS(SELECT 1 FROM notification_delivery_events d WHERE d.notification_id=o.notification_id AND d.outcome IN ('accepted','refused','failed'))) OR (NOT EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND (EXISTS(SELECT 1 FROM notification_attempts a WHERE a.notification_id=o.notification_id AND a.outcome='delivered') OR (SELECT COUNT(*) FROM notification_attempts a WHERE a.notification_id=o.notification_id)>=o.max_attempts)))";
+/// here. Pending and ordinary `unknown` keep it. Administrative settlements
+/// release custody after their binding is verified.
+const CUSTODY_TERMINAL: &str = "((EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND EXISTS(SELECT 1 FROM notification_delivery_events d WHERE d.notification_id=o.notification_id AND (d.outcome IN ('accepted','refused','failed') OR (d.outcome='unknown' AND json_extract(CAST(d.detail_json AS TEXT), '$.schema')='nq.notification_settlement.v1')))) OR (NOT EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND (EXISTS(SELECT 1 FROM notification_attempts a WHERE a.notification_id=o.notification_id AND a.outcome='delivered') OR (SELECT COUNT(*) FROM notification_attempts a WHERE a.notification_id=o.notification_id)>=o.max_attempts)))";
 
 /// Evidence row `v` of finding event `f` re-cites a report that an earlier
 /// event of the same finding cited at or before the finding's latest
@@ -938,6 +939,7 @@ impl Store {
     pub fn retention_report(&self) -> Result<RetentionReport, StoreError> {
         let b = self.retention_boundary()?;
         let c = &self.connection;
+        crate::settlement::for_notification_settlements(c, Scope::FULL, |_, _| {})?;
         let cutoff: Option<String> =
             c.query_row("SELECT cutoff FROM retention_state WHERE singleton=1", [], |r| r.get(0))?;
         let horizon_seconds = self
@@ -969,7 +971,9 @@ impl Store {
             "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL AND NOT {CUSTODY_TERMINAL}"
         );
         report.custody_pending_events = count(&custody)?;
-        report.custody_unknown_events = count("SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o JOIN notification_delivery_events d ON d.notification_id=o.notification_id WHERE o.finding_event_id IS NOT NULL AND d.outcome='unknown'")?;
+        report.custody_unknown_events = count(
+            "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o JOIN notification_delivery_events d ON d.notification_id=o.notification_id WHERE o.finding_event_id IS NOT NULL AND d.outcome='unknown' AND COALESCE(json_extract(CAST(d.detail_json AS TEXT), '$.schema'), '')<>'nq.notification_settlement.v1'",
+        )?;
         report.custody_bound_notifications =
             count("SELECT COUNT(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL")?;
         report.custody_unbound_notifications =
@@ -1576,6 +1580,7 @@ impl Store {
                 crate::validate_stored_digests(&tx, Scope::FULL)?;
             }
         }
+        crate::settlement::for_notification_settlements(&tx, Scope::FULL, |_, _| {})?;
         let before = boundary(&tx)?;
         drop(locked_timing);
         // The lookup also bounds planning's candidate-link probes. Build it
@@ -2220,7 +2225,7 @@ mod planning_tests {
                 CREATE TABLE local_successor_acquisition_intents(run_id TEXT);
                 CREATE TABLE notification_outbox(notification_id TEXT PRIMARY KEY,finding_event_id TEXT,max_attempts INTEGER);
                 CREATE TABLE notification_delivery_intents(notification_id TEXT);
-                CREATE TABLE notification_delivery_events(notification_id TEXT,outcome TEXT);
+                CREATE TABLE notification_delivery_events(notification_id TEXT,outcome TEXT,detail_json BLOB DEFAULT '{}');
                 CREATE TABLE notification_attempts(notification_id TEXT,outcome TEXT);").unwrap();
             let detail = br#"{"profile":"p","context":{"subject":"s","scope":{},"vantage":{}},"result":{"condition":"c"}}"#;
             for n in 1..=unrelated {
@@ -2244,11 +2249,20 @@ mod planning_tests {
                 "duplicates" => {
                     c.execute_batch("INSERT INTO saved_check_events VALUES('old','passed')").unwrap();
                 }
-                "pending" | "unknown" | "accepted" => {
+                "pending" | "unknown" | "accepted" | "settled" => {
                     c.execute_batch("INSERT INTO notification_outbox VALUES('n','opened',3)").unwrap();
                     if mode!="pending" {
                         c.execute_batch("INSERT INTO notification_delivery_intents VALUES('n')").unwrap();
-                        c.execute("INSERT INTO notification_delivery_events VALUES('n',?1)",[mode]).unwrap();
+                        let (outcome, detail) = if mode == "settled" {
+                            ("unknown", r#"{"schema":"nq.notification_settlement.v1"}"#)
+                        } else {
+                            (mode, "{}")
+                        };
+                        c.execute(
+                            "INSERT INTO notification_delivery_events VALUES('n',?1,?2)",
+                            params![outcome, detail],
+                        )
+                        .unwrap();
                     }
                 }
                 "claimed" | "completed_claim" => {
@@ -2280,16 +2294,39 @@ mod planning_tests {
             c.progress_handler(100,None::<fn()->bool>);
             (count,work.load(Ordering::Relaxed))
         }
-        let mut history_scans=Vec::new();
-        for (mode,expected) in [("none",0),("closed",1),("saved_only",1),("duplicates",1),
-            ("pending",0),("unknown",0),("accepted",1),("claimed",0),("completed_claim",1),
-            ("native_evaluation",0),("native_run",0),("successor",0),("newest",0),("compact",0),
-            ("above_floor",0),("two",2)] {
-            let (small,small_work)=probe(32,mode);let (large,large_work)=probe(4096,mode);
-            assert_eq!(small,expected,"{mode}: exact released count");
-            assert_eq!(large,expected,"{mode}: unrelated history changes no obligation");
-            println!("released mode={mode} count={large} ticks small={small_work} large={large_work}");
-            if large_work>small_work*2+8 { history_scans.push((mode,small_work,large_work)); }
+        let mut history_scans = Vec::new();
+        for (mode, expected) in [
+            ("none", 0),
+            ("closed", 1),
+            ("saved_only", 1),
+            ("duplicates", 1),
+            ("pending", 0),
+            ("unknown", 0),
+            ("accepted", 1),
+            ("settled", 1),
+            ("claimed", 0),
+            ("completed_claim", 1),
+            ("native_evaluation", 0),
+            ("native_run", 0),
+            ("successor", 0),
+            ("newest", 0),
+            ("compact", 0),
+            ("above_floor", 0),
+            ("two", 2),
+        ] {
+            let (small, small_work) = probe(32, mode);
+            let (large, large_work) = probe(4096, mode);
+            assert_eq!(small, expected, "{mode}: exact released count");
+            assert_eq!(
+                large, expected,
+                "{mode}: unrelated history changes no obligation"
+            );
+            println!(
+                "released mode={mode} count={large} ticks small={small_work} large={large_work}"
+            );
+            if large_work > small_work * 2 + 8 {
+                history_scans.push((mode, small_work, large_work));
+            }
         }
         assert!(history_scans.is_empty(),"released-root detection rescans unrelated evaluation history: {history_scans:?}");
     }

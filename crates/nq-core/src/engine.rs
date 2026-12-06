@@ -13672,22 +13672,23 @@ fn project_notification_delivery_status(
             }
             failures.push(serde_json::Value::Object(projected));
         }
-        routes.insert(
-            route.clone(),
-            json!({
-                "counts": {
-                    "pending": counts.pending,
-                    "claimed_without_outcome": counts.claimed_without_outcome,
-                    "refused": counts.refused,
-                    "failed": counts.failed,
-                    "unknown": counts.unknown,
-                    "accepted": counts.accepted,
-                },
-                "unresolved_failure_count": counts.unresolved.len(),
-                "unresolved_failures": failures,
-                "newest_accepted_at": counts.newest_accepted_at,
-            }),
-        );
+        let mut route_status = json!({
+            "counts": {
+                "pending": counts.pending,
+                "claimed_without_outcome": counts.claimed_without_outcome,
+                "refused": counts.refused,
+                "failed": counts.failed,
+                "unknown": counts.unknown,
+                "accepted": counts.accepted,
+            },
+            "unresolved_failure_count": counts.unresolved.len(),
+            "unresolved_failures": failures,
+            "newest_accepted_at": counts.newest_accepted_at,
+        });
+        if !counts.settlements.is_empty() {
+            route_status["settlements"] = json!(counts.settlements);
+        }
+        routes.insert(route.clone(), route_status);
     }
     let (state, code) = if unresolved_total > 0 {
         (HealthState::Degraded, "delivery_failure_unresolved")

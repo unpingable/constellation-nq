@@ -374,6 +374,11 @@ pub struct RestoreArgs {
 /// Administrative maintenance.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
+    /// Settle retained notification custody on a stopped, unfenced store.
+    SettleNotification(crate::settlement_cli::SettleNotification),
+    /// Close unfinished saved-check claims on a stopped, unfenced store.
+    SettleSavedCheckClaim(crate::settlement_cli::SettleSavedCheckClaim),
+
     /// Run the scheduled ordinary-history expiry when it is due, exactly as a
     /// local successor acquisition would before its collection, so a caller
     /// can run it before sealing an acquisition. Not due: reports `deferred`
@@ -870,6 +875,7 @@ fn saved_check_command(
             let observed_at = chrono::DateTime::parse_from_rfc3339(&source_observed_at)
                 .context("source_observed_at must be an explicit RFC3339 timestamp")?
                 .with_timezone(&chrono::Utc);
+            let _custody = crate::ownership::custody_writer(&config.database_path)?;
             let mut store = open_configured_store(&config)?;
             let record = store
                 .saved_check_definition(&reference)?
@@ -2963,6 +2969,12 @@ fn record_full_validation(
 #[allow(clippy::too_many_lines)]
 fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -> Result<()> {
     match command {
+        AdminCommand::SettleNotification(args) => {
+            crate::settlement_cli::notification(config_path, args)
+        }
+        AdminCommand::SettleSavedCheckClaim(args) => {
+            crate::settlement_cli::saved_check(config_path, args)
+        }
         AdminCommand::ExpireDue => admin_expire_due(config_path, json_output),
         AdminCommand::Capacity => {
             let config = NqConfig::load(config_path)?;

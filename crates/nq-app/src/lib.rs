@@ -16,5 +16,6 @@ pub mod queue_cli;
 pub mod repository_cli;
 mod rollover;
 pub mod saved_check;
+mod settlement_cli;
 pub mod stage_cli;
 mod transport;

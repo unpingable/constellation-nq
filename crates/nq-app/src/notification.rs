@@ -1144,6 +1144,7 @@ fn deliver_local_with<O: LocalInboxWriteOperation>(
         "intent":original_intent,
         "directory_binding":serde_json::from_slice::<Value>(directory_binding.as_bytes())?
     }))?;
+    let _custody = crate::ownership::custody_writer(&config.database_path)?;
     let mut store = Store::open(&config.database_path)?;
     let notification_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -1368,6 +1369,7 @@ where
         Some(pager) => render_pagerduty(&intent, pager, &intent_document)?,
         None => render(route, &intent)?,
     };
+    let _custody = crate::ownership::custody_writer(&config.database_path)?;
     let mut store = Store::open(&config.database_path)?;
     let notification_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -1577,6 +1579,9 @@ fn prepare_resubmission(
         .notification_delivery_status(Some(notification_id))?
         .pop()
         .context("retained notification custody is incomplete")?;
+    if store.notification_settlement(notification_id)?.is_some() {
+        bail!("notification was administratively settled; resubmit is refused");
+    }
     let mut value: Value = serde_json::from_slice(retained.as_bytes())?;
     if value.get("schema").and_then(Value::as_str) != Some(INTENT_V2) {
         bail!(
@@ -1613,6 +1618,7 @@ pub(crate) async fn resubmit(
     stable_event_id: &str,
     enable_network: bool,
 ) -> Result<Value> {
+    let _custody = crate::ownership::custody_writer(&config.database_path)?;
     let (intent, pager, document) = prepare_resubmission(config, notification_id, stable_event_id)?;
     let route = intent.route_reference.clone();
     let mut result = submit_parsed(config, intent, pager, document, &route, enable_network).await?;
@@ -1625,6 +1631,9 @@ pub(crate) fn inspect(config: &NqConfig, id: Option<&str>) -> Result<Value> {
     let statuses = store.notification_delivery_status(id)?;
     let mut value = serde_json::to_value(&statuses)?;
     for (index, status) in statuses.iter().enumerate() {
+        if let Some(settlement) = store.notification_settlement(&status.notification_id)? {
+            value[index]["settlement"] = serde_json::to_value(settlement)?;
+        }
         let Some(retained) = store.notification_delivery_intent_by_id(&status.notification_id)?
         else {
             continue;
