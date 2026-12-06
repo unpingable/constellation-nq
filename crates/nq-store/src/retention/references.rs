@@ -153,6 +153,45 @@ pub(super) fn checks<'a>(
 mod tests {
     use super::*;
 
+    /// The bounded expiry audit relies on no trigger writing rows: a trigger
+    /// that deleted an unaudited orphan during expiry could offset SQLite's
+    /// deferred foreign-key counter and hide a new violation. The runtime
+    /// schema fingerprint pins the shipped triggers, so the canonical schema
+    /// must keep every trigger body free of writes.
+    #[test]
+    fn canonical_triggers_never_write_rows() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(crate::SCHEMA).unwrap();
+        let mut statement = connection
+            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'")
+            .unwrap();
+        let triggers: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!triggers.is_empty());
+        for (name, sql) in triggers {
+            let upper = sql.to_ascii_uppercase();
+            let body = &upper[upper.find("BEGIN").expect("trigger body")..];
+            let mut code = String::with_capacity(body.len());
+            let mut quoted = false;
+            for c in body.chars() {
+                if c == '\'' {
+                    quoted = !quoted;
+                } else if !quoted {
+                    code.push(if c.is_ascii_whitespace() { ' ' } else { c });
+                }
+            }
+            for write in ["INSERT ", "UPDATE ", "DELETE ", "REPLACE "] {
+                assert!(
+                    !code.contains(write),
+                    "trigger {name} writes rows; the bounded expiry audit assumes raise-only triggers"
+                );
+            }
+        }
+    }
+
     #[test]
     fn expiry_fk_audit_tracks_added_edges_and_refuses_actions_on_untouched_children() {
         let connection = Connection::open_in_memory().unwrap();

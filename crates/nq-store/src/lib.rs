@@ -1986,7 +1986,6 @@ struct ValidationState {
     /// whose rowids SQLite then reuses; when the boundary differs, the
     /// frontiers are re-anchored before they scope any validation.
     observed_retention: Option<RetentionWitness>,
-    /// A clean FK audit carried through this handle's last qualified expiry.
     /// The watermark this handle verified at open or recorded itself: the
     /// only certification its incremental paths and its expiry rely on.
     certified: std::cell::RefCell<Option<Box<ValidationWatermark>>>,
