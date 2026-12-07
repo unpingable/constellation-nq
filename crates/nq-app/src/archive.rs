@@ -1074,6 +1074,16 @@ pub(crate) fn seal_predecessor(
     Ok(serde_json::json!({"handoff_id": fence.handoff_id, "successor_genesis_id": successor_genesis, "archive_seal": seal}))
 }
 
+fn pause_after_replay_index_publication() -> Result<()> {
+    let Some(ready) = std::env::var_os("NQ_TEST_REPLAY_INDEX_PAUSE_READY") else {
+        return Ok(());
+    };
+    fs::write(ready, b"published")?;
+    let mut release = [0_u8; 1];
+    let _ = std::io::stdin().lock().read(&mut release)?;
+    Ok(())
+}
+
 /// Activate a configured, inactive successor from a verified archive.
 pub(crate) fn activate_successor(
     config: &NqConfig,
@@ -1144,6 +1154,7 @@ pub(crate) fn activate_successor(
             Err(error) => return Err(error).context("publish successor replay index"),
         }
         fs::File::open(parent)?.sync_all()?;
+        pause_after_replay_index_publication()?;
         successor.activate_replay_index(&digest).context("commit successor replay boundary")
     })();
     match fs::remove_file(&staging) {
