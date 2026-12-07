@@ -4,6 +4,22 @@
 `nq-*` crate, binary, schema, service, and filesystem identities unless a
 separate compatibility decision authorizes a change.
 
+Use `unpingable/constellation-nq` on GitHub and `dev/operator-beta` for
+incremental product development. Apply applicable fixes from pinned Main or Ops
+maintenance builds to that line in the same work item. Record the exact source,
+package and configuration identities for a release or maintenance deployment.
+
+A reviewed worker change is **ready for integration**. Give the integrator the
+target branch, accepted revision and scoped evidence. The integrator merges the
+reviewed result, runs the affected checks on the integrated tree and verifies
+the exact target tip by remote readback when publication is authorized. Record a
+pending publication action when the grant ends locally.
+
+Preserve correctness, authority, compatibility and recovery in ordinary
+development, versioned releases and maintenance. Use
+[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for local checks and the existing
+operations and rollover procedures for package changes, backups and recovery.
+
 Public changes must describe implemented behavior and stated limits precisely.
 Do not claim production deployment, authority transfer from classic NQ,
 complete host qualification, a general provider integration, or automatic

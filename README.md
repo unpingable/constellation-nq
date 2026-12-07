@@ -1,6 +1,6 @@
 # Constellation NQ
 
-## Current operator candidate
+## Combined operator candidate
 
 The prepared combined candidate targets Ubuntu 22.04 amd64. Use its source-free
 [operator guide](https://github.com/unpingable/unpingable-site/blob/dev/operator-beta/constellation/combined-candidate/README.md) for download verification, exact package installation,
@@ -155,6 +155,14 @@ older [docs/PLAN.md](docs/PLAN.md) is preserved as historical design material;
 where it conflicts with the north-star or sequencing record, those current
 records govern.
 
-## Beta work planning
+## Development and maintenance
 
-See the [current beta work plan](docs/BETA-WORK.md) for owned requirements, exclusions, dependencies and GitHub issues. Plan publication does not start implementation or transfer qualification.
+Use `dev/operator-beta` on `unpingable/constellation-nq` for ordinary
+incremental changes. For a package or maintenance build, record its exact
+source revision, artifact and configuration. Integrate applicable fixes back
+into the development line with the affected checks and retain rollback inputs.
+
+See [contributor guidance](AGENTS.md) for integration and
+[development checks](docs/DEVELOPMENT.md) for verification.
+The [October 2026 work plan](docs/BETA-WORK.md) records the earlier
+qualification scope and links to its owning issues.

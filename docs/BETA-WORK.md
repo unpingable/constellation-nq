@@ -1,10 +1,12 @@
 # constellation-nq beta work
 
-Planning only, recorded 2026-10-01. Work below is not started by publication of this plan. Source, package, installation, runtime and composition standing remain separate.
+Historical planning record from 2026-10-01. Use the owning issues and
+[contributor guidance](../AGENTS.md) for current work. The package, installation,
+runtime and composition claims below retain their original evidence scope.
 
-## Current state
+## State at the time
 
-Start from [`dev/operator-beta`](https://github.com/unpingable/constellation-nq/tree/dev/operator-beta), canonical product reconciliation at `16e4c2f2c1fb4329260283476a39f57cfdd320e8`. Documentation commits after that point do not select a different product base or transfer predecessor qualification.
+The plan started from [`dev/operator-beta`](https://github.com/unpingable/constellation-nq/tree/dev/operator-beta), canonical product reconciliation at `16e4c2f2c1fb4329260283476a39f57cfdd320e8`. Documentation commits after that point do not select a different product base or transfer predecessor qualification.
 
 NQ 0.2.0 includes notification delivery/replay, saved checks, resource helpers, chained schema upgrades and inert packaging. Selected CLI bounded-input ordering is repaired. Cross-build historical store continuity remains unqualified; the supported procedure exports under the old build, quarantines, re-initializes and re-admits.
 
