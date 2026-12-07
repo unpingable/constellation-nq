@@ -16,9 +16,20 @@ the exact target tip by remote readback when publication is authorized. Record a
 pending publication action when the grant ends locally.
 
 Preserve correctness, authority, compatibility and recovery in ordinary
-development, versioned releases and maintenance. Use
-[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for local checks and the existing
-operations and rollover procedures for package changes, backups and recovery.
+development, versioned releases and maintenance. Review unsafe changes for
+soundness and changes to safe helpers or state used by unsafe code for their
+effect on its assumptions. For stateful behaviour, check the transition
+model and invariants. For persistence or recovery, check whether interruption
+evidence still applies. Revisit guarantees affected by dependencies, build
+settings or targets. For defect fixes, ask whether the defect exposes an
+undocumented invariant or inadequate validation. Ordinary covered changes need
+nothing more.
+
+For consequential changes, record the property, where it must hold and what
+would falsify it. Maintaining the affected [invariant evidence](docs/INVARIANTS.md)
+is part of accepting the change. Use [Development](docs/DEVELOPMENT.md) for the
+review note and local checks, and the existing operations and rollover
+procedures for package changes, backups and recovery.
 
 Public changes must describe implemented behavior and stated limits precisely.
 Do not claim production deployment, authority transfer from classic NQ,

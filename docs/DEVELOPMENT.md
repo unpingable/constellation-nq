@@ -36,6 +36,38 @@ scripts/test_release_failure_atomicity.sh \
   0.2.4 amd64 target/release profiles
 ```
 
+## Evidence in ordinary review
+
+Use the [invariant inventory](INVARIANTS.md) and
+[review patterns](REVIEW-PATTERNS.md) for the triggers in [AGENTS.md](../AGENTS.md).
+For consequential changes, include the following in the existing change
+review or acceptance record.
+
+- **Claim and scope.** Name the contract, API or observation boundary,
+  supported configurations, and an outcome that would falsify the claim.
+- **Assumptions.** Name who or what establishes each assumption, where it must
+  hold, and which changes could invalidate it.
+- **Evidence.** Link applicable existing evidence. For executed checks, record
+  the exact revision, toolchain, target, features, relevant settings, command
+  and result. Preserve concrete counterexamples where feasible.
+- **Limits and disposition.** State the untested boundaries and decide whether
+  to reuse coverage, mark the trigger inapplicable, address a defect, or carry
+  a specific gap to its owner. Add a check only when it fills a concrete gap.
+
+Before accepting a change, confirm that affected inventory entries reflect
+the review, including any evidence that became stale. Keep the prior evaluation
+pin when the property has yet to be reevaluated. A consequential new unsafe
+abstraction also needs the capability it requires, the simpler safe
+alternatives considered, and the benefit that justifies it. Measure that
+benefit when performance is the reason.
+
+For a finding raised by an agent, use the existing separate review to examine
+the violated contract, causal path, fixture validity, reproducibility and
+interpretation. Record whether the reviewer was a human or a separate AI
+session. Existing local, release and operational checks apply at their usual
+scope. The [fortnightly retrospective](REVIEW-PATTERNS.md#fortnightly-retrospective)
+uses a sample of accepted changes to check how this practice is working.
+
 ## Runtime hardening contracts
 
 Admission and execution are separate checks. On Linux, the process launcher
