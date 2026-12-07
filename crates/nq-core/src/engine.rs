@@ -14285,6 +14285,8 @@ fn parse_severity(value: &str) -> Result<Severity, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    mod mixed_replay;
+
     include!("current_report_preparation_tests.rs");
     include!("successor_context_reuse_tests.rs");
 
