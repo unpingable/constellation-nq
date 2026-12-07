@@ -1074,6 +1074,7 @@ pub(crate) fn seal_predecessor(
     Ok(serde_json::json!({"handoff_id": fence.handoff_id, "successor_genesis_id": successor_genesis, "archive_seal": seal}))
 }
 
+#[cfg(feature = "qualification-hooks")]
 fn pause_after_replay_index_publication() -> Result<()> {
     let Some(ready) = std::env::var_os("NQ_TEST_REPLAY_INDEX_PAUSE_READY") else {
         return Ok(());
@@ -1154,6 +1155,7 @@ pub(crate) fn activate_successor(
             Err(error) => return Err(error).context("publish successor replay index"),
         }
         fs::File::open(parent)?.sync_all()?;
+        #[cfg(feature = "qualification-hooks")]
         pause_after_replay_index_publication()?;
         successor.activate_replay_index(&digest).context("commit successor replay boundary")
     })();
