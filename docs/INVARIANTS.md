@@ -39,16 +39,20 @@ power loss, broad migration and provider coverage, and live acceptance.
   schema, rules, retention witness, commitment and boundary rows. Core supplies
   the semantic certificate needed to resume.
 - **Evidence.** Source fixtures cover foreign-store refusal, changed rules and
-  bounds, stale retention and recertification after foreign expiry.
+  bounds, stale retention and recertification after foreign expiry. RUST-03
+  starts both long-lived handles with production startup certification and
+  checks the resident cursor against full replay and the list oracle after
+  each mixed append or expiry commit.
   [Store adoption](../crates/nq-store/src/lib.rs#L2952) ·
-  [Core tests](../crates/nq-core/src/engine.rs#L25947)
+  [Core tests](../crates/nq-core/src/engine.rs#L25947) ·
+  [Mixed-history fixture](../crates/nq-core/src/engine/tests/mixed_replay.rs#L459)
 - **Assumptions and gaps.** The public recording API relies on its caller to
   establish the proofs it asserts. The watermark assumes trusted store custody.
   A bounding-row check leaves changes to old unreferenced rows outside its
-  coverage. Inapplicable certification can require a full pass. Its use with a
-  resident replay cursor across mixed expiry histories remains open under RUST-03.
+  coverage. Inapplicable certification can require a full pass. The mixed
+  histories use serial commits and a pinned read snapshot for each advance.
   [Watermark contract](OPERATIONS.md#the-watermark)
-- **Last evaluated.** `2584fed` (RUST-01).
+- **Last evaluated.** `3af2656` (RUST-03, certification in mixed replay).
 
 ## Full-validation snapshot and receipt
 
@@ -77,17 +81,20 @@ power loss, broad migration and provider coverage, and live acceptance.
   deleting rows. Core schedules subsequent work from the committed state.
 - **Evidence.** Source fixtures compare indexed and scalar plans and interrupt
   expiry around lookup, transaction and commit. The .2 release notes record
-  measured savings from the bounded foreign-key audit.
+  measured savings from the bounded foreign-key audit. RUST-03 checks committed
+  generation, floor, remaining candidates, surviving islands and exact retained
+  evidence against the list oracle across local and foreign expiry batches.
   [Expiry code and fixtures](../crates/nq-store/src/retention.rs#L1550) ·
   [Crash fixtures](../crates/nq-store/src/lib.rs#L16645) ·
+  [Mixed-history fixture](../crates/nq-core/src/engine/tests/mixed_replay.rs) ·
   [Ops .2 evidence](RELEASE-NOTES-0.2.6+ops.20261206.2.md)
 - **Assumptions and gaps.** The bounded audit assumes the exact shipped schema
   and raise-only triggers and falls back to a full audit when required.
   A post-commit interruption can leave an old watermark, requiring full
   validation. The continuation budget is checked between work units. Permanent
-  identity residue consumes pages. RUST-03 covers the open question of replay
-  equivalence across batches and handles.
-- **Last evaluated.** `2584fed` (RUST-01).
+  identity residue consumes pages. The mixed histories cover batch limits 1,
+  2 and 4 on two handles with serial commits.
+- **Last evaluated.** `3af2656` (RUST-03, committed expiry in mixed replay).
 
 ## Resident replay and bounded history pages
 
@@ -100,13 +107,21 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Evidence.** Store fixtures check seeks, ordering, limits and compact-source
   exclusion. Core fixtures exercise small expiry pages, alternating resident
   engines, repeated foreign expiry and bounded per-instance replay work.
+  RUST-03 compares resident and fresh full replay against an independent
+  ordered-list oracle after every committed edge in 24 deterministic
+  two-lineage histories of 12 edges each. It checks evaluation and finding
+  heads, islands, exact retained sources and finding citations, and checks
+  one-row and exact-size pages after the fresh appends. The island-head
+  pruning mutant lost resident evaluation heads at edge 5.
   [Page fixtures](../crates/nq-store/src/history_paging_tests.rs#L172) ·
-  [Core fixtures](../crates/nq-core/src/engine.rs#L16968)
+  [Core fixtures](../crates/nq-core/src/engine.rs#L16968) ·
+  [Mixed-history fixture](../crates/nq-core/src/engine/tests/mixed_replay.rs#L619)
 - **Assumptions and gaps.** The comparison needs the same committed boundary.
-  Foreign expiry can remove or reuse rowids, release an island and interact
-  with a later append. RUST-03 is in progress to compare these mixed histories
-  at each committed edge against an independent ordered-list model.
-- **Last evaluated.** `2584fed` (RUST-01).
+  Foreign expiry can remove or reuse rowids. The matrix exercises island
+  release, compaction and subsequent appends on disposable SQLite. It assumes
+  serial commits and a host clock that does not step backward across a cutoff.
+- **Last evaluated.** `3af2656` (RUST-03, Linux x86_64, Rust 1.94.0,
+  default `nq-core` features and bundled SQLite).
 
 ## Protocol framing and byte identity
 
@@ -146,9 +161,9 @@ power loss, broad migration and provider coverage, and live acceptance.
 
 ## SQLite backup destination admission
 
-- **Property and components.** A current-store backup admits its SQLite
-  destination under the horizon, byte ceiling and auxiliary allowance in
-  the copied source snapshot. An explicit reserve carries over in bytes.
+- **Property and components.** A current-store backup or archive admits its
+  SQLite destination under the horizon, byte ceiling and auxiliary allowance
+  in the copied source snapshot. An explicit reserve carries over in bytes.
   An automatic reserve uses the destination filesystem total. The full
   envelope for the copy and its working files must fit above the reserve.
   Substituting destination defaults for a usable explicit policy or
@@ -165,19 +180,24 @@ power loss, broad migration and provider coverage, and live acceptance.
   bytes, allocation when known and policy source. The
   [cross-filesystem admin fixture](../crates/nq-app/tests/admin_lifecycle.rs)
   passed for both reserve modes on two distinct tmpfs devices, including
-  writable restore re-admission. The RUST-04 activation recovery fixture
-  passed after rollover archive creation with `TMPDIR` on 95%-used
-  `/data` and on `/tmp`, on scratch revision `3579c5bb045fee126c489ffdabab6c3f603d99f4`.
+  writable restore re-admission. On the integrated tree, the 53 store capacity
+  tests passed and the RUST-04 fixture passed through rollover archive creation
+  with `TMPDIR` on a 95%-used destination. The scratch comparison also passed
+  with `TMPDIR` on the nearly empty tmpfs after the policy fix.
+  [Archive backup call](../crates/nq-app/src/archive.rs#L867) ·
+  [Recovery fixture](../crates/nq-app/tests/archive_activation_recovery.rs)
 - **Assumptions and gaps.** SQLite provides the read snapshot. The store
   provides a consistent persisted envelope. Incompatible custody and
   separate legacy upgrade backups use destination defaults, as do
   schema-initialized fixtures without a persisted policy. Destination
   admission governs the SQLite copy only. The copy retains the persisted
   envelope, and writable restore still requires explicit admission.
-- **Last evaluated.** `be529bbed6789b391a36fb90cc9c38fc3bff0441`
-  (Rust 1.94.0, Linux x86_64, `nq-store --all-targets` and isolated
-  historical and allocation fault comparisons). The cross-filesystem
-  admin fixture was evaluated on `1ed3c8f872945db12f9df39d532a4a00fd6a60cb`.
+- **Last evaluated.** `edaa8fd` (store capacity unit tests and the
+  feature-enabled rollover archive path). The deterministic fixture,
+  `nq-store --all-targets` and isolated historical and allocation fault
+  comparisons were evaluated at `be529bb` and recorded at `57c7523`
+  (Rust 1.94.0, Linux x86_64). The cross-filesystem admin fixture ran at
+  `1ed3c8f` and the two-destination recovery comparison at `3579c5bb`.
 
 ## Daemon drain, stop record and checkpoint
 
@@ -210,16 +230,31 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Evidence.** Source fixtures cover archive interruption and replay binding
   and pin checks. The prior quiesced rehearsal at `7b0cca2` exercised fresh
   activation, successor full validation and sealed historical export.
-  [Archive activation](../crates/nq-app/src/archive.rs#L1078) ·
+  RUST-04 sends SIGKILL after replay-index publication and parent-directory
+  sync, before the SQLite binding commit. Ordinary writable cold opens
+  observe no successor binding. Both replay-predecessor checks and
+  provider-intake preflights return `predecessor is fenced for rollover`
+  and `staged successor has no active replay boundary` for the respective
+  stores. Exact retry commits one binding. The fixture then replays the
+  original historical intake and checks its receipt, acknowledgment and
+  result. Both activation retries preserve the index path, inode, digest and
+  bytes. A valid foreign index is refused on digest mismatch while its identity
+  and both stores' authority states are preserved. The digest-admission mutant
+  let the foreign index activate. The wrong-cut mutant exposed a binding on
+  cold reopen when the pause was moved after commit.
+  [Archive activation](../crates/nq-app/src/archive.rs#L1089) ·
   [Archive interruption fixture](../crates/nq-app/tests/archive_lifecycle.rs#L103) ·
+  [Activation recovery fixture](../crates/nq-app/tests/archive_activation_recovery.rs) ·
   [Replay fixtures](../crates/nq-store/src/lib.rs#L16403)
 - **Assumptions and gaps.** Correctness depends on custody of the archive,
-  exact file identity and the filesystem and SQLite contracts. RUST-04 is in
-  progress for termination after the adjacent hard link and directory sync,
-  before the activation commit, followed by cold reopen and exact retry.
-  Power loss, cross-device custody and online convergence have separate scopes.
+  exact file identity and the filesystem and SQLite contracts. RUST-04
+  establishes process-termination recovery. Panic unwinding, filesystem cache
+  loss and power loss remain untested at this cut. Cross-device custody and
+  online convergence have separate scopes.
   [Rollover procedure](ROLLOVER.md)
-- **Last evaluated.** `2584fed` (RUST-01).
+- **Last evaluated.** `edaa8fd` (RUST-04, Linux host, non-default
+  `qualification-hooks` feature).
+  `cargo test -p nq-app --features qualification-hooks --test archive_activation_recovery`
 
 ## Settlement, receipt and custody
 
@@ -289,14 +324,18 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Evidence.** A stale status pointer fixture checks refusal and rebuild.
   Finding expiry and citation-selection fixtures check retention of live
   closure, compaction of superseded support and changed citation membership.
+  RUST-03 checks finding event IDs and revisions and exact citations across
+  mixed expiry and append histories.
   [Pointer rebuild](../crates/nq-store/src/lib.rs#L5742) ·
   [Status fixture](../crates/nq-store/src/lib.rs#L21529) ·
-  [Current citation fixture](../crates/nq-store/src/current_evidence_tests.rs#L361)
+  [Current citation fixture](../crates/nq-store/src/current_evidence_tests.rs#L361) ·
+  [Mixed-history finding assertions](../crates/nq-core/src/engine/tests/mixed_replay.rs#L350)
 - **Assumptions and gaps.** Expiry protects status heads and can compact released
   support while leaving the finding pointer intact. The direct pointer-damage
   fixture exercises status. Finding evidence uses the expiry and consumer
-  cases. Mixed-history equivalence remains within RUST-03's replay scope.
-- **Last evaluated.** `2584fed` (RUST-01).
+  cases. The mixed-history oracle covers finding evidence and replay heads.
+- **Last evaluated.** `3af2656` (RUST-03, mixed-history finding evidence).
+  Status pointer evidence retains its `2584fed` survey pin.
 
 ## Prepared full and current evidence
 
@@ -315,7 +354,8 @@ power loss, broad migration and provider coverage, and live acceptance.
   on its originating handle. Otherwise the writer compares the complete rows
   or reselects and compares the current head and support. A compact absolute
   head requires full preparation. The current proof is scoped to its eligible
-  question. Mixed-expiry histories remain within RUST-03's replay scope.
+  question. The RUST-03 oracle queries retained evidence directly and leaves
+  prepared-source reuse to the dedicated fixtures above.
 - **Last evaluated.** `2584fed` (RUST-01).
 
 ## Watcher binding materialization
@@ -336,20 +376,17 @@ power loss, broad migration and provider coverage, and live acceptance.
   expected active digest. The simulated reopen covers the interval after
   intent commit and before filesystem work. Direct interruption at either
   commit, between filesystem steps, or before directory sync or completion
-  remains open, as does power-loss behaviour. RUST-04 concerns the separate
-  successor-index activation.
+  remains open, as does power-loss behaviour.
 - **Last evaluated.** `2584fed` (RUST-01).
 
 ## Open validation issues
 
-- **RUST-03 (in progress).** Resident versus cold replay across batched
-  local and foreign expiry, island release and append. Compare both
-  implementation paths with the independent model after each committed edge
-  on disposable SQLite. Record the history, bounds and sensitivity check.
-- **RUST-04 (in progress).** Interrupted successor activation after replay-index
-  publication. Independently reopen both stores, check the predecessor fence
-  and inactive successor, then exercise exact retry, mismatch refusal and
-  post-commit retry. The process interruption scope leaves power loss open.
+- **Notification fixture permissions.** Nine `nq-app` notification tests fail
+  under inherited umask `0002` because the runtime ancestry guard refuses
+  fixture ancestors created with group-writable mode `0775`. The backup lane
+  reproduced the same nine failures on untouched `3af2656` and all 47 passed
+  there with umask `0022`. This fixture gap predates the backup change.
+  [Notification tests](../crates/nq-app/src/notification.rs#L1703)
 - **Existing stop remediation.** The queued writable-reopen progress defect has
   its own owner and recovery evidence. The exact live hang attribution remains
   with that work.

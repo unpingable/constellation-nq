@@ -20,18 +20,58 @@ Check where existing tests actually interrupt the operation.
 
 **Provenance.** NQ RUST-01 at `2584fed` identified the adjacent replay-index
 hard link and directory sync before `activate_replay_index` commits. The
-shipped-binary interruption fixture stops archive staging, a different boundary.
-The source keeps the predecessor fenced and refuses successor acquisition
-until the database binding exists. Exact retry rebuilds the index and must
-match the already published file before committing a binding. RUST-04 is exercising
-this coverage gap with independent reopen, exact retry, mismatch refusal and
-post-commit retry. The survey established the source window and evidence gap.
-The outcome of interruption remains open, and a process-kill fixture has
-process-interruption scope.
-[Publication](../crates/nq-app/src/archive.rs#L1139) ·
+earlier shipped-binary interruption fixture stops archive staging. RUST-04
+landed as `ffa8f52` through `edaa8fd` to exercise the later activation cut.
+[Publication](../crates/nq-app/src/archive.rs#L1152) ·
 [Activation](../crates/nq-store/src/lib.rs#L2320) ·
-[Archive interruption fixture](../crates/nq-app/tests/archive_lifecycle.rs#L103) ·
+[Archive interruption fixture](../crates/nq-app/tests/archive_lifecycle.rs#L103)
+
+### Worked note on successor activation after replay-index publication
+
+RUST-04 observes the published sidecar and its matching staging inode before
+sending SIGKILL. Ordinary writable cold opens show the predecessor fence,
+the absent successor binding, and the exact fenced and staged refusals.
+The first exact retry binds the published index once. The post-commit retry
+returns that binding, with path, inode, digest and bytes preserved through
+both retries. A valid foreign index refuses on digest mismatch and preserves
+both stores' authority states and the foreign file.
+
+Moving the pause after commit made the cold open see an unexpected binding.
+Bypassing digest admission made the foreign-index case activate. These two
+fault comparisons show that the test observes the intended cut and exercises
+the refusal path. The feature-enabled run establishes process-termination
+recovery. Panic unwinding, filesystem cache loss and power loss remain
+outside its evidence.
+[Activation recovery fixture](../crates/nq-app/tests/archive_activation_recovery.rs) ·
 [Rollover invariant](INVARIANTS.md#rollover-seal-replay-index-and-activation)
+
+## A test that passes in one environment and fails in another reveals an implicit policy
+
+**Review question.** What policy did the failing operation actually use?
+At the decision point, capture the effective threshold and its source, the
+resource being measured, the available amount seen by the process and any
+additional allocation included in the check.
+
+**When it applies.** The same operation with the same explicit configuration
+has different outcomes across environments, and admission may depend on a
+host-derived default. Compare the effective policy before changing the fixture.
+Once the controlling input is known, use a deterministic observation to
+exercise both modes and the boundary.
+
+**Provenance.** The RUST-04 fixture passed on nearly empty tmpfs and failed
+during rollover archive creation on a 95%-used disk. The backup path had
+substituted an automatic reserve for the source's explicit 1 MiB reserve.
+The automatic reserve was 20% of total destination filesystem capacity,
+rounded up to the next byte, with a 1 GiB minimum.
+The tmpfs had enough headroom for the automatic reserve. `1ed3c8f` carried
+over the source policy, and the integrated `edaa8fd` run passed on the
+95%-used disk. `be529bb`, recorded in `57c7523`, added a deterministic 2 TB
+destination with 111 GB available, tests for the full allocation bound, and
+refusals that report the reserve, available bytes, known allocation and
+policy source. The historical path fails the explicit-policy case in that
+fixture.
+[Capacity regressions](../crates/nq-store/src/capacity.rs#L921) ·
+[Backup admission invariant](INVARIANTS.md#sqlite-backup-destination-admission)
 
 ## Work before a stop or recovery boundary
 
