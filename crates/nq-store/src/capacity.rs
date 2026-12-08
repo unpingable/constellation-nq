@@ -67,6 +67,30 @@ fn refusal(message: impl Into<String>) -> StoreError {
     StoreError::Refused(crate::Refusal::Capacity(message.into()))
 }
 
+fn explain_capacity_refusal(
+    error: StoreError,
+    policy: &CapacityPolicy,
+    available_bytes: u64,
+    required_allocation: Option<u64>,
+    inherited: bool,
+) -> StoreError {
+    let StoreError::Refused(crate::Refusal::Capacity(message)) = error else {
+        return error;
+    };
+    let policy_source = match (inherited, policy.reserve_is_automatic) {
+        (true, true) => "inherited from the source store (automatic)",
+        (true, false) => "inherited from the source store (explicit)",
+        (false, true) => "automatic",
+        (false, false) => "explicit",
+    };
+    let allocation =
+        required_allocation.map_or_else(|| "unknown".into(), |bytes| format!("{bytes} bytes"));
+    refusal(format!(
+        "{message}, effective reserve {} bytes, available {available_bytes} bytes, required allocation {allocation}, policy source: {policy_source}",
+        policy.reserve_bytes,
+    ))
+}
+
 /// Another reader or writer prevents the bounded write path right now.
 fn contention(message: impl Into<String>) -> StoreError {
     StoreError::Refused(crate::Refusal::Contention(message.into()))
@@ -196,6 +220,57 @@ impl OperatingEnvelope {
         page_size: u64,
         existing_pages: u64,
     ) -> Result<Self, StoreError> {
+        Self::derive_with_source(policy, observed, page_size, existing_pages, false)
+    }
+
+    fn derive_with_source(
+        policy: CapacityPolicy,
+        observed: CapacityObservation,
+        page_size: u64,
+        existing_pages: u64,
+        inherited: bool,
+    ) -> Result<Self, StoreError> {
+        let (aggregate_bytes, max_pages, main_bytes, wal_bytes) =
+            Self::derive_bounds(&policy, &observed, page_size, existing_pages).map_err(
+                |error| {
+                    // Report new allocation above what is already charged at this path.
+                    // An automatic ceiling has no allocation budget if its floor cannot fit.
+                    let required = policy
+                        .byte_ceiling
+                        .map(|ceiling| ceiling.saturating_sub(observed.occupied_bytes))
+                        .or_else(|| {
+                            observed
+                                .available_bytes
+                                .checked_sub(policy.reserve_bytes)
+                                .map(|free_above_reserve| free_above_reserve / 2)
+                        });
+                    explain_capacity_refusal(
+                        error,
+                        &policy,
+                        observed.available_bytes,
+                        required,
+                        inherited,
+                    )
+                },
+            )?;
+        Ok(Self {
+            schema_version: 2,
+            policy,
+            observed,
+            aggregate_bytes,
+            page_size,
+            max_pages,
+            main_bytes,
+            wal_bytes,
+        })
+    }
+
+    fn derive_bounds(
+        policy: &CapacityPolicy,
+        observed: &CapacityObservation,
+        page_size: u64,
+        existing_pages: u64,
+    ) -> Result<(u64, u64, u64, u64), StoreError> {
         if policy.horizon_seconds == 0
             || !page_size.is_power_of_two()
             || !(512..=65536).contains(&page_size)
@@ -209,7 +284,7 @@ impl OperatingEnvelope {
                     policy.byte_ceiling,
                     None,
                     Some(policy.auxiliary_bytes),
-                    &observed,
+                    observed,
                 )?
                 .reserve_bytes
         {
@@ -290,16 +365,7 @@ impl OperatingEnvelope {
         {
             return Err(refusal("aggregate bound calculation failed"));
         }
-        Ok(Self {
-            schema_version: 2,
-            policy,
-            observed,
-            aggregate_bytes,
-            page_size,
-            max_pages,
-            main_bytes,
-            wal_bytes,
-        })
+        Ok((aggregate_bytes, max_pages, main_bytes, wal_bytes))
     }
 
     fn validate_derivation(&self) -> Result<(), StoreError> {
@@ -319,25 +385,71 @@ impl OperatingEnvelope {
 
     /// Recheck filesystem reserve and device before any SQLite write/open.
     pub fn preflight(&self, path: &Path) -> Result<(), StoreError> {
+        self.preflight_with_source(path, false)
+    }
+
+    fn preflight_with_source(&self, path: &Path, inherited: bool) -> Result<(), StoreError> {
         self.validate_derivation()?;
         let current = observe(path)?;
+        self.preflight_observation(&current, inherited)?;
+        for (index, candidate) in store_files(path).into_iter().enumerate() {
+            if let Ok(metadata) = std::fs::metadata(candidate) {
+                let cap = match index {
+                    0 => self.main_bytes,
+                    1 => self.wal_bytes,
+                    2 => shm_allowance(wal_frame_ceiling(self)?)?,
+                    _ => self.wal_bytes,
+                };
+                if metadata.len() > cap {
+                    return Err(self.explain_preflight_refusal(
+                        refusal("existing SQLite file exceeds envelope"),
+                        &current,
+                        inherited,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn explain_preflight_refusal(
+        &self,
+        error: StoreError,
+        current: &CapacityObservation,
+        inherited: bool,
+    ) -> StoreError {
+        explain_capacity_refusal(
+            error,
+            &self.policy,
+            current.available_bytes,
+            Some(self.aggregate_bytes.saturating_sub(current.occupied_bytes)),
+            inherited,
+        )
+    }
+
+    fn preflight_observation(
+        &self,
+        current: &CapacityObservation,
+        inherited: bool,
+    ) -> Result<(), StoreError> {
+        let refuse = |message| self.explain_preflight_refusal(refusal(message), current, inherited);
         if self.schema_version != 2 || current.device != self.observed.device {
             return Err(envelope_fault(
                 "unsupported envelope or changed filesystem identity",
             ));
         }
         if current.auxiliary_occupied_bytes > add(FIXED_ALLOWANCE, self.policy.auxiliary_bytes)? {
-            return Err(refusal("known sidecars exceed housekeeping allowance"));
+            return Err(refuse("known sidecars exceed housekeeping allowance"));
         }
         if current.available_inodes < 8 {
-            return Err(refusal("insufficient free inodes"));
+            return Err(refuse("insufficient free inodes"));
         }
         let remaining = self
             .aggregate_bytes
             .checked_sub(current.occupied_bytes)
-            .ok_or_else(|| refusal("existing store exceeds aggregate ceiling"))?;
+            .ok_or_else(|| refuse("existing store exceeds aggregate ceiling"))?;
         if current.available_bytes < add(self.policy.reserve_bytes, remaining)? {
-            return Err(refusal(
+            return Err(refuse(
                 "filesystem cannot preserve reserve and admitted envelope",
             ));
         }
@@ -350,22 +462,7 @@ impl OperatingEnvelope {
                     .max(shm_bound)
                     .saturating_add(self.page_size.max(4096))
         }) {
-            return Err(refusal(
-                "current per-file limit is below persisted envelope",
-            ));
-        }
-        for (index, candidate) in store_files(path).into_iter().enumerate() {
-            if let Ok(metadata) = std::fs::metadata(candidate) {
-                let cap = match index {
-                    0 => self.main_bytes,
-                    1 => self.wal_bytes,
-                    2 => shm_allowance(wal_frame_ceiling(self)?)?,
-                    _ => self.wal_bytes,
-                };
-                if metadata.len() > cap {
-                    return Err(refusal("existing SQLite file exceeds envelope"));
-                }
-            }
+            return Err(refuse("current per-file limit is below persisted envelope"));
         }
         Ok(())
     }
@@ -793,6 +890,151 @@ mod tests {
         (root, path, store)
     }
 
+    fn assert_capacity_refusal(
+        error: StoreError,
+        prefix: &str,
+        reserve: u64,
+        available: u64,
+        required: Option<u64>,
+        source: &str,
+    ) {
+        let StoreError::Refused(crate::Refusal::Capacity(message)) = error else {
+            panic!("expected capacity refusal, got {error}");
+        };
+        assert!(message.starts_with(prefix), "{message}");
+        let allocation =
+            required.map_or_else(|| "unknown".into(), |bytes| format!("{bytes} bytes"));
+        for detail in [
+            format!("effective reserve {reserve} bytes,"),
+            format!("available {available} bytes,"),
+            format!("required allocation {allocation},"),
+            format!("policy source: {source}"),
+        ] {
+            assert!(
+                message.contains(&detail),
+                "missing {detail:?} in {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_admission_on_large_nearly_full_destination() {
+        let destination = CapacityObservation {
+            total_bytes: 2_000_000_000_000,
+            available_bytes: 111_000_000_000,
+            ..observation(0)
+        };
+        let source_observed = observation(32 * 1024 * 1024 * 1024);
+        let explicit = resolve_policy(
+            3600,
+            Some(16_777_216),
+            Some(1_048_576),
+            Some(0),
+            &source_observed,
+        )
+        .unwrap();
+        let envelope = derive_backup_envelope(Some(&explicit), destination.clone(), 4096, 512)
+            .expect("the explicit 1 MiB floor leaves room for the backup");
+        assert_eq!(envelope.policy, explicit);
+        assert_eq!(envelope.aggregate_bytes, 16_777_216);
+
+        let automatic =
+            resolve_policy(3600, Some(16_777_216), None, Some(0), &source_observed).unwrap();
+        assert_capacity_refusal(
+            derive_backup_envelope(Some(&automatic), destination, 4096, 512).unwrap_err(),
+            "filesystem reserve unavailable",
+            400_000_000_000,
+            111_000_000_000,
+            Some(16_777_216),
+            "inherited from the source store (automatic)",
+        );
+
+        let small = CapacityObservation {
+            total_bytes: 64 * 1024 * 1024,
+            available_bytes: 524_288,
+            ..observation(0)
+        };
+        assert_capacity_refusal(
+            derive_backup_envelope(Some(&explicit), small, 4096, 512).unwrap_err(),
+            "filesystem reserve unavailable",
+            1_048_576,
+            524_288,
+            Some(16_777_216),
+            "inherited from the source store (explicit)",
+        );
+    }
+
+    #[test]
+    fn backup_admission_requires_room_for_copy_and_working_files() {
+        let source_policy = CapacityPolicy {
+            reserve_bytes: 1_048_576,
+            ..policy(16_777_216)
+        };
+        let mut destination = CapacityObservation {
+            available_bytes: 17_825_792,
+            ..observation(64 * 1024 * 1024)
+        };
+        let envelope = derive_backup_envelope(Some(&source_policy), destination.clone(), 4096, 512)
+            .expect("the copy and working allowance fit exactly above the reserve");
+        assert_eq!(envelope.aggregate_bytes, 16_777_216);
+        // Above the reserve, the 512-page copy fits by itself. One byte less
+        // than the copy and the 4 MiB fixed working allowance is available.
+        destination.available_bytes = 7_340_031;
+        assert_capacity_refusal(
+            derive_backup_envelope(Some(&source_policy), destination, 4096, 512).unwrap_err(),
+            "requested ceiling exceeds capacity minus reserve",
+            1_048_576,
+            7_340_031,
+            Some(16_777_216),
+            "inherited from the source store (explicit)",
+        );
+    }
+
+    #[test]
+    fn backup_preflight_rechecks_room_for_copy_and_working_files() {
+        let source_policy = CapacityPolicy {
+            reserve_bytes: 1_048_576,
+            ..policy(16_777_216)
+        };
+        let mut destination = CapacityObservation {
+            available_bytes: 17_825_792,
+            ..observation(64 * 1024 * 1024)
+        };
+        let envelope =
+            derive_backup_envelope(Some(&source_policy), destination.clone(), 4096, 512).unwrap();
+        envelope.preflight_observation(&destination, true).unwrap();
+        destination.available_bytes -= 1;
+        assert_capacity_refusal(
+            envelope
+                .preflight_observation(&destination, true)
+                .unwrap_err(),
+            "filesystem cannot preserve reserve and admitted envelope",
+            1_048_576,
+            17_825_791,
+            Some(16_777_216),
+            "inherited from the source store (explicit)",
+        );
+    }
+
+    #[test]
+    fn shared_admission_reports_reserve_when_existing_files_count_towards_capacity() {
+        let observed = CapacityObservation {
+            total_bytes: 2_000_000_000_000,
+            available_bytes: 111_000_000_000,
+            occupied_bytes: 300_000_000_000,
+            ..observation(0)
+        };
+        let policy = resolve_policy(3600, None, None, None, &observed).unwrap();
+        assert_capacity_refusal(
+            OperatingEnvelope::derive(policy, observed, 4096, 512).unwrap_err(),
+            "filesystem reserve unavailable",
+            400_000_000_000,
+            111_000_000_000,
+            None,
+            "automatic",
+        );
+    }
+
     #[test]
     fn backup_destination_inherits_source_capacity_policy() {
         let (root, _path, store) = tiny_store();
@@ -837,7 +1079,10 @@ mod tests {
                 Err(StoreError::Refused(crate::Refusal::Capacity(message)))
                     if reserve.is_none() && observed.available_bytes < expected.reserve_bytes =>
                 {
-                    assert_eq!(message, "filesystem reserve unavailable");
+                    assert!(
+                        message.starts_with("filesystem reserve unavailable"),
+                        "{message}"
+                    );
                 }
                 result => panic!("unexpected backup admission: {:?}", result.map(|(_, e)| e)),
             }
@@ -2532,13 +2777,29 @@ pub(crate) fn admit_backup_from_connection(
     let page_size = source.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let pages = source.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let observed = observe(destination)?;
-    let policy = match backup_source_policy(source)? {
-        Some(policy) => policy_for_destination(&policy, &observed)?,
+    let source_policy = backup_source_policy(source)?;
+    let envelope = derive_backup_envelope(source_policy.as_ref(), observed, page_size, pages)?;
+    envelope.preflight_with_source(destination, source_policy.is_some())?;
+    Ok((guard, envelope))
+}
+
+fn derive_backup_envelope(
+    source_policy: Option<&CapacityPolicy>,
+    observed: CapacityObservation,
+    page_size: u64,
+    pages: u64,
+) -> Result<OperatingEnvelope, StoreError> {
+    let policy = match source_policy {
+        Some(policy) => policy_for_destination(policy, &observed)?,
         None => resolve_policy(DEFAULT_HORIZON_SECONDS, None, None, None, &observed)?,
     };
-    let envelope = OperatingEnvelope::derive(policy, observed, page_size, pages)?;
-    envelope.preflight(destination)?;
-    Ok((guard, envelope))
+    OperatingEnvelope::derive_with_source(
+        policy,
+        observed,
+        page_size,
+        pages,
+        source_policy.is_some(),
+    )
 }
 
 fn backup_source_policy(source: &Connection) -> Result<Option<CapacityPolicy>, StoreError> {
