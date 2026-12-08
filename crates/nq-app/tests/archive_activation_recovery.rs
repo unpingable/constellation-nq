@@ -12,7 +12,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use nq_protocol::{InstanceId, Refusal, RefusalBoundary, RefusalCode};
 use nq_store::{
     CanonicalDocument, CollectionReceipt, DurableIntakeAcknowledgment, ProviderIntakeCommit,
     RefusalInput, ReplayActivation, RunInput, RunResultStatusInput, StatusEventInput, Store,
-    SubmissionDisposition, SubmissionInput,
+    StoreError, SubmissionDisposition, SubmissionInput,
 };
 use serde_json::json;
 
@@ -48,6 +48,7 @@ fn run(config: &Path, arguments: &[&str]) -> Output {
         .arg(config)
         .arg("--json")
         .args(arguments)
+        .env_remove(PAUSE_READY_ENV)
         .output()
         .expect("nq executes")
 }
@@ -69,7 +70,9 @@ fn write_config(root: &Path, database: &Path, name: &str) -> PathBuf {
         &config,
         format!(
             "schema = \"nq.config.v1\"\ndatabase_path = \"{}\"\nsocket_path = \"{}\"\n\
-             admissions_dir = \"{}\"\nhelper_runtime_dir = \"{}\"\n",
+             admissions_dir = \"{}\"\nhelper_runtime_dir = \"{}\"\n\
+             [retention]\nbyte_ceiling = 16777216\nreserve_bytes = 1048576\n\
+             auxiliary_bytes = 1048576\n",
             database.display(),
             root.join(format!("{name}.sock")).display(),
             root.join(format!("{name}.admissions")).display(),
@@ -290,12 +293,25 @@ fn activate(handoff: &Handoff) -> ReplayActivation {
     serde_json::from_value(success(activation_output(handoff))).expect("typed replay activation")
 }
 
-fn index_identity(database: &Path) -> (PathBuf, u64, String, Vec<u8>) {
+#[derive(Debug, PartialEq, Eq)]
+struct IndexSnapshot {
+    path: PathBuf,
+    inode: u64,
+    digest: String,
+    bytes: Vec<u8>,
+}
+
+fn index_identity(database: &Path) -> IndexSnapshot {
     let path = nq_store::replay_index_path(database);
     let bytes = fs::read(&path).expect("read adjacent replay index");
     let inode = fs::metadata(&path).expect("replay index metadata").ino();
     let digest = nq_protocol::sha256_bytes(&bytes).into_string();
-    (path, inode, digest, bytes)
+    IndexSnapshot {
+        path,
+        inode,
+        digest,
+        bytes,
+    }
 }
 
 fn private_staging(database: &Path) -> Option<PathBuf> {
@@ -311,49 +327,68 @@ fn private_staging(database: &Path) -> Option<PathBuf> {
         })
 }
 
+fn assert_integrity_refusal(result: Result<(), StoreError>, expected: &str) {
+    match result {
+        Err(StoreError::Integrity(actual)) => assert_eq!(actual, expected),
+        Err(other) => panic!("expected integrity refusal {expected:?}, got {other:?}"),
+        Ok(()) => panic!("expected integrity refusal {expected:?}, got success"),
+    }
+}
+
 fn assert_inactive(handoff: &Handoff) {
-    let predecessor = Store::open_read_only(
+    let predecessor = Store::open(
         &nq_core::config::NqConfig::load(&handoff.predecessor_config)
             .expect("load predecessor config")
             .database_path,
     )
-    .expect("independent predecessor reopen");
+    .expect("ordinary writable predecessor cold open");
     let fence = predecessor
         .rollover_fence()
         .expect("read predecessor fence")
         .expect("fence persists");
     assert_eq!(fence.handoff_id, handoff.handoff_id);
-    assert!(predecessor.require_replay_predecessor(None).is_err());
-    assert!(
+    assert_integrity_refusal(
+        predecessor.require_replay_predecessor(None),
+        "predecessor is fenced for rollover",
+    );
+    assert_integrity_refusal(
         predecessor
             .preflight_provider_intake(&handoff.collection.intake)
-            .is_err()
+            .map(|_| ()),
+        "predecessor is fenced for rollover",
     );
 
     let successor =
-        Store::open_read_only(&handoff.successor_database).expect("independent successor reopen");
+        Store::open(&handoff.successor_database).expect("ordinary writable successor cold open");
     assert_eq!(
         successor.replay_activation().expect("read activation"),
         None
     );
-    assert!(
-        successor
-            .require_replay_predecessor(Some(&handoff.seal))
-            .is_err()
+    assert_integrity_refusal(
+        successor.require_replay_predecessor(Some(&handoff.seal)),
+        "staged successor has no active replay boundary",
     );
-    assert!(
+    assert_integrity_refusal(
         successor
             .preflight_provider_intake(&handoff.collection.intake)
-            .is_err()
+            .map(|_| ()),
+        "staged successor has no active replay boundary",
     );
 }
 
-fn assert_active(handoff: &Handoff, activation: &ReplayActivation, expected_inode: Option<u64>) {
+fn assert_active(
+    handoff: &Handoff,
+    activation: &ReplayActivation,
+    expected_index: Option<&IndexSnapshot>,
+) {
     assert_eq!(activation.archive_seals, [handoff.seal.clone()]);
-    let (_, inode, digest, _) = index_identity(&handoff.successor_database);
-    assert_eq!(digest, activation.index_digest);
-    if let Some(expected_inode) = expected_inode {
-        assert_eq!(inode, expected_inode, "retry replaced the published index");
+    let current = index_identity(&handoff.successor_database);
+    assert_eq!(current.digest, activation.index_digest);
+    if let Some(expected) = expected_index {
+        assert_eq!(
+            &current, expected,
+            "recovery changed the published index snapshot"
+        );
     }
 
     let mut successor =
@@ -392,8 +427,36 @@ fn assert_active(handoff: &Handoff, activation: &ReplayActivation, expected_inod
     assert_eq!(canonical_result, handoff.expected.canonical_result);
 }
 
-fn spawn_paused_activation(handoff: &Handoff, ready: &Path) -> Child {
-    Command::new(nq())
+struct PausedChild {
+    child: Option<Child>,
+    _stdin: Option<ChildStdin>,
+}
+
+impl PausedChild {
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("activation child is owned")
+    }
+
+    fn terminate(mut self) -> Output {
+        self.child()
+            .kill()
+            .expect("SIGKILL only the direct activation child");
+        let child = self.child.take().expect("activation child is owned");
+        child.wait_with_output().expect("reap activation child")
+    }
+}
+
+impl Drop for PausedChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_paused_activation(handoff: &Handoff, ready: &Path) -> PausedChild {
+    let child = Command::new(nq())
         .arg("--config")
         .arg(&handoff.successor_config)
         .arg("--json")
@@ -409,7 +472,17 @@ fn spawn_paused_activation(handoff: &Handoff, ready: &Path) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn activation child")
+        .expect("spawn activation child");
+    let mut paused = PausedChild {
+        child: Some(child),
+        _stdin: None,
+    };
+    paused._stdin = paused.child().stdin.take();
+    assert!(
+        paused._stdin.is_some(),
+        "paused activation stdin writer is owned"
+    );
+    paused
 }
 
 #[test]
@@ -431,6 +504,7 @@ fn interrupted_successor_activation_has_one_exact_recoverable_binding() {
     while !ready.exists() {
         assert!(
             child
+                .child()
                 .try_wait()
                 .expect("inspect activation child")
                 .is_none(),
@@ -442,19 +516,21 @@ fn interrupted_successor_activation_has_one_exact_recoverable_binding() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(child.try_wait().expect("inspect paused child").is_none());
-    let (index, published_inode, published_digest, published_bytes) =
-        index_identity(&interrupted.successor_database);
+    assert!(
+        child
+            .child()
+            .try_wait()
+            .expect("inspect paused child")
+            .is_none()
+    );
+    let published = index_identity(&interrupted.successor_database);
     let staging = private_staging(&interrupted.successor_database)
         .expect("private staging survives at the cut");
     assert_eq!(
         fs::metadata(&staging).expect("staging metadata").ino(),
-        published_inode
+        published.inode
     );
-    child
-        .kill()
-        .expect("SIGKILL only the direct activation child");
-    let output = child.wait_with_output().expect("reap activation child");
+    let output = child.terminate();
     assert_eq!(
         output.status.signal(),
         Some(9),
@@ -465,17 +541,23 @@ fn interrupted_successor_activation_has_one_exact_recoverable_binding() {
         "interrupted private staging is preserved for reconciliation"
     );
     assert_eq!(
-        index_identity(&interrupted.successor_database),
-        (index, published_inode, published_digest, published_bytes)
+        &index_identity(&interrupted.successor_database),
+        &published,
+        "SIGKILL changed the published index snapshot"
     );
 
     assert_inactive(&interrupted);
+    assert_eq!(
+        &index_identity(&interrupted.successor_database),
+        &published,
+        "ordinary writable cold open changed the published index snapshot"
+    );
 
     let retry_activation = activate(&interrupted);
-    assert_active(&interrupted, &retry_activation, Some(published_inode));
+    assert_active(&interrupted, &retry_activation, Some(&published));
     let post_commit_activation = activate(&interrupted);
     assert_eq!(post_commit_activation, retry_activation);
-    assert_active(&interrupted, &post_commit_activation, Some(published_inode));
+    assert_active(&interrupted, &post_commit_activation, Some(&published));
     assert!(
         staging.exists(),
         "exact retries preserve the interrupted staging link"
@@ -484,17 +566,16 @@ fn interrupted_successor_activation_has_one_exact_recoverable_binding() {
         fs::metadata(&staging)
             .expect("retained staging metadata")
             .ino(),
-        published_inode
+        published.inode
     );
 
     let mismatch = prepare_handoff(&directory.path().join("mismatch"));
     let mismatched_index = nq_store::replay_index_path(&mismatch.successor_database);
     let clean_index = nq_store::replay_index_path(&clean.successor_database);
     fs::copy(clean_index, &mismatched_index).expect("install valid foreign replay index");
-    let (_, foreign_inode, foreign_digest, foreign_bytes) =
-        index_identity(&mismatch.successor_database);
+    let foreign = index_identity(&mismatch.successor_database);
     assert_eq!(
-        foreign_digest, clean_activation.index_digest,
+        foreign.digest, clean_activation.index_digest,
         "foreign index remains a valid clean-handoff index"
     );
     let refused = activation_output(&mismatch);
@@ -509,14 +590,10 @@ fn interrupted_successor_activation_has_one_exact_recoverable_binding() {
         String::from_utf8_lossy(&refused.stdout),
         String::from_utf8_lossy(&refused.stderr)
     );
+    assert_eq!(mismatched_index, foreign.path);
     assert_eq!(
-        index_identity(&mismatch.successor_database),
-        (
-            mismatched_index,
-            foreign_inode,
-            foreign_digest,
-            foreign_bytes
-        ),
+        &index_identity(&mismatch.successor_database),
+        &foreign,
         "refusal preserved the foreign index unmodified"
     );
     assert!(
