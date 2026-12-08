@@ -64,7 +64,7 @@ fn success(output: Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("JSON output")
 }
 
-fn write_config(root: &Path, database: &Path, name: &str) -> PathBuf {
+fn write_config(root: &Path, database: &Path, name: &str, helper_root: &Path) -> PathBuf {
     let config = root.join(name);
     fs::write(
         &config,
@@ -76,7 +76,7 @@ fn write_config(root: &Path, database: &Path, name: &str) -> PathBuf {
             database.display(),
             root.join(format!("{name}.sock")).display(),
             root.join(format!("{name}.admissions")).display(),
-            root.join(format!("{name}.helpers")).display(),
+            helper_root.join(format!("{name}.helpers")).display(),
         ),
     )
     .expect("write config");
@@ -90,6 +90,7 @@ struct ExpectedReplay {
 }
 
 struct Handoff {
+    _helper_root: tempfile::TempDir,
     predecessor_config: PathBuf,
     successor_config: PathBuf,
     successor_database: PathBuf,
@@ -104,8 +105,14 @@ struct Handoff {
 fn prepare_handoff(root: &Path) -> Handoff {
     fs::create_dir(root).expect("create handoff root");
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).expect("protect handoff root");
+    let helper_root = tempfile::tempdir_in("/tmp").expect("temporary helper directory");
     let predecessor_database = root.join("predecessor.db");
-    let predecessor_config = write_config(root, &predecessor_database, "predecessor.toml");
+    let predecessor_config = write_config(
+        root,
+        &predecessor_database,
+        "predecessor.toml",
+        helper_root.path(),
+    );
     success(run(&predecessor_config, &["init"]));
     let mut predecessor = Store::open(&predecessor_database).expect("open initialized predecessor");
     let descriptor = document(
@@ -232,7 +239,12 @@ fn prepare_handoff(root: &Path) -> Handoff {
     drop(predecessor);
 
     let successor_database = root.join("successor.db");
-    let successor_config = write_config(root, &successor_database, "successor.toml");
+    let successor_config = write_config(
+        root,
+        &successor_database,
+        "successor.toml",
+        helper_root.path(),
+    );
     success(run(&successor_config, &["init", "--successor"]));
     let archive = root.join("archive");
     let sealed = success(run(
@@ -264,6 +276,7 @@ fn prepare_handoff(root: &Path) -> Handoff {
     .expect("pin predecessor seal");
 
     Handoff {
+        _helper_root: helper_root,
         predecessor_config,
         successor_config,
         successor_database,
