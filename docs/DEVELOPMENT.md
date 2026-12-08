@@ -216,3 +216,19 @@ cargo test -p nq-app --test admin_lifecycle
 
 Developer-preview data should be initialized under a disposable directory;
 the production layout is not written implicitly by builds or package install.
+
+Run the retained-store upgrade regression with a separate `nq` built from
+`4f0c6348120038582666b4894f82fb4e30b7c316` using Rust 1.94.0:
+
+```sh
+NQ_UPGRADE_PREDECESSOR=/absolute/path/to/predecessor/nq \
+  cargo test --locked -p nq-app --test upgrade_lifecycle -- --ignored --nocapture
+```
+
+The hosted workflow builds and caches a debug predecessor from that source.
+Its executable bytes differ from the deployed Ops predecessor. For package
+qualification, `NQ_UPGRADE_SUCCESSOR` selects an extracted package executable.
+Release executables require a separate helper account
+(`NQ_UPGRADE_HELPER_ACCOUNT`), a root-owned helper fixture parent with trusted
+ancestry (`NQ_UPGRADE_HELPER_DIR`), and a fixture supervisor with the
+capabilities to set the helper's identity and signal it.

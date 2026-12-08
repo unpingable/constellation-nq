@@ -53,6 +53,11 @@ report = {
         "tools": [],
     },
 }
+if "NQ_TEST_CURSOR_LOG" in os.environ:
+    cursor = (request.get("checkpoint") or {}).get("value", 0)
+    with open(os.environ["NQ_TEST_CURSOR_LOG"], "a", encoding="utf-8") as log:
+        log.write(f"{cursor}\n")
+    report["next_checkpoint"] = {"value": cursor + 1}
 response = {"schema": "nq.helper.response.v1", "echo": echo, "outcome": {"kind": "report", "report": report}}
 json.dump(response, sys.stdout, sort_keys=True, separators=(",", ":"))
 sys.stdout.write("\n")

@@ -1,0 +1,51 @@
+name: Operator beta
+
+on:
+  push:
+    branches: [dev/operator-beta]
+  pull_request:
+    branches: [dev/operator-beta]
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PREDECESSOR: 4f0c6348120038582666b4894f82fb4e30b7c316
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.0 --profile minimal
+      - uses: actions/cache@v4
+        id: predecessor
+        with:
+          path: ${{ runner.temp }}/nq-predecessor
+          key: nq-predecessor-ubuntu-24.04-${{ runner.arch }}-rust-1.94.0-${{ env.PREDECESSOR }}
+      - if: steps.predecessor.outputs.cache-hit != 'true'
+        name: Build the pinned predecessor
+        run: |
+          mkdir -p "$RUNNER_TEMP/nq-predecessor-source" "$RUNNER_TEMP/nq-predecessor"
+          git archive "$PREDECESSOR" | tar -x -C "$RUNNER_TEMP/nq-predecessor-source"
+          cd "$RUNNER_TEMP/nq-predecessor-source"
+          export NQ_SOURCE_COMMIT="$PREDECESSOR"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/nq-predecessor-target"
+          cargo fetch --locked
+          cargo build --locked --offline -j 4 -p nq-app --bin nq
+          cp "$CARGO_TARGET_DIR/debug/nq" "$RUNNER_TEMP/nq-predecessor/nq"
+      - name: Check the catalog, protocol and retained-store upgrade
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/nq-successor-target"
+          export NQ_UPGRADE_PREDECESSOR="$RUNNER_TEMP/nq-predecessor/nq"
+          cargo fetch --locked
+          cargo build --locked --offline -j 4 -p nq-app --bin nq
+          "$CARGO_TARGET_DIR/debug/nq" protocol check
+          python3 -B helpers/python-conformance/test_helper.py
+          python3 -B profiles/verify_catalog.py "$CARGO_TARGET_DIR/debug/nq"
+          cargo test --locked --offline -j 4 -p nq-app --test upgrade_lifecycle -- --ignored --nocapture
