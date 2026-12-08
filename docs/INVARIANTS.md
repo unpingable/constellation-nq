@@ -149,14 +149,20 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Property and components.** A current-store backup admits its SQLite
   destination under the horizon, byte ceiling and auxiliary allowance in
   the copied source snapshot. An explicit reserve carries over in bytes.
-  An automatic reserve uses the destination filesystem total. Substituting
-  destination defaults for a usable explicit policy, or admitting a
-  destination that cannot honor the carried policy, violates this invariant.
-- **Evidence.** The [capacity regression](../crates/nq-store/src/capacity.rs)
-  checks the actual destination envelope for explicit and automatic sources
-  with different source and destination filesystem totals. On `3af2656`
-  the explicit case returned the automatic defaults and failed. On the
-  fix both policy cases pass. The
+  An automatic reserve uses the destination filesystem total. The full
+  envelope for the copy and its working files must fit above the reserve.
+  Substituting destination defaults for a usable explicit policy or
+  admitting the copy without room for the envelope violates this invariant.
+- **Evidence.** The [capacity regressions](../crates/nq-store/src/capacity.rs)
+  use a synthetic 2 TB destination with 111 GB available. They admit the
+  explicit 1 MiB floor and refuse its automatic counterpart at 400 GB.
+  They also refuse an explicit reserve above a small destination's
+  available space. The historical `3af2656` path refused the first case
+  at the automatic floor. Separate tests exercise the allocation bound
+  during derivation and after a drop in available space at preflight.
+  Bypassing either guard admits its fixture and fails the corresponding
+  test. Refusal assertions cover the preserved prefixes, reserve, available
+  bytes, allocation when known and policy source. The
   [cross-filesystem admin fixture](../crates/nq-app/tests/admin_lifecycle.rs)
   passed for both reserve modes on two distinct tmpfs devices, including
   writable restore re-admission. The RUST-04 activation recovery fixture
@@ -168,9 +174,10 @@ power loss, broad migration and provider coverage, and live acceptance.
   schema-initialized fixtures without a persisted policy. Destination
   admission governs the SQLite copy only. The copy retains the persisted
   envelope, and writable restore still requires explicit admission.
-- **Last evaluated.** `1ed3c8f872945db12f9df39d532a4a00fd6a60cb`
-  (Rust 1.94.0, Linux x86_64, `nq-store --lib` capacity regression and
-  `nq-app --test admin_lifecycle` cross-filesystem fixture).
+- **Last evaluated.** `be529bbed6789b391a36fb90cc9c38fc3bff0441`
+  (Rust 1.94.0, Linux x86_64, `nq-store --all-targets` and isolated
+  historical and allocation fault comparisons). The cross-filesystem
+  admin fixture was evaluated on `1ed3c8f872945db12f9df39d532a4a00fd6a60cb`.
 
 ## Daemon drain, stop record and checkpoint
 
