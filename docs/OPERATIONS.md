@@ -1698,10 +1698,15 @@ application and schema version, so a same-named object with changed SQL is
 refused. Do not force startup, edit SQLite metadata, or relabel old rows as
 provider intake, acknowledgment, or typed testimony.
 
-Rollback means reinstalling the matching previous binaries and using `nq
-restore` with the verified backup for that exact transition. Reverse migration
-is not assumed; use a recorded backup rather than altering a newer store in
-place.
+Rolling back a schema transition means reinstalling the matching previous
+binaries and using `nq restore` with the verified backup for that exact
+transition. Reverse migration is not assumed; use a recorded backup rather than
+altering a newer store in place. This is point-in-time recovery, not the
+evaluator rollback path: never restore a backup over a live store that holds
+successor commits merely to run the previous executable. For an
+evaluator-only change on a compatible store, use the retained-store binding
+rollback in [Roll back the evaluator and active
+bindings](#roll-back-the-evaluator-and-active-bindings).
 
 ## Uninstall versus explicit data purge
 
