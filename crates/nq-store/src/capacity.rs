@@ -302,8 +302,7 @@ impl OperatingEnvelope {
         })
     }
 
-    /// Recheck filesystem reserve and device before any SQLite write/open.
-    pub fn preflight(&self, path: &Path) -> Result<(), StoreError> {
+    fn validate_derivation(&self) -> Result<(), StoreError> {
         let expected = Self::derive(
             self.policy.clone(),
             self.observed.clone(),
@@ -315,6 +314,12 @@ impl OperatingEnvelope {
                 "persisted envelope fields disagree with derivation",
             ));
         }
+        Ok(())
+    }
+
+    /// Recheck filesystem reserve and device before any SQLite write/open.
+    pub fn preflight(&self, path: &Path) -> Result<(), StoreError> {
+        self.validate_derivation()?;
         let current = observe(path)?;
         if self.schema_version != 2 || current.device != self.observed.device {
             return Err(envelope_fault(
@@ -595,7 +600,7 @@ mod tests {
         let source = observation(32 * 1024 * 1024 * 1024);
         let target = observation(16 * 1024 * 1024 * 1024);
         let automatic = resolve_policy(DEFAULT_HORIZON_SECONDS, None, None, None, &source).unwrap();
-        let restored = policy_for_restore(&automatic, &target).unwrap();
+        let restored = policy_for_destination(&automatic, &target).unwrap();
         assert!(restored.reserve_is_automatic);
         assert_ne!(restored.reserve_bytes, automatic.reserve_bytes);
         assert_eq!(
@@ -608,7 +613,7 @@ mod tests {
         later.available_bytes -= 1024 * 1024;
         assert_eq!(
             envelope.policy,
-            policy_for_restore(&envelope.policy, &later).unwrap()
+            policy_for_destination(&envelope.policy, &later).unwrap()
         );
 
         let explicit = resolve_policy(
@@ -623,7 +628,7 @@ mod tests {
             explicit, automatic,
             "equal bytes do not establish equal intent"
         );
-        assert_eq!(policy_for_restore(&explicit, &later).unwrap(), explicit);
+        assert_eq!(policy_for_destination(&explicit, &later).unwrap(), explicit);
     }
 
     #[test]
@@ -786,6 +791,57 @@ mod tests {
         )
         .unwrap();
         (root, path, store)
+    }
+
+    #[test]
+    fn backup_destination_inherits_source_capacity_policy() {
+        let (root, _path, store) = tiny_store();
+        let ceiling = 16 * 1024 * 1024;
+        let source_observed = observation(32 * 1024 * 1024 * 1024);
+        for reserve in [Some(1024 * 1024), None] {
+            let source_policy = resolve_policy(
+                3600,
+                Some(ceiling),
+                reserve,
+                Some(2 * 1024 * 1024),
+                &source_observed,
+            )
+            .unwrap();
+            let source_envelope =
+                OperatingEnvelope::derive(source_policy.clone(), source_observed.clone(), 4096, 0)
+                    .unwrap();
+            let encoded = crate::CanonicalDocument::from_serializable(&source_envelope).unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE retention_state SET capacity_json=?1 WHERE singleton=1",
+                    [encoded.as_bytes()],
+                )
+                .unwrap();
+
+            let destination = root.path().join("backup.db");
+            let observed = observe(&destination).unwrap();
+            let expected = resolve_policy(
+                source_policy.horizon_seconds,
+                source_policy.byte_ceiling,
+                reserve,
+                Some(source_policy.auxiliary_bytes),
+                &observed,
+            )
+            .unwrap();
+            match admit_backup_from_connection(&store.connection, &destination) {
+                Ok((_guard, envelope)) => {
+                    assert_eq!(envelope.policy, expected);
+                    assert_eq!(envelope.aggregate_bytes, ceiling);
+                }
+                Err(StoreError::Refused(crate::Refusal::Capacity(message)))
+                    if reserve.is_none() && observed.available_bytes < expected.reserve_bytes =>
+                {
+                    assert_eq!(message, "filesystem reserve unavailable");
+                }
+                result => panic!("unexpected backup admission: {:?}", result.map(|(_, e)| e)),
+            }
+        }
     }
 
     /// The backup destination spills over a bounded cache in rollback-journal
@@ -2476,10 +2532,34 @@ pub(crate) fn admit_backup_from_connection(
     let page_size = source.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let pages = source.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let observed = observe(destination)?;
-    let policy = resolve_policy(DEFAULT_HORIZON_SECONDS, None, None, None, &observed)?;
+    let policy = match backup_source_policy(source)? {
+        Some(policy) => policy_for_destination(&policy, &observed)?,
+        None => resolve_policy(DEFAULT_HORIZON_SECONDS, None, None, None, &observed)?,
+    };
     let envelope = OperatingEnvelope::derive(policy, observed, page_size, pages)?;
     envelope.preflight(destination)?;
     Ok((guard, envelope))
+}
+
+fn backup_source_policy(source: &Connection) -> Result<Option<CapacityPolicy>, StoreError> {
+    if source.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?
+        != crate::SCHEMA_VERSION
+    {
+        return Ok(None);
+    }
+    let bytes: Vec<u8> = source.query_row(
+        "SELECT capacity_json FROM retention_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    // In-memory stores start with the schema's empty capacity document.
+    if bytes == b"{}" {
+        return Ok(None);
+    }
+    let envelope: OperatingEnvelope = serde_json::from_slice(&bytes)
+        .map_err(|error| envelope_fault(format!("invalid backup source envelope: {error}")))?;
+    envelope.validate_derivation()?;
+    Ok(Some(envelope.policy))
 }
 
 fn wal_frame_ceiling(envelope: &OperatingEnvelope) -> Result<u64, StoreError> {
@@ -2648,7 +2728,7 @@ pub fn readmit_restored_copy(path: &Path) -> Result<RestoreCapacityAdmission, St
         });
     }
     let target = observe(path)?;
-    let policy = policy_for_restore(&prior.policy, &target)?;
+    let policy = policy_for_destination(&prior.policy, &target)?;
     let current = OperatingEnvelope::derive(policy, target, page_size, pages)?;
     current.preflight(path)?;
     let mut connection =
@@ -2677,7 +2757,7 @@ pub fn readmit_restored_copy(path: &Path) -> Result<RestoreCapacityAdmission, St
     Ok(RestoreCapacityAdmission { prior, current })
 }
 
-fn policy_for_restore(
+fn policy_for_destination(
     prior: &CapacityPolicy,
     target: &CapacityObservation,
 ) -> Result<CapacityPolicy, StoreError> {

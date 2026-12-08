@@ -529,8 +529,14 @@ SQLite can create an empty WAL during inspection. The operator procedure is in
 ## Backup and explicit restore
 
 Backup destinations and supported migration writes require capacity admission
-as well as source validation. Read-only backup verification accepts a copied
-source envelope without treating the archive's filesystem as the live store.
+as well as source validation. A current-store backup, including the SQLite
+copy for an archive, uses the source snapshot's persisted horizon, byte
+ceiling and auxiliary allowance for destination admission. An explicit
+reserve carries over in bytes. An automatic reserve is resolved from the
+destination filesystem total. Incompatible-source custody and legacy
+upgrade backups use automatic destination admission. The copied database
+retains its source envelope. Read-only backup verification accepts that
+envelope without treating the archive's filesystem as the live store.
 Backup storage is an additional allocation; the live-store ceiling does not
 reserve arbitrary backup or archive bundles.
 

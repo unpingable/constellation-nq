@@ -6811,6 +6811,7 @@ impl Store {
             .is_autocommit()
             .then(|| Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred))
             .transpose()?;
+        // Admission reads the policy from the same snapshot as the copy.
         let (_destination_guard, destination_envelope) =
             capacity::admit_backup_from_connection(&self.connection, destination)?;
         if destination.exists() {
