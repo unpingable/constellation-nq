@@ -15,8 +15,12 @@ package and executable SHA-256 receipts to pin the selected bytes.
   Rotation appends a new admission for the selected bytes and starts a new
   cursor namespace for checkpoint-enabled watchers. Old admissions and
   their recorded collections remain valid history.
-- This change leaves the store schema, compiled profile semantics and
-  package activation procedure unchanged. The supported path requires the
+- The candidate retains the Ops predecessor's store schema and declared
+  profile semantics. The replay-activation interruption hook uses a debug-only
+  compiler opt-in, preserving the original workspace manifest identity.
+  Builds that included the transient qualification feature declaration have a
+  different profile identity and require a separate compatibility assessment.
+  The supported path requires the
   new binary to validate the retained store and the configured helper,
   protocol, profile and policy to verify at admission.
 

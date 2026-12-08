@@ -1,10 +1,10 @@
-#![cfg(feature = "qualification-hooks")]
+#![cfg(all(debug_assertions, nq_qualification_hooks))]
 
 //! Successor activation survives process termination between replay-index
 //! publication and its SQLite binding. This is not power-loss evidence.
 //!
 //! Run with:
-//! `cargo test -p nq-app --features qualification-hooks --test archive_activation_recovery`
+//! `RUSTFLAGS="--cfg nq_qualification_hooks" cargo test -p nq-app --test archive_activation_recovery`
 
 mod support;
 

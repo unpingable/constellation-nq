@@ -254,7 +254,8 @@ power loss, broad migration and provider coverage, and live acceptance.
   [Rollover procedure](ROLLOVER.md)
 - **Last evaluated.** `edaa8fd` (RUST-04, Linux host, non-default
   `qualification-hooks` feature).
-  `cargo test -p nq-app --features qualification-hooks --test archive_activation_recovery`
+  For the current debug-only opt-in, run
+  `RUSTFLAGS="--cfg nq_qualification_hooks" cargo test -p nq-app --test archive_activation_recovery`.
 
 ## Settlement, receipt and custody
 

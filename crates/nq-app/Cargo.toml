@@ -7,9 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 default-run = "nq"
 
-[features]
-qualification-hooks = []
-
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
