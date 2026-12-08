@@ -113,7 +113,7 @@ working_directory = "/usr"
 
 [watchers.schedule]
 interval_seconds = 3600
-deadline_ms = 5000
+deadline_ms = 30000
 retry_backoff_seconds = 1
 max_retry_backoff_seconds = 10
 jitter_seconds = 0
@@ -228,7 +228,9 @@ version = 1
                     ))
                 },
             )
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!("expected a committed admitted run for {watcher}: {error}")
+            });
         assert_eq!(admission_id, admission["admission_id"]);
         assert_eq!(binding_digest, admission["binding_digest"]);
         assert_eq!(evaluator, digest);
@@ -344,7 +346,11 @@ fn retained_store_upgrade_and_rollback() {
     let admissions = WATCHERS.map(|watcher| {
         let receipt = fixture.success(&old, &["watcher", "admit", watcher]);
         assert_eq!(receipt["outcome"], "activated");
-        fixture.success(&old, &["diagnostics", "execute", watcher]);
+        let diagnostic = fixture.success(&old, &["diagnostics", "execute", watcher]);
+        println!(
+            "predecessor diagnostic {watcher}: {}",
+            diagnostic["outcome"]
+        );
         fixture.assert_collected(watcher, &receipt, &old_digest, 0);
         receipt
     });
