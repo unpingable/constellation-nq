@@ -88,11 +88,11 @@ impl Fixture {
         for watcher in WATCHERS {
             let cursor_log = root.path().join(watcher);
             fs::write(&cursor_log, "").unwrap();
+            fs::set_permissions(&cursor_log, Permissions::from_mode(0o644)).unwrap();
             if let Some(account) = &production_account {
                 let uid = nix::unistd::User::from_name(account).unwrap().unwrap().uid;
                 nix::unistd::chown(&cursor_log, Some(uid), None).unwrap();
             }
-            fs::set_permissions(&cursor_log, Permissions::from_mode(0o644)).unwrap();
             content.push_str(&format!(
                 r#"
 [[watchers]]
