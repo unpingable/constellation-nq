@@ -21,16 +21,16 @@ use nq_protocol::{
     ScopeBinding, ScopeKind, Sha256Digest, SubjectBinding, SubjectId, VantageBinding, VantageKind,
 };
 use nq_store::{
-    AdmissionIdentity, AdmissionInput, AdmittedCollectionCompletion, BindingEventInput,
-    BindingMaterializationInput, CanonicalDocument, CollectionInput, CoverageInput,
-    DiagnosticArtifactByteState, DiagnosticArtifactCommitInput, DiagnosticArtifactLocalOriginInput,
-    DiagnosticArtifactLookup, DiagnosticArtifactOrigin, DiagnosticArtifactSchemaSupport,
-    EvaluationCommitInput, EvaluationInput, EvaluationProfileBinding, EvidenceSnapshot,
-    FindingEventInput, FindingEvidenceInput, FindingSnapshotRow, GenesisInput,
-    LocalSuccessorDispatchResidue, ObservationInput, ProfileDescriptorInput, ProviderIntakeCommit,
-    ProviderIntakeInput, ProviderIntakePreflight, RefusalInput, ReportErrorInput, ReportInput,
-    RunInput, RunResultStatusInput, StatusEventInput, Store, SubmissionDisposition,
-    SubmissionInput,
+    AdmissionIdentity, AdmissionInput, AdmissionRow, AdmittedCollectionCompletion,
+    BindingEventInput, BindingMaterializationInput, CanonicalDocument, CollectionInput,
+    CoverageInput, DiagnosticArtifactByteState, DiagnosticArtifactCommitInput,
+    DiagnosticArtifactLocalOriginInput, DiagnosticArtifactLookup, DiagnosticArtifactOrigin,
+    DiagnosticArtifactSchemaSupport, EvaluationCommitInput, EvaluationInput,
+    EvaluationProfileBinding, EvidenceSnapshot, FindingEventInput, FindingEvidenceInput,
+    FindingSnapshotRow, GenesisInput, LocalSuccessorDispatchResidue, ObservationInput,
+    ProfileDescriptorInput, ProviderIntakeCommit, ProviderIntakeInput, ProviderIntakePreflight,
+    RefusalInput, ReportErrorInput, ReportInput, RunInput, RunResultStatusInput, StatusEventInput,
+    Store, SubmissionDisposition, SubmissionInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,6 +135,18 @@ pub enum EngineError {
     /// Durable data contradicted an invariant expected after admission.
     #[error("engine invariant failed: {0}")]
     Invariant(String),
+    /// The active local admission belongs to a different evaluator executable.
+    #[error(
+        "EvaluatorArtifactDrift for watcher {instance_id}: admitted {admitted}, running {running}; run `watcher rotate {instance_id}` with the selected executable"
+    )]
+    EvaluatorArtifactDrift {
+        /// Configured watcher instance.
+        instance_id: String,
+        /// Immutable digest of the evaluator that admitted this watcher.
+        admitted: String,
+        /// Digest of the currently executing evaluator.
+        running: String,
+    },
     /// An expected, canonical refusal returned by a dry watcher exchange.
     #[error("{0}")]
     GovernedRefusal(Box<GovernedRefusal>),
@@ -2698,17 +2710,12 @@ impl CollectionEngine {
     /// response fields do not participate in this construction.
     fn verified_local_provider(
         &self,
+        durable: &AdmissionRow,
         profile: &'static dyn ProfileModule,
         lock: &AdmissionLock,
         verification: &crate::admission::AdmissionVerification,
         execution: &ExecutionIdentity,
     ) -> Result<VerifiedProvider, EngineError> {
-        let durable = self.store.admission(&lock.admission_id)?.ok_or_else(|| {
-            EngineError::Invariant(format!(
-                "active provider admission {} has no durable admission record",
-                lock.admission_id
-            ))
-        })?;
         let provider_admission = self
             .store
             .provider_admission_for_source(&lock.admission_id)?
@@ -3114,15 +3121,24 @@ impl CollectionEngine {
         // unavailable rather than commit an admitted report and only then refuse
         // at evaluation, leaving a durable report behind.
         self.require_evaluator_identity()?;
+        let binding_timing =
+            nq_store::operation_timing::PhaseTiming::start("core.binding_reconcile");
+        self.reconcile_pending_binding(watcher)?;
+        let authoritative =
+            Self::authoritative_active_admission(&self.store, &self.config.admissions_dir, watcher);
+        drop(binding_timing);
+        if let Ok(Some((_, durable))) = &authoritative
+            && let Err(error) =
+                require_active_evaluator(durable, self.require_evaluator_identity()?)
+        {
+            self.stop_unix_runner(&watcher.instance_id);
+            return Err(error);
+        }
         self.attempt_scheduled_expiry(
             local_successor_acquisition_id.is_some(),
             defer_pending_expiry,
             true,
         )?;
-        let binding_timing =
-            nq_store::operation_timing::PhaseTiming::start("core.binding_reconcile");
-        self.reconcile_pending_binding(watcher)?;
-        drop(binding_timing);
         let profile = resolve(watcher)?;
         let diagnostic_node_id = emit_diagnostic
             .then(|| self.store.sole_genesis_id())
@@ -3143,7 +3159,7 @@ impl CollectionEngine {
                 require_empty_diagnostic_history(&snapshot, watcher, descriptor_digest.as_str())?;
             }
         }
-        let authoritative = match self.authoritative_active_lock(watcher) {
+        let (authoritative, durable) = match authoritative {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 self.stop_unix_runner(&watcher.instance_id);
@@ -3196,8 +3212,13 @@ impl CollectionEngine {
             }
         };
         let (lock, verification, launch) = lock;
-        let provider =
-            self.verified_local_provider(profile, &lock, &verification, launch.identity())?;
+        let provider = self.verified_local_provider(
+            &durable,
+            profile,
+            &lock,
+            &verification,
+            launch.identity(),
+        )?;
         let provider_identity = provider.identity().clone();
         let checkpoint_contract_digest = checkpoint_contract_digest(
             watcher,
@@ -4120,8 +4141,17 @@ impl CollectionEngine {
         &self,
         watcher: &WatcherConfig,
     ) -> Result<Option<AdmissionLock>, EngineError> {
-        let active_path = self.active_lock_path(watcher);
-        let latest = self.store.latest_binding(&watcher.instance_id)?;
+        Self::authoritative_active_admission(&self.store, &self.config.admissions_dir, watcher)
+            .map(|binding| binding.map(|(lock, _)| lock))
+    }
+
+    fn authoritative_active_admission(
+        store: &Store,
+        admissions_dir: &Path,
+        watcher: &WatcherConfig,
+    ) -> Result<Option<(AdmissionLock, AdmissionRow)>, EngineError> {
+        let active_path = admissions_dir.join(format!("{}.json", watcher.instance_id));
+        let latest = store.latest_binding(&watcher.instance_id)?;
         let Some(latest) = latest else {
             if active_path.exists() {
                 return Err(EngineError::Invariant(format!(
@@ -4146,19 +4176,19 @@ impl CollectionEngine {
                 latest.binding_event_id
             ))
         })?;
-        let durable = self.store.admission(admission_id)?.ok_or_else(|| {
+        let durable = store.admission(admission_id)?.ok_or_else(|| {
             EngineError::Invariant(format!(
                 "active binding references missing admission {admission_id}"
             ))
         })?;
-        let document = CanonicalDocument::from_canonical_bytes(durable.lock_json)?;
+        let document = CanonicalDocument::from_canonical_bytes(durable.lock_json.clone())?;
         let expected: AdmissionLock =
             serde_json::from_slice(document.as_bytes()).map_err(|error| {
                 EngineError::Invariant(format!(
                     "durable admission {admission_id} lock cannot decode: {error}"
                 ))
             })?;
-        let expected_digest = self.admission.binding_digest(&expected)?;
+        let expected_digest = AdmissionManager.binding_digest(&expected)?;
         if durable.instance_id != watcher.instance_id
             || expected.instance_id != watcher.instance_id
             || expected.admission_id != admission_id
@@ -4169,14 +4199,14 @@ impl CollectionEngine {
                 latest.binding_event_id, admission_id
             )));
         }
-        let materialized = self.admission.load(&active_path)?;
+        let materialized = AdmissionManager.load(&active_path)?;
         if materialized != expected {
             return Err(EngineError::Invariant(format!(
                 "active lock materialization for {} differs from authoritative admission {}",
                 watcher.instance_id, admission_id
             )));
         }
-        Ok(Some(materialized))
+        Ok(Some((materialized, durable)))
     }
 
     fn dry_exchange(
@@ -4554,6 +4584,53 @@ impl CollectionEngine {
                 .commit_evaluations_current_prepared_validated(source, validate, build),
         }
     }
+}
+
+fn require_active_evaluator(
+    admission: &AdmissionRow,
+    evaluator: &EvaluatorRuntimeIdentity,
+) -> Result<(), EngineError> {
+    let running = evaluator.artifact_digest().as_str();
+    if admission.evaluator_artifact_digest != running {
+        return Err(EngineError::EvaluatorArtifactDrift {
+            instance_id: admission.instance_id.clone(),
+            admitted: admission.evaluator_artifact_digest.clone(),
+            running: running.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Check the evaluator binding of a configured watcher at startup, without
+/// launching its helper or changing the admission. Collection rechecks under
+/// its own instance guard, after reconciling any pending materialization.
+///
+/// # Errors
+///
+/// Returns when the active binding is missing, cannot be authenticated or
+/// belongs to a different evaluator artifact.
+pub fn check_collection_binding(
+    store: &Store,
+    config: &NqConfig,
+    watcher: &WatcherConfig,
+) -> Result<(), EngineError> {
+    let _guard = InstanceGuard::acquire(
+        &config.database_path,
+        &watcher.instance_id,
+        "collection-readiness",
+    )?;
+    let (_, durable) =
+        CollectionEngine::authoritative_active_admission(store, &config.admissions_dir, watcher)?
+            .ok_or_else(|| {
+            EngineError::Invariant(format!(
+                "watcher {} has no active authoritative binding; run `watcher admit {}`",
+                watcher.instance_id, watcher.instance_id
+            ))
+        })?;
+    let evaluator = crate::evaluator_identity::resolved().map_err(|reason| {
+        EngineError::Invariant(format!("evaluator runtime identity unavailable: {reason}"))
+    })?;
+    require_active_evaluator(&durable, &evaluator)
 }
 
 /// Reopen one exact current diagnostic artifact through durable store custody.
@@ -8780,6 +8857,13 @@ fn admission_refusal_from_engine(
             AdmissionRefusalBoundary::Internal,
             AdmissionRefusalCode::InvariantViolation,
             AdmissionRefusalDetails::Invariant { message },
+        ),
+        error @ EngineError::EvaluatorArtifactDrift { .. } => (
+            AdmissionRefusalBoundary::ActiveBinding,
+            AdmissionRefusalCode::InvariantViolation,
+            AdmissionRefusalDetails::Invariant {
+                message: error.to_string(),
+            },
         ),
         EngineError::GovernedRefusal(refusal) => (
             fallback_boundary,

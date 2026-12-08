@@ -58,6 +58,25 @@ pub async fn run(options: Nqd) -> Result<()> {
         .context("provider-intake history failed typed startup verification")?;
     info!(validation = ?startup, "startup history validated");
     validate_catalog(&config)?;
+    let mut unready_bindings = 0;
+    for watcher in &config.watchers {
+        let instance = &watcher.instance_id;
+        match nq_core::engine::check_collection_binding(&store, &config, watcher) {
+            Ok(()) => info!(%instance, ready = true, "collection binding readiness"),
+            Err(error) => {
+                unready_bindings += 1;
+                let code = if matches!(
+                    error,
+                    nq_core::engine::EngineError::EvaluatorArtifactDrift { .. }
+                ) {
+                    "EvaluatorArtifactDrift"
+                } else {
+                    "BindingUnready"
+                };
+                warn!(%instance, ready = false, code, %error, "collection binding readiness");
+            }
+        }
+    }
     let horizon = chrono::TimeDelta::try_seconds(i64::try_from(config.retention.horizon_seconds)?)
         .context("retention horizon exceeds duration range")?;
     let cutoff = chrono::Utc::now()
@@ -128,9 +147,20 @@ pub async fn run(options: Nqd) -> Result<()> {
         &mut ready_store,
         "scheduler",
         "independent",
-        "healthy",
-        "instances_loaded",
-        &serde_json::json!({"instance_count": config.watchers.len()}),
+        if unready_bindings == 0 {
+            "healthy"
+        } else {
+            "degraded"
+        },
+        if unready_bindings == 0 {
+            "instances_loaded"
+        } else {
+            "bindings_unready"
+        },
+        &serde_json::json!({
+            "instance_count": config.watchers.len(),
+            "unready_bindings": unready_bindings,
+        }),
     )?;
     drop(ready_store);
     let mut services = JoinSet::new();
