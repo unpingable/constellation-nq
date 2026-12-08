@@ -4,7 +4,9 @@ Package `nq-ng_0.2.6+ops.20261206.1_amd64.deb` (Ubuntu 22.04, amd64) is built fr
 the commit that adds these notes. The binary version stays **0.2.6**, and only the Debian package revision changes. A Cargo version bump
 would rotate the evaluator source digest. That would change the persisted `profile_semantic_id`, the conformance
 identities and the archive verifier identities, so it is deferred to a release with an explicit continuity plan.
-Existing stores, admissions, watermarks and archives keep their identities.
+Recorded historical admissions keep their original identities. A new executable
+with different bytes requires `watcher rotate` for each active watcher on a
+compatible retained store. See [the upgrade procedure](OPERATIONS.md#historical-binary-and-schema-upgrade).
 
 Installing the package changes nothing that is running. Production units that point at pinned binaries keep running
 them until an operator repoints them.

@@ -3,7 +3,10 @@
 Package `nq-ng_0.2.6+ops.20261206.2_amd64.deb` (Ubuntu 22.04, amd64) is built from `dev/operator-beta` at 25b8b17
 (sha256 `7d62404f11bf589043aed2618b62456731808f34051a5da2c90edfab7ebfa9f4`). It contains everything in
 [0.2.6+ops.20261206.1](RELEASE-NOTES-0.2.6+ops.20261206.1.md) plus the change below. As before, the binary version
-stays 0.2.6 and only the Debian revision changes, so store, admission and archive identities are unchanged.
+stays 0.2.6 and the Debian revision changes. Retained admission records retain
+their original executable digests. The new executable needs explicit watcher
+rotation for new collections on a compatible retained store. See
+[the upgrade procedure](OPERATIONS.md#historical-binary-and-schema-upgrade).
 
 Installing the package changes nothing that is running. Production units that point at pinned binaries keep running
 them until an operator repoints them.

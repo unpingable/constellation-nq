@@ -379,6 +379,25 @@ power loss, broad migration and provider coverage, and live acceptance.
   remains open, as does power-loss behaviour.
 - **Last evaluated.** `2584fed` (RUST-01).
 
+## Live evaluator binding and retained-store upgrade
+
+- **Property and scope.** A live collection uses the digest of the running
+  evaluator and the exact active admission under the per-instance guard.
+  A mismatched active binding cannot dispatch a helper or commit a collection.
+  Startup reports binding readiness per watcher. Historical validation
+  continues to authenticate each stored evaluation against its own admission.
+- **Evidence.** The storage transaction fixture covers the last-line equality
+  check. The two-binary fixture covers the earlier refusal and the mixed
+  binding set, then verifies old and new commits, checkpoint namespaces,
+  obligations and binding rollback on one retained store.
+  [Storage fixture](../crates/nq-store/src/lib.rs#L19798) ·
+  [Upgrade fixture](../crates/nq-app/tests/upgrade_lifecycle.rs)
+- **Assumptions and limits.** The fixture uses one unchanged schema and profile
+  catalog with local stdio helpers. The operator supplies compatible
+  executable, configuration and helper bytes and preserves a quiesced
+  backup. Production store size and host sandbox policy require separate
+  qualification. [Upgrade procedure](OPERATIONS.md#historical-binary-and-schema-upgrade)
+
 ## Open validation issues
 
 - **Notification fixture permissions.** Nine `nq-app` notification tests fail

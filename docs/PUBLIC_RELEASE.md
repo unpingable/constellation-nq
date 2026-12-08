@@ -1,5 +1,10 @@
 # Constellation NQ source and integration guide
 
+## NQ 0.2.6+ops.20261208.1 candidate
+
+See the [upgrade lifecycle candidate notes](RELEASE-NOTES-0.2.6+ops.20261208.1.md)
+for the retained-store rotation procedure and rollback boundary.
+
 ## NQ 0.2.6 integrated candidate
 
 The `dev/operator-beta` line combines maintained NQ packaging, the deployed

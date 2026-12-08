@@ -1599,48 +1599,90 @@ verification never grants current standing or authority.
 
 ## Historical binary and schema upgrade
 
-The Debian scripts stop `nqd` before replacing binaries and do not restart it.
-On a systemd host, the package transaction refuses to proceed if stopping the
-unit fails or its resulting active state is not exactly `inactive`. After
-installing new bytes, run:
+An in-place executable upgrade on a retained store requires a planned
+collection and consumer interruption. Use this procedure when the selected
+binary can fully validate the retained history and the configured profiles,
+helper protocol and execution policy are compatible. A byte-changing switch
+requires explicit watcher rotation even when the Cargo version and evaluator
+semantics are unchanged. A byte-identical replacement retains the binding.
+Packaged `nqd` execs its sibling `nq daemon`, so pin and hash the actual
+`nq` executable that will run.
 
-```sh
-nq_helper_command --config /etc/nq/nq.toml admin upgrade \
-  --backup-directory /var/lib/nq/backups
-nq_helper_command --config /etc/nq/nq.toml doctor
-sudo systemctl start nqd.service
-```
+1. Inventory the active and intentionally inactive watchers, exact old and new
+   binaries and digests, configuration, helper/runtime artifacts, active
+   admission IDs and binding digests. Stop and drain consumers, scheduled jobs
+   and all writers. Confirm a clean daemon stop and inspect the DB/WAL state.
+   Take and verify a quiesced database backup and preserve the entire matching
+   admissions directory, configuration and predecessor executable. A verified
+   SQLite backup includes committed WAL frames. For a cold copy, follow the
+   [backup and recovery procedure](#backup) and keep any required
+   WAL with its database. Do not copy a moving store.
+2. Install or stage the selected bytes. The Debian scripts stop `nqd` before
+   replacement and leave it stopped. Use the exact selected executable in the
+   [transient helper command](#test-and-admit-a-watcher), with the same service
+   account, policy, paths and file limits. If a supported schema transition is
+   required, run `admin upgrade --backup-directory /var/lib/nq/backups` and
+   retain the receipts and every backup. Run `admin validate --full` with
+   the selected executable. A history refusal stops the upgrade. A pass
+   certifies retained history against its recorded admissions.
+3. For each previously active watcher, run `watcher rotate INSTANCE` with the
+   selected executable. Rotation dry-collects with the configured helper and
+   appends a new admission. Keep the zero exit and JSON `outcome: activated`
+   receipt with `instance_id`, `admission_id`, `binding_digest`, `lock_path`
+   and `previous_lock_archived: true`. Record the archived prior lock at
+   `ADMISSIONS/history/INSTANCE/OLD_ADMISSION_ID/INSTANCE.json`. Update any
+   external admission pins from the receipts. Checkpoint-enabled watchers start
+   with an empty cursor under the new admission.
+4. Each watcher commits separately. If interrupted, keep writers and consumers
+   stopped and reconcile the last binding event and its materialization for
+   each watcher in the original admissions root. Confirm the matching receipt
+   and lock before counting a rotation as complete. A guarded watcher command
+   can reconcile a pending materialization. Re-running `watcher rotate` after
+   a successful but unrecorded activation creates another admission and cursor
+   namespace, so account for the extra transition and keep all receipts. To
+   continue forward, rotate only the remaining watchers once their state is
+   known. To reverse, follow the binding rollback below.
+5. Validate and explicitly start the selected daemon. Require one
+   `collection binding readiness` line with `ready=true` for every intended
+   active instance in the new process logs. `ready=false code="EvaluatorArtifactDrift"`
+   identifies a watcher that still needs rotation and reports both digests.
+   Binding readiness covers the authoritative active lock and evaluator bytes.
+   Require a new `collection admitted and evaluated` result for each instance,
+   with a run under the new admission and the selected evaluator digest, before
+   resuming consumers. `nqd started` confirms service startup.
 
 Schema v15 is current. `admin upgrade` creates and semantically verifies a
-digest-addressed backup before each supported transition, and returns
+digest-addressed backup before each supported transition and reports
 `already_current` only for an exactly compatible v15 store. Current source
-preserves the v3→v4→v5 chain, its explicit v5→v12 transition, and separately
+preserves the v3→v4→v5 chain, the explicit v5→v12 transition, and separately
 backed-up v12→v13, v13→v14 bounded-retention, and v14→v15 declared-holes
-transitions;
-each preserves gaps rather than manufacturing historical provider activity,
-notification delivery, or saved-check results. Every backup is complete before
-the corresponding source write; failure leaves that transition's source
-transactionally unchanged.
+transitions. Each preserves recorded gaps. A profile or protocol source
+change can change `profile_semantic_id` and historical diagnostic validation.
+For incompatible builds, preserve and export the old history with the old
+binary and follow the [archive rollover procedure](ROLLOVER.md).
 
-Store continuity across NQ builds is **not qualified**. A migrated store can
-still be refused when it is reopened: historical diagnostic artifacts are
-checked against the running build's compiled profile surface and
-`profile_semantic_id`, which change whenever profile or protocol sources change
-(constellation-nq#12). Until continuity is qualified, the supported procedure for
-moving to a different NQ build is:
+### Roll back the evaluator and active bindings
 
-1. While the old build is still installed, settle or record in-flight work,
-   run `nq backup` and verify it, and `nq diagnostics export` every artifact
-   you must keep. After a migration the new build may refuse both.
-2. Stop `nqd`, install the new build, and move both the old database and the
-   whole `/var/lib/nq/admissions` directory aside into one quarantine
-   directory. An old admission lock without a binding event in the new store
-   is refused: `instance ... has an active lock but no authoritative binding
-   event`.
-3. `nq init`, then re-admit every watcher and start `nqd`.
+Rotation changes the active lock and appends durable admission history. It
+preserves runs, evaluations, findings, status and custody. With writers and
+consumers stopped, first open and fully validate the current store using
+the exact predecessor executable. For each watcher that was rotated, run
+`watcher rollback INSTANCE HISTORICAL_LOCK` with the predecessor and verify
+the `outcome: rolled_back` receipt names the original admission ID and binding
+digest. Restore the corresponding external pins. A watcher still bound to
+the predecessor needs no binding change. Rollback resumes that admission's
+cursor when one survives ordinary retention. Confirm fresh predecessor
+collections before resuming consumers.
 
-Keep the old backup, the quarantined admissions, and the old package bytes
-together for rollback: reinstall the old package and `nq restore` the backup.
+The predecessor can resume even after the successor commits new work, provided
+it still accepts the exact store schema and all retained successor history,
+and the archived locks verify against the restored settings and helper bytes.
+Keep those successor commits in the live store. If the predecessor refuses
+the store or a lock, stop and preserve the store, WAL, admissions and receipts
+for a forward repair or explicit recovery decision. A backup restore is a
+point-in-time recovery operation with its own data boundary. Restoring it over
+committed successor work would lose that work. A separately activated
+generation has its own [rollover rollback boundary](ROLLOVER.md#interrupted-handoff-and-disaster-recovery).
 
 For a second observation from the same admitted local watcher, use the
 [bounded local-successor profile](LOCAL_SUCCESSOR.md). Do not initialize a
