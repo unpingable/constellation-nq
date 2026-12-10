@@ -1454,13 +1454,22 @@ binary, configuration and watcher while the host ran a kernel release other
 than the one its admission recorded. The artifact names its producer
 truthfully, but its `producer.build` is not the admission's, so every engine
 open refuses with `substitutes its exact diagnostic semantic surface:
-producer.build`. Dispatch now refuses this before it happens; the command
-below is for an artifact that is already committed.
+producer.build`. The command below is for an artifact that is already
+committed. Preventing the dispatch is a separate change; a binary without it
+can commit another such artifact after the next kernel change, and that
+artifact needs its own disposition.
 
 `nq admin dispose-inadmissible-artifact` appends one record naming that one
-artifact. It changes no other row. Stop every writer first; the command takes
+artifact. It changes no other row.
+
+Stop every writer first: the daemon, every timer and service that runs an
+`nq` command against this store, and any operator session. The command takes
 the database owner lock, the exclusive custody lock and each instance guard
-without waiting.
+without waiting, but those locks do not exclude every writer. `nq admin
+expire-due`, for one, takes none of them. The plan, the append and the
+read-back run in one SQLite transaction, so a writer that slips through
+cannot split them; it can still make the command fail, or change the store
+between your dry run and the record.
 
 ```sh
 nq --config /etc/nq/nq.toml --json admin dispose-inadmissible-artifact \
@@ -1474,13 +1483,22 @@ and the exact record, and writes nothing. It refuses unless the recorded build
 is the admission's build with only the kernel release replaced by the value
 given, and every other check of the artifact passes: bytes, origin run,
 provider intake and raw custody, admitted judging context and the rest of the
-semantic surface. Repeat without `--dry-run` to record. Keep the printed
-receipt off the host.
+semantic surface. It also re-verifies every disposition already stored and
+applies the same checks to the reason and authorization text as recording
+does, so a dry run that succeeds is the plan the record will follow on an
+unchanged store. Repeat without `--dry-run` to record. A refusal at any point
+leaves the store as it was. Keep the printed receipt off the host.
 
 Afterwards:
 
 - the store opens, and `nq admin validate --full` and `nq doctor` list the
   disposition under `inadmissible_artifact_dispositions` on every run;
+- the first open validates all history, whatever validation watermark is
+  beside the database: a watermark applies only to the exact disposition
+  chain it was written under. That open writes a new one;
+- backup and restore receipts list the disposition and report
+  `full_replay_available: false`, because the excluded artifact is refused
+  for replay although its bytes are preserved;
 - `diagnostics inspect` shows the artifact with
   `"admissibility": "excluded_inadmissible_evidence"`, and `diagnostics
   export` writes its exact bytes with a notice on standard error;
@@ -1493,7 +1511,8 @@ Afterwards:
 The record pins the two build preimages it compared. Later validation checks
 those against the stored artifact and admission only, so it holds across
 kernel and evaluator upgrades. Editing or removing the record makes the store
-refuse again. A binary without this command refuses a store that carries a
+refuse again on every open, with or without a watermark. A binary without this
+command refuses a store that carries a
 disposition, so a rollback of the evaluator needs a restore of the
 pre-disposition backup.
 
@@ -1587,6 +1606,10 @@ In backup and restore receipts, `diagnostic_artifacts.all_required_bytes_availab
 reports byte availability. `diagnostic_artifacts.full_replay_available` also
 requires the running binary to support every retained artifact schema. An
 unknown schema can have complete byte custody while preventing full replay.
+So can an artifact [set aside as inadmissible
+evidence](#set-aside-an-inadmissible-diagnostic-artifact): the receipt lists
+each disposition under `diagnostic_artifacts.inadmissible_artifact_dispositions`
+and reports `full_replay_available: false`.
 
 ## Cold archive and historical reopen
 

@@ -411,7 +411,11 @@ power loss, broad migration and provider coverage, and live acceptance.
   stays committed, inspectable and exportable with the exclusion disclosed, and
   is refused for qualification, replay, purpose support and any other admitted
   use. Its acquisition fence is unchanged. Every validation verifies every
-  disposition, watermark or not, and reports them.
+  disposition, watermark or not, and reports them. A validation watermark is
+  bound to the exact disposition chain it was written under and applies to no
+  other, so a covered artifact is never accepted on the strength of a
+  disposition that has since changed or gone. Recording plans, appends and
+  re-verifies in one transaction; the preview runs the same plan.
 - **Persisted facts only.** Validation compares the artifact's recorded
   build, the admission row and the build preimages pinned in the record as the
   exact text that was hashed. It reads no kernel release, evaluator digest or
@@ -421,14 +425,22 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Falsifiers.** A store that opens with an undisposed artifact whose build
   differs from its admission; a disposition accepted when anything but the
   kernel release differs; a disposed artifact that qualifies or replays; a
-  store that opens after a disposition was edited, re-pointed or removed; a
-  validation report that omits a stored disposition; a disposition that stops
-  verifying under another kernel or evaluator.
+  store that opens after a disposition was edited, re-pointed or removed, on
+  any open path and with any sidecar present; a validation, backup or restore
+  report that omits a stored disposition or claims full replay beside one; a
+  disposition that stops verifying under another kernel or evaluator; a row
+  left behind by a refused record; a preview that succeeds where recording
+  refuses on the same store.
 - **Evidence.** The engine fixture commits the incident shape, then covers
   refusal without a disposition, the predicate, each refused use and the
   fence, edits and removal, re-targeting, a second undisposed artifact of the
-  same build and admission, an unrelated fault beside a disposition, and
-  validation under other kernels and evaluators.
+  same build and admission, an unrelated fault beside a disposition,
+  validation under other kernels and evaluators, removal of the only or the
+  latest record and of the whole extension under a watermark that certified
+  the artifact, a sidecar that predates the disposition, and a refused record
+  beside a stored disposition that no longer verifies. A unit fixture covers
+  the backup and restore receipt.
+  [Receipt fixture](../crates/nq-app/src/cli.rs) ·
   [Engine fixture](../crates/nq-core/src/engine/tests/inadmissible_disposition.rs) ·
   [Pinned predicate](../crates/nq-store/src/inadmissible.rs)
 - **Assumptions and limits.** The table is an optional schema-15 extension
