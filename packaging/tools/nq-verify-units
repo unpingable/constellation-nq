@@ -8,7 +8,9 @@ The declaration (schema nq.unit_declaration.v1) names every NQ unit on the
 host and what its effective configuration must be: the fragment, the exact set
 of drop-ins with their digests, the resolved ExecStart/ExecStartPre argv,
 environment files with digests, inline environment, account, and, for running
-units, the package-owned executable that /proc/<MainPID>/exe must be.
+units, the executable that /proc/<MainPID>/exe must be: package-owned and
+unmodified, or, for an executable outside the package such as a pinned
+directory, the declared digest (main_executable_sha256).
 
 Everything is read from the running system: `systemctl show` for the
 effective unit (fragment plus every drop-in), the files themselves for digests,
@@ -191,6 +193,13 @@ def verify_unit(declared, package, modified, findings):
         want = declared["main_executable"]
         if exe != want:
             found("process_executable_differs", {"declared": want, "effective": exe})
+        elif "main_executable_sha256" in declared:
+            # A declared executable outside the package (a pinned directory)
+            # is identified by digest instead of package ownership.
+            if running_digest != declared["main_executable_sha256"] or sha256(want) != running_digest:
+                found("process_executable_digest_differs",
+                      {"path": want, "declared": declared["main_executable_sha256"],
+                       "running": running_digest, "installed": sha256(want)})
         else:
             owner = package_owner(want)
             if owner != package:
@@ -264,8 +273,13 @@ def main():
         verify = run(["dpkg", "--verify", package])
         modified = {os.path.realpath(line.split()[-1])
                     for line in verify.stdout.splitlines() if line.strip()}
-        if version.returncode != 0:
-            findings.append({"unit": None, "finding": "package_not_installed", "detail": package})
+        # A declaration of a host before first installation sets
+        # "package_installed": false; then an installed package is the finding.
+        expect_installed = declaration.get("package_installed", True)
+        if (version.returncode == 0) != expect_installed:
+            findings.append({"unit": None,
+                             "finding": "package_not_installed" if expect_installed
+                             else "package_installed", "detail": package})
         for path in sorted(modified):
             findings.append({"unit": None, "finding": "package_file_modified", "detail": path})
         units = [verify_unit(unit, package, modified, findings) for unit in declaration["units"]]
