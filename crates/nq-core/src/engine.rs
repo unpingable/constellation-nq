@@ -2698,6 +2698,7 @@ impl CollectionEngine {
         lock: &AdmissionLock,
         verification: &crate::admission::AdmissionVerification,
         execution: &ExecutionIdentity,
+        emit_diagnostic: bool,
     ) -> Result<VerifiedProvider, EngineError> {
         let durable = self.store.admission(&lock.admission_id)?.ok_or_else(|| {
             EngineError::Invariant(format!(
@@ -2730,6 +2731,31 @@ impl CollectionEngine {
                 "active provider admission {} differs from its durable identity or semantics",
                 lock.admission_id
             )));
+        }
+        if emit_diagnostic {
+            // Replay reconstructs the producer from this admission, even when
+            // the current process runs under a different kernel release.
+            let evaluator = self.require_evaluator_identity()?;
+            let running = local_v2_build(
+                evaluator.artifact_digest().as_str(),
+                EVALUATOR_SOURCE_DIGEST,
+                evaluator.artifact_identity_method(),
+                evaluator.target_triple(),
+                evaluator.platform_runtime_version(),
+            )?;
+            let admitted = local_v2_build(
+                &durable.evaluator_artifact_digest,
+                &durable.evaluator_source_digest,
+                &durable.artifact_identity_method,
+                &durable.target_triple,
+                &durable.platform_runtime_version,
+            )?;
+            if running != admitted {
+                return Err(EngineError::DiagnosticUnsupported(format!(
+                    "running producer build {} differs from the producer build recorded by admission {}: {}",
+                    running.digest, lock.admission_id, admitted.digest
+                )));
+            }
         }
         VerifiedProvider::local_helper(
             lock,
@@ -3189,8 +3215,13 @@ impl CollectionEngine {
             }
         };
         let (lock, verification, launch) = lock;
-        let provider =
-            self.verified_local_provider(profile, &lock, &verification, launch.identity())?;
+        let provider = self.verified_local_provider(
+            profile,
+            &lock,
+            &verification,
+            launch.identity(),
+            emit_diagnostic,
+        )?;
         let provider_identity = provider.identity().clone();
         let checkpoint_contract_digest = checkpoint_contract_digest(
             watcher,
@@ -7068,6 +7099,27 @@ struct LocalV2HistoricalSurface {
     nonclaims: Vec<String>,
 }
 
+fn local_v2_build(
+    evaluator_artifact_digest: &str,
+    evaluator_source_digest: &str,
+    artifact_identity_method: &str,
+    target_triple: &str,
+    platform_runtime_version: &str,
+) -> Result<SemanticIdentityV1, EngineError> {
+    semantic_identity(
+        "nq.evaluator_build",
+        "2",
+        &json!({
+            "schema": "nq.evaluator_build.v2",
+            "artifact_digest": evaluator_artifact_digest,
+            "artifact_identity_method": artifact_identity_method,
+            "target_triple": target_triple,
+            "platform_runtime_version": platform_runtime_version,
+            "evaluator_source_digest": evaluator_source_digest,
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn local_v2_historical_surface(
     profile: &SemanticIdentityV1,
@@ -7079,17 +7131,12 @@ fn local_v2_historical_surface(
     platform_runtime_version: &str,
     protocol_version: &str,
 ) -> Result<LocalV2HistoricalSurface, EngineError> {
-    let build = semantic_identity(
-        "nq.evaluator_build",
-        "2",
-        &json!({
-            "schema": "nq.evaluator_build.v2",
-            "artifact_digest": evaluator_artifact_digest,
-            "artifact_identity_method": artifact_identity_method,
-            "target_triple": target_triple,
-            "platform_runtime_version": platform_runtime_version,
-            "evaluator_source_digest": evaluator_source_digest,
-        }),
+    let build = local_v2_build(
+        evaluator_artifact_digest,
+        evaluator_source_digest,
+        artifact_identity_method,
+        target_triple,
+        platform_runtime_version,
     )?;
     let cohort = semantic_identity(
         "nq.compiled_diagnostic_cohort",
@@ -22355,6 +22402,58 @@ sys.stdout.write("\n")
                 .ends_with("local successor acquisition is incomplete or outcome-unknown"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn local_successor_refuses_unadmitted_producer_before_dispatch() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (mut engine, watcher, _) = admitted_host_diagnostic_fixture(
+            directory.path(),
+            "producer-build-genesis",
+            b"same-executable",
+        )
+        .expect("regression requires an admitted helper");
+        engine
+            .diagnostic_execute(&watcher)
+            .expect("initial artifact");
+        let retained = engine
+            .diagnostic_acquire_successor_local(&watcher, "before-runtime-change")
+            .expect("successor under admitted runtime")
+            .canonical_bytes()
+            .expect("canonical successor");
+        let config = engine.config.clone();
+        drop(engine);
+
+        let running =
+            EvaluatorRuntimeIdentity::for_test(nq_protocol::sha256_bytes(b"same-executable"))
+                .with_test_platform_runtime("new-kernel-release");
+        let mut engine = CollectionEngine::open_with_evaluator_identity(&config, Ok(running))
+            .expect("new runtime can open admitted history");
+        let id = "under-different-runtime";
+        let error = engine
+            .diagnostic_acquire_successor_local(&watcher, id)
+            .expect_err("must refuse before exporting an artifact with an unadmitted build");
+        assert!(
+            matches!(error, EngineError::DiagnosticUnsupported(ref detail)
+                if detail.contains("differs from the producer build recorded by admission")),
+            "{error}"
+        );
+        assert!(
+            engine
+                .store
+                .local_successor_acquisition(id)
+                .expect("read the acquisition fence")
+                .is_none()
+        );
+        assert_eq!(
+            engine
+                .diagnostic_replay_local_successor(&watcher, "before-runtime-change")
+                .expect("replay authenticates historical identity under the new runtime")
+                .canonical_bytes()
+                .expect("canonical replay"),
+            retained
+        );
+        validate_diagnostic_artifact_history(&engine.store).expect("history stays valid");
     }
 
     #[test]

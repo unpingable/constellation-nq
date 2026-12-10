@@ -85,6 +85,12 @@ impl EvaluatorRuntimeIdentity {
             platform_runtime_version: "test".to_owned(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_platform_runtime(mut self, release: &str) -> Self {
+        self.platform_runtime_version = release.to_owned();
+        self
+    }
 }
 
 /// A structured refusal to establish evaluator identity. There is no fabricated
