@@ -2882,9 +2882,28 @@ impl Store {
                         Ok(watermark)
                     }
                 } else {
-                    prior_superseded = identity.as_ref().is_some_and(|identity| {
-                        history_scope::applies_except_retention(&watermark, identity)
+                    // Dispositions appended since the watermark was written
+                    // make it inapplicable (the open validates in full), but
+                    // append nothing to a history table: the content it
+                    // certified is still compared, exactly as on a requested
+                    // full validation. A removed or edited disposition is no
+                    // append and keeps nothing of the watermark.
+                    let appended = inadmissible::chain_extends(
+                        &self.connection,
+                        watermark.inadmissible_dispositions.as_deref(),
+                    )?;
+                    let comparable = identity.as_ref().is_some_and(|identity| {
+                        appended && history_scope::applies_except_dispositions(&watermark, identity)
                     });
+                    prior_superseded = !comparable
+                        && identity.as_ref().is_some_and(|identity| {
+                            history_scope::applies_except_retention(&watermark, identity)
+                                || (appended
+                                    && history_scope::same_store_rules(&watermark, identity))
+                        });
+                    if comparable {
+                        prior = Some(watermark);
+                    }
                     Err(FullValidationReason::InapplicableWatermark)
                 }
             }

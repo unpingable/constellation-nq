@@ -235,7 +235,21 @@ pub struct VerifyReport {
     /// Exact number of immutable diagnostic-artifact commitments visited.
     pub historical_diagnostic_artifact_commitments_verified: Option<usize>,
     /// Exact number of available current-schema artifacts reopened strictly.
+    /// An artifact set aside by an inadmissible-artifact disposition is not
+    /// among them: its bytes and custody were verified and its replay is
+    /// refused.
     pub historical_diagnostic_artifacts_reopened: Option<usize>,
+    /// Exact number of available current-schema artifacts whose bytes and
+    /// custody were verified but which a verified disposition sets aside.
+    /// They support no admitted conclusion. Absent from a receipt written
+    /// before dispositions existed.
+    #[serde(default)]
+    pub historical_diagnostic_artifacts_refused_inadmissible: Option<usize>,
+    /// Every verified inadmissible-artifact disposition the archived store
+    /// carries, in chain order. `None` when history is un-openable.
+    #[serde(default)]
+    pub historical_inadmissible_artifact_dispositions:
+        Option<Vec<nq_core::engine::InadmissibleArtifactDisclosure>>,
     /// Exact number of current-schema commitments with explicitly unavailable
     /// bytes. These were not reconstructed.
     pub historical_diagnostic_artifacts_committed_unavailable: Option<usize>,
@@ -288,6 +302,17 @@ struct HistoricalSemanticCounts {
     maintenance_declarations: usize,
     notification_delivery_intents: usize,
     notification_delivery_events: usize,
+}
+
+/// Available current-schema artifacts that reopened for use: every one whose
+/// bytes reopened strictly except those a verified disposition sets aside.
+fn diagnostic_artifacts_reopened(
+    verification: &nq_core::DiagnosticArtifactHistoryVerification,
+) -> Result<usize> {
+    verification
+        .supported_available
+        .checked_sub(verification.inadmissible_dispositions.len())
+        .context("more inadmissible-artifact dispositions than available current artifacts")
 }
 
 fn validate_historical_semantics(store: &Store) -> Result<HistoricalSemanticCounts> {
@@ -1549,7 +1574,14 @@ fn verify_archive_with_store(
             .map(|counts| counts.diagnostic_artifacts.commitments),
         historical_diagnostic_artifacts_reopened: historical_counts
             .as_ref()
-            .map(|counts| counts.diagnostic_artifacts.supported_available),
+            .map(|counts| diagnostic_artifacts_reopened(&counts.diagnostic_artifacts))
+            .transpose()?,
+        historical_diagnostic_artifacts_refused_inadmissible: historical_counts
+            .as_ref()
+            .map(|counts| counts.diagnostic_artifacts.inadmissible_dispositions.len()),
+        historical_inadmissible_artifact_dispositions: historical_counts
+            .as_ref()
+            .map(|counts| counts.diagnostic_artifacts.inadmissible_dispositions.clone()),
         historical_diagnostic_artifacts_committed_unavailable: historical_counts
             .as_ref()
             .map(|counts| counts.diagnostic_artifacts.supported_committed_unavailable),
@@ -3228,6 +3260,15 @@ mod tests {
         );
         assert_eq!(report.historical_diagnostic_artifacts_reopened, Some(1));
         assert_eq!(
+            report.historical_diagnostic_artifacts_refused_inadmissible,
+            Some(0)
+        );
+        assert_eq!(
+            report.historical_inadmissible_artifact_dispositions,
+            Some(Vec::new()),
+            "a verified archive always states its dispositions, here none"
+        );
+        assert_eq!(
             report.historical_diagnostic_artifacts_committed_unavailable,
             Some(1)
         );
@@ -3240,6 +3281,80 @@ mod tests {
             Some(1)
         );
         assert!(!report.grants_authority);
+    }
+
+    /// An archived store that carries a disposition: the verification report
+    /// names it, does not count the artifact it sets aside as reopened, and
+    /// a receipt keeps the disclosure through serialization. A receipt
+    /// written before dispositions existed still parses, disclosing nothing.
+    #[test]
+    fn archive_report_discloses_dispositions_and_does_not_count_them_reopened() {
+        let disclosure = nq_core::engine::InadmissibleArtifactDisclosure {
+            disposition_id: Some("sha256:disposition".to_owned()),
+            sequence: 1,
+            artifact_id: "sha256:artifact".to_owned(),
+            acquisition_id: Some("acquisition".to_owned()),
+            run_id: "run".to_owned(),
+            admission_id: "admission".to_owned(),
+            classification: "classification".to_owned(),
+            predicate: "predicate".to_owned(),
+            admitted_build_digest: "sha256:admitted".to_owned(),
+            recorded_build_digest: "sha256:recorded".to_owned(),
+            admitted_platform_runtime_version: "194".to_owned(),
+            recorded_platform_runtime_version: "208".to_owned(),
+            excluded_from: vec!["replay_as_admitted".to_owned()],
+            reason: "reason".to_owned(),
+            authorization: "authorization".to_owned(),
+            recorded_at: "2026-12-10T00:00:00.000Z".to_owned(),
+        };
+        let verification = nq_core::DiagnosticArtifactHistoryVerification {
+            commitments: 3,
+            supported_available: 3,
+            inadmissible_dispositions: vec![disclosure.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            diagnostic_artifacts_reopened(&verification).expect("reopened count"),
+            2,
+            "the artifact set aside is verified custody, not a reopened artifact"
+        );
+        let impossible = nq_core::DiagnosticArtifactHistoryVerification {
+            inadmissible_dispositions: vec![disclosure.clone()],
+            ..Default::default()
+        };
+        diagnostic_artifacts_reopened(&impossible)
+            .expect_err("a disposition without its available artifact is refused");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let archive = diagnostic_artifact_archive(dir.path());
+        let mut report = verify_archive(&archive).expect("verify diagnostic artifact archive");
+        report.historical_diagnostic_artifacts_reopened =
+            Some(diagnostic_artifacts_reopened(&verification).expect("reopened count"));
+        report.historical_diagnostic_artifacts_refused_inadmissible =
+            Some(verification.inadmissible_dispositions.len());
+        report.historical_inadmissible_artifact_dispositions =
+            Some(verification.inadmissible_dispositions.clone());
+        let mut receipt = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(receipt["historical_diagnostic_artifacts_reopened"], 2);
+        assert_eq!(receipt["historical_diagnostic_artifacts_refused_inadmissible"], 1);
+        assert_eq!(
+            receipt["historical_inadmissible_artifact_dispositions"][0]["artifact_id"],
+            "sha256:artifact"
+        );
+        let parsed: VerifyReport =
+            serde_json::from_value(receipt.clone()).expect("a disclosing receipt parses");
+        assert_eq!(
+            parsed.historical_inadmissible_artifact_dispositions,
+            Some(vec![disclosure])
+        );
+
+        let fields = receipt.as_object_mut().expect("report object");
+        fields.remove("historical_diagnostic_artifacts_refused_inadmissible");
+        fields.remove("historical_inadmissible_artifact_dispositions");
+        let earlier: VerifyReport =
+            serde_json::from_value(receipt).expect("an earlier receipt still parses");
+        assert_eq!(earlier.historical_inadmissible_artifact_dispositions, None);
+        assert_eq!(earlier.historical_diagnostic_artifacts_refused_inadmissible, None);
     }
 
     #[test]

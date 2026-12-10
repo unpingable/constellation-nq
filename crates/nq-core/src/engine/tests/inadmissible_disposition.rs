@@ -1199,3 +1199,123 @@ fn nothing_is_appended_when_recording_refuses_and_preview_matches() {
         );
     }
 }
+
+const CERTIFIED_REWRITE: &str = "UPDATE status_events SET observed_at = '2001-01-01T00:00:00.000Z'
+     WHERE status_sequence = (SELECT MIN(status_sequence) FROM status_events)";
+const CERTIFIED_REFUSAL: &str = "history table status_events changed at or below the frontier certified";
+
+/// What `nq admin validate --full` runs.
+fn validate_full(fixture: &Fixture) -> Result<&'static str, String> {
+    validate_full_snapshot_and_record(&fixture.config.database_path)
+        .map(|full| full.prior_certification)
+        .map_err(|error| error.to_string())
+}
+
+/// Review round 2, finding 1. A watermark certified unrelated history; a
+/// disposition is then recorded, which makes that watermark inapplicable.
+/// A rewrite of a row it certified, valid in shape and semantics, must still
+/// be refused by the certified-content comparison: by the first ordinary
+/// open, by `validate --full`, and with a second disposition appended to a
+/// chain the watermark already bound.
+#[test]
+fn certified_history_is_still_compared_after_a_disposition_is_appended() {
+    for dispositions_before_watermark in [0, 1] {
+        let Some(fixture) = fixture(&format!("disposition-prior-{dispositions_before_watermark}"))
+        else {
+            return;
+        };
+        if dispositions_before_watermark == 1 {
+            let earlier = poison(&fixture, "poison-earlier");
+            dispose(&fixture, &earlier);
+        }
+        drop(open(&fixture, admitted_identity()).expect("open records a watermark"));
+        let certified = open(&fixture, admitted_identity())
+            .expect("watermarked open")
+            .store
+            .applied_watermark()
+            .expect("applied")
+            .clone();
+        assert_eq!(
+            certified.inadmissible_dispositions.is_some(),
+            dispositions_before_watermark == 1
+        );
+        assert!(
+            certified.frontier.max_rowid("status_events").is_some(),
+            "the watermark certifies status history"
+        );
+
+        let poisoned = poison(&fixture, "poison-a");
+        let sidecar_path = nq_store::watermark_path(&fixture.config.database_path);
+        let sidecar = fs::read(&sidecar_path).expect("sidecar");
+        dispose(&fixture, &poisoned);
+        mutate_bypassing_triggers(
+            &fixture.config.database_path,
+            "status_events",
+            CERTIFIED_REWRITE,
+        );
+        assert_eq!(
+            fs::read(&sidecar_path).expect("sidecar"),
+            sidecar,
+            "the sidecar that certified the rewritten row is still in place"
+        );
+
+        let error = validate_full(&fixture).expect_err("validate --full refuses the rewrite");
+        assert!(error.contains(CERTIFIED_REFUSAL), "validate --full: {error}");
+        let error = history_error(&fixture);
+        assert!(error.contains(CERTIFIED_REFUSAL), "ordinary open: {error}");
+        let store = Store::open_validating_fully(&fixture.config.database_path).expect("store open");
+        let error = validate_fully_and_record(&store)
+            .expect_err("a full validating open refuses the rewrite")
+            .to_string();
+        assert!(error.contains(CERTIFIED_REFUSAL), "full open: {error}");
+        drop(store);
+        assert_eq!(
+            fs::read(&sidecar_path).expect("sidecar"),
+            sidecar,
+            "a refused validation replaces no certification"
+        );
+
+        // The rewrite passes every other check: without the earlier
+        // certification nothing refuses it, so the comparison is what did.
+        fs::remove_file(&sidecar_path).expect("remove sidecar");
+        assert_eq!(validate_full(&fixture).expect("no earlier certification"), "none");
+    }
+}
+
+/// The same append with history untouched: full validation compares the
+/// earlier certification, reports that it did, and the watermark it writes
+/// binds the new chain and catches a later rewrite as before.
+#[test]
+fn full_validation_after_a_disposition_reports_the_comparison_it_made() {
+    let Some(fixture) = fixture("disposition-prior-clean") else {
+        return;
+    };
+    drop(open(&fixture, admitted_identity()).expect("open records a watermark"));
+    let poisoned = poison(&fixture, "poison-a");
+    dispose(&fixture, &poisoned);
+    assert_eq!(validate_full(&fixture).expect("validate --full"), "compared");
+    let engine = open(&fixture, admitted_identity()).expect("open");
+    assert!(
+        engine
+            .store
+            .applied_watermark()
+            .expect("the new watermark applies")
+            .inadmissible_dispositions
+            .is_some()
+    );
+    drop(engine);
+
+    // A removed disposition is no append: nothing of the watermark is kept,
+    // and the artifact refuses as it did before it was set aside.
+    with_trigger_lifted_keeping_watermark(
+        &fixture,
+        "immutable_inadmissible_artifact_dispositions_delete",
+        |connection| {
+            connection
+                .execute("DELETE FROM inadmissible_artifact_dispositions", [])
+                .expect("remove");
+        },
+    );
+    let error = validate_full(&fixture).expect_err("validate --full refuses");
+    assert!(error.contains("producer.build"), "{error}");
+}

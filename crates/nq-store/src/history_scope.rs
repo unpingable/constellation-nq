@@ -1007,12 +1007,29 @@ pub(crate) fn applies_except_retention(
     watermark: &ValidationWatermark,
     identity: &StoreIdentity,
 ) -> bool {
+    same_store_rules(watermark, identity)
+        && watermark.inadmissible_dispositions == identity.inadmissible_dispositions
+}
+
+/// Whether a watermark of this store was written under the current schema,
+/// store rules and retention boundary, whatever disposition chain it bound.
+/// Such a watermark never lets an open skip validation unless the chain is
+/// also unchanged ([`applies`]); when dispositions were only appended since,
+/// its certified history content is still what a full validation must not
+/// contradict.
+pub(crate) fn applies_except_dispositions(
+    watermark: &ValidationWatermark,
+    identity: &StoreIdentity,
+) -> bool {
+    same_store_rules(watermark, identity) && watermark.retention == identity.retention
+}
+
+pub(crate) fn same_store_rules(watermark: &ValidationWatermark, identity: &StoreIdentity) -> bool {
     watermark.schema == VALIDATION_WATERMARK_SCHEMA
         && watermark.validation_rules == VALIDATION_RULES
         && watermark.genesis_id == identity.genesis_id
         && watermark.schema_version == identity.schema_version
         && watermark.schema_artifact_digest == identity.schema_artifact_digest
-        && watermark.inadmissible_dispositions == identity.inadmissible_dispositions
 }
 
 /// Prove an applicable watermark's frontier still bounds this store.

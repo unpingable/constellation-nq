@@ -259,8 +259,33 @@ fn bounded_text(label: &str, value: &str) -> Result<(), StoreError> {
 /// disposition records. Raw rows are hashed, so any edit, removal or addition
 /// changes it whether or not the chain still decodes.
 pub(crate) fn chain_binding(connection: &Connection) -> Result<Option<String>, StoreError> {
+    Ok(chain_bindings(connection)?.pop())
+}
+
+/// Whether the stored chain is `earlier` plus at least one appended
+/// disposition: `earlier` binds a strict prefix of the stored rows (`None`
+/// binds the empty chain). An edited, removed or reordered row never
+/// satisfies this, because every prefix binding covers the raw rows before
+/// it.
+pub(crate) fn chain_extends(
+    connection: &Connection,
+    earlier: Option<&str>,
+) -> Result<bool, StoreError> {
+    let mut bindings = chain_bindings(connection)?;
+    if bindings.pop().is_none() {
+        return Ok(false);
+    }
+    Ok(match earlier {
+        None => true,
+        Some(earlier) => bindings.iter().any(|binding| binding == earlier),
+    })
+}
+
+/// The binding of every nonempty prefix of the stored chain, shortest first;
+/// the last entry binds the whole chain.
+fn chain_bindings(connection: &Connection) -> Result<Vec<String>, StoreError> {
     if !has_schema(connection)? {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut statement = connection.prepare(
         "SELECT disposition_sequence, disposition_id, artifact_id, disposition_json, recorded_at
@@ -268,9 +293,8 @@ pub(crate) fn chain_binding(connection: &Connection) -> Result<Option<String>, S
     )?;
     let mut rows = statement.query([])?;
     let mut text = String::from("nq.inadmissible_disposition_chain.v1\n");
-    let mut count = 0_u64;
+    let mut bindings = Vec::new();
     while let Some(row) = rows.next()? {
-        count += 1;
         text.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\n",
             row.get::<_, i64>(0)?,
@@ -279,8 +303,9 @@ pub(crate) fn chain_binding(connection: &Connection) -> Result<Option<String>, S
             sha256_digest(&row.get::<_, Vec<u8>>(3)?),
             sha256_digest(row.get::<_, String>(4)?.as_bytes()),
         ));
+        bindings.push(sha256_digest(text.as_bytes()));
     }
-    Ok((count > 0).then(|| sha256_digest(text.as_bytes())))
+    Ok(bindings)
 }
 
 fn decode(
