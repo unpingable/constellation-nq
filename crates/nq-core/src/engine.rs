@@ -5481,6 +5481,12 @@ pub fn plan_inadmissible_artifact_disposition(
 ) -> Result<InadmissibleDispositionPlan, EngineError> {
     let refuse = |reason: String| EngineError::DiagnosticUnsupported(reason);
     let artifact_id = &request.artifact_id;
+    // The same form checks the append applies, so a preview never approves a
+    // request that recording would refuse.
+    nq_store::validate_disposition_text(&request.reason, &request.authorization)?;
+    // Every disposition already stored must verify semantically before
+    // another is planned, and so before anything is appended.
+    validate_inadmissible_artifact_dispositions(store)?;
     let DiagnosticArtifactLookup::Found(access) =
         store.diagnostic_artifact(artifact_id, SUPPORTED_DIAGNOSTIC_EXECUTION_SCHEMAS)?
     else {
@@ -5673,8 +5679,10 @@ pub fn plan_inadmissible_artifact_disposition(
     })
 }
 
-/// Evaluate the predicate and append the disposition, then re-verify the
-/// whole disposition chain from the stored rows.
+/// Evaluate the predicate, append the disposition and re-verify the whole
+/// disposition chain from the stored rows, all inside one transaction: the
+/// plan is exactly [`plan_inadmissible_artifact_disposition`], and a refusal
+/// at any point leaves the store as it was.
 ///
 /// # Errors
 ///
@@ -5684,20 +5692,44 @@ pub fn record_inadmissible_artifact_disposition(
     store: &mut Store,
     request: &InadmissibleDispositionRequest,
 ) -> Result<InadmissibleDispositionPlan, EngineError> {
-    let mut plan = plan_inadmissible_artifact_disposition(store, request)?;
-    let recorded = store.record_inadmissible_artifact_disposition(&plan.document)?;
-    if recorded.disposition_id != plan.disposition_id {
+    let planned = std::cell::RefCell::new(None);
+    let disclosure = std::cell::RefCell::new(None);
+    store.record_inadmissible_artifact_disposition_with(
+        |store| {
+            let plan = plan_inadmissible_artifact_disposition(store, request)?;
+            let document = plan.document.clone();
+            *planned.borrow_mut() = Some(plan);
+            Ok::<_, EngineError>(document)
+        },
+        |store, recorded| {
+            let planned = planned.borrow();
+            let plan = planned.as_ref().ok_or_else(|| {
+                EngineError::Invariant("disposition was appended without a plan".into())
+            })?;
+            if recorded.disposition_id != plan.disposition_id {
+                return Err(EngineError::Invariant(
+                    "recorded disposition differs from its plan".into(),
+                ));
+            }
+            *disclosure.borrow_mut() = Some(
+                validate_inadmissible_artifact_dispositions(store)?
+                    .into_iter()
+                    .find(|disclosure| {
+                        disclosure.disposition_id.as_deref() == Some(&plan.disposition_id)
+                    })
+                    .ok_or_else(|| {
+                        EngineError::Invariant("recorded disposition did not read back".into())
+                    })?,
+            );
+            Ok(())
+        },
+    )?;
+    let (Some(mut plan), Some(disclosure)) = (planned.into_inner(), disclosure.into_inner()) else {
         return Err(EngineError::Invariant(
-            "recorded disposition differs from its plan".into(),
+            "disposition was recorded without its plan".into(),
         ));
-    }
-    let disclosures = validate_inadmissible_artifact_dispositions(store)?;
-    plan.disclosure = disclosures
-        .into_iter()
-        .find(|disclosure| disclosure.disposition_id.as_deref() == Some(&plan.disposition_id))
-        .ok_or_else(|| {
-            EngineError::Invariant("recorded disposition did not read back".into())
-        })?;
+    };
+    plan.disclosure = disclosure;
     Ok(plan)
 }
 

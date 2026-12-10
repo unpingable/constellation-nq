@@ -2712,8 +2712,12 @@ fn diagnostic_artifact_preservation_value(
 ) -> serde_json::Value {
     let all_required_bytes_available = verification.supported_committed_unavailable == 0
         && verification.unsupported_committed_unavailable == 0;
-    let full_replay_available =
-        all_required_bytes_available && verification.unsupported_available == 0;
+    // An artifact set aside as inadmissible evidence keeps its bytes and is
+    // refused for replay, so its presence rules out a full-replay claim.
+    let dispositions = &verification.inadmissible_dispositions;
+    let full_replay_available = all_required_bytes_available
+        && verification.unsupported_available == 0
+        && dispositions.is_empty();
     json!({
         "commitments": verification.commitments,
         "supported_available": verification.supported_available,
@@ -2725,6 +2729,12 @@ fn diagnostic_artifact_preservation_value(
         "structurally_preserved": true,
         "all_required_bytes_available": all_required_bytes_available,
         "full_replay_available": full_replay_available,
+        "replay_refused_inadmissible": dispositions.len(),
+        "inadmissible_artifact_dispositions": {
+            "count": dispositions.len(),
+            "state": if dispositions.is_empty() { "none" } else { "disclosed_exclusions" },
+            "dispositions": dispositions,
+        },
     })
 }
 
@@ -4668,6 +4678,49 @@ helper_runtime_dir = "{}"
         assert!(validate_evaluation_page(MAX_PUBLIC_QUERY_ROWS + 1, None, None).is_err());
         assert!(validate_evaluation_page(1, Some(2), None).is_err());
         assert!(validate_evaluation_page(1, Some(10), Some(9)).is_err());
+    }
+
+    #[test]
+    fn preservation_receipt_discloses_dispositions_and_withholds_the_full_replay_claim() {
+        let mut verification = nq_core::DiagnosticArtifactHistoryVerification {
+            commitments: 3,
+            supported_available: 3,
+            ..Default::default()
+        };
+        let clean = diagnostic_artifact_preservation_value(&verification);
+        assert_eq!(clean["full_replay_available"], true);
+        assert_eq!(clean["replay_refused_inadmissible"], 0);
+        assert_eq!(clean["inadmissible_artifact_dispositions"]["state"], "none");
+
+        verification
+            .inadmissible_dispositions
+            .push(nq_core::engine::InadmissibleArtifactDisclosure {
+                disposition_id: Some("sha256:disposition".to_owned()),
+                sequence: 1,
+                artifact_id: "sha256:artifact".to_owned(),
+                acquisition_id: Some("acquisition".to_owned()),
+                run_id: "run".to_owned(),
+                admission_id: "admission".to_owned(),
+                classification: "classification".to_owned(),
+                predicate: "predicate".to_owned(),
+                admitted_build_digest: "sha256:admitted".to_owned(),
+                recorded_build_digest: "sha256:recorded".to_owned(),
+                admitted_platform_runtime_version: "194".to_owned(),
+                recorded_platform_runtime_version: "208".to_owned(),
+                excluded_from: vec!["replay_as_admitted".to_owned()],
+                reason: "reason".to_owned(),
+                authorization: "authorization".to_owned(),
+                recorded_at: "2026-12-10T00:00:00.000Z".to_owned(),
+            });
+        let disposed = diagnostic_artifact_preservation_value(&verification);
+        // Bytes are all there; replay of the excluded artifact is refused.
+        assert_eq!(disposed["all_required_bytes_available"], true);
+        assert_eq!(disposed["full_replay_available"], false);
+        assert_eq!(disposed["replay_refused_inadmissible"], 1);
+        let disclosed = &disposed["inadmissible_artifact_dispositions"];
+        assert_eq!(disclosed["count"], 1);
+        assert_eq!(disclosed["state"], "disclosed_exclusions");
+        assert_eq!(disclosed["dispositions"][0]["artifact_id"], "sha256:artifact");
     }
 
     #[test]

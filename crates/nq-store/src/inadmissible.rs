@@ -252,6 +252,37 @@ fn bounded_text(label: &str, value: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Digest of the stored disposition chain as the validation watermark binds
+/// it: every row's sequence, identity, artifact and document digest, in
+/// order. `None` when the store carries no disposition (no extension, or an
+/// emptied one), which is also what a watermark written before any
+/// disposition records. Raw rows are hashed, so any edit, removal or addition
+/// changes it whether or not the chain still decodes.
+pub(crate) fn chain_binding(connection: &Connection) -> Result<Option<String>, StoreError> {
+    if !has_schema(connection)? {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT disposition_sequence, disposition_id, artifact_id, disposition_json, recorded_at
+         FROM inadmissible_artifact_dispositions ORDER BY disposition_sequence",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut text = String::from("nq.inadmissible_disposition_chain.v1\n");
+    let mut count = 0_u64;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            row.get::<_, i64>(0)?,
+            sha256_digest(row.get::<_, String>(1)?.as_bytes()),
+            sha256_digest(row.get::<_, String>(2)?.as_bytes()),
+            sha256_digest(&row.get::<_, Vec<u8>>(3)?),
+            sha256_digest(row.get::<_, String>(4)?.as_bytes()),
+        ));
+    }
+    Ok((count > 0).then(|| sha256_digest(text.as_bytes())))
+}
+
 fn decode(
     sequence: u64,
     disposition_id: &str,
@@ -395,56 +426,97 @@ impl Store {
         &mut self,
         document: &InadmissibleArtifactDispositionV1,
     ) -> Result<InadmissibleArtifactDisposition, StoreError> {
-        bounded_text("reason", &document.reason)?;
-        bounded_text("authorization", &document.authorization)?;
-        let canonical = CanonicalDocument::from_serializable(document)?;
-        let genesis_id = self.sole_genesis_id()?;
-        let transaction = self.immediate_transaction()?;
-        if !has_schema(&transaction)? {
-            transaction.execute_batch(SCHEMA)?;
-        }
-        let existing = read_all(&transaction, &genesis_id)?;
-        let previous = existing.last().map(|last| last.disposition_id.clone());
-        let sequence = existing.len() as u64 + 1;
-        // The same decoding validation applies before the row exists.
-        let recorded = decode(
-            sequence,
-            canonical.digest(),
-            &document.artifact_id,
-            canonical.as_bytes().to_vec(),
-            &document.recorded_at,
-            previous.as_deref(),
-            &genesis_id,
+        self.record_inadmissible_artifact_disposition_with(
+            |_| Ok::<_, StoreError>(document.clone()),
+            |_, _| Ok(()),
         )
-        .map_err(|error| StoreError::Invariant(error.to_string()))?;
-        let committed: Option<String> = transaction
-            .query_row(
-                "SELECT canonical_bytes_sha256 FROM diagnostic_artifact_commitments WHERE artifact_id = ?1",
-                [&document.artifact_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if committed.as_deref() != Some(document.artifact_canonical_bytes_sha256.as_str()) {
-            return Err(StoreError::Invariant(format!(
-                "diagnostic artifact {} is not committed with the named canonical bytes",
-                document.artifact_id
-            )));
-        }
-        transaction.execute(
-            "INSERT INTO inadmissible_artifact_dispositions
-                (disposition_sequence, disposition_id, artifact_id, disposition_json, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                sequence,
-                recorded.disposition_id,
-                document.artifact_id,
-                canonical.as_bytes(),
-                document.recorded_at,
-            ],
-        )?;
-        transaction.commit()?;
+    }
+
+    /// Plan, append and verify one disposition inside a single immediate
+    /// transaction. `plan` evaluates the predicate against this store and
+    /// returns the document; `verify` sees the store with the row in place.
+    /// Nothing is durable unless both succeed and the commit does.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `plan` or `verify` refuse, or as
+    /// [`Store::record_inadmissible_artifact_disposition`].
+    pub fn record_inadmissible_artifact_disposition_with<E: From<StoreError>>(
+        &mut self,
+        plan: impl FnOnce(&Store) -> Result<InadmissibleArtifactDispositionV1, E>,
+        verify: impl FnOnce(&Store, &InadmissibleArtifactDisposition) -> Result<(), E>,
+    ) -> Result<InadmissibleArtifactDisposition, E> {
+        // Dropping the transaction on any early return rolls it back.
+        let transaction = self.shared_immediate_transaction()?;
+        let document = plan(self)?;
+        let recorded = append(&transaction, &self.sole_genesis_id()?, &document)?;
+        verify(self, &recorded)?;
+        transaction.commit().map_err(StoreError::from)?;
         Ok(recorded)
     }
+}
+
+/// The operator text every disposition must carry. Shared by the preview and
+/// the append so a preview cannot approve what recording refuses.
+///
+/// # Errors
+///
+/// Returns an invariant error for a blank, oversized or non-printable value.
+pub fn validate_disposition_text(reason: &str, authorization: &str) -> Result<(), StoreError> {
+    bounded_text("reason", reason)?;
+    bounded_text("authorization", authorization)
+}
+
+fn append(
+    transaction: &Connection,
+    genesis_id: &str,
+    document: &InadmissibleArtifactDispositionV1,
+) -> Result<InadmissibleArtifactDisposition, StoreError> {
+    validate_disposition_text(&document.reason, &document.authorization)?;
+    let canonical = CanonicalDocument::from_serializable(document)?;
+    if !has_schema(transaction)? {
+        transaction.execute_batch(SCHEMA)?;
+    }
+    let existing = read_all(transaction, genesis_id)?;
+    let previous = existing.last().map(|last| last.disposition_id.clone());
+    let sequence = existing.len() as u64 + 1;
+    // The same decoding validation applies before the row exists.
+    let recorded = decode(
+        sequence,
+        canonical.digest(),
+        &document.artifact_id,
+        canonical.as_bytes().to_vec(),
+        &document.recorded_at,
+        previous.as_deref(),
+        genesis_id,
+    )
+    .map_err(|error| StoreError::Invariant(error.to_string()))?;
+    let committed: Option<String> = transaction
+        .query_row(
+            "SELECT canonical_bytes_sha256 FROM diagnostic_artifact_commitments WHERE artifact_id = ?1",
+            [&document.artifact_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if committed.as_deref() != Some(document.artifact_canonical_bytes_sha256.as_str()) {
+        return Err(StoreError::Invariant(format!(
+            "diagnostic artifact {} is not committed with the named canonical bytes",
+            document.artifact_id
+        )));
+    }
+    transaction.execute(
+        "INSERT INTO inadmissible_artifact_dispositions
+            (disposition_sequence, disposition_id, artifact_id, disposition_json, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            sequence,
+            recorded.disposition_id,
+            document.artifact_id,
+            canonical.as_bytes(),
+            document.recorded_at,
+        ],
+    )?;
+    Ok(recorded)
 }
 
 /// Store-level law: every stored disposition verifies against its digest,

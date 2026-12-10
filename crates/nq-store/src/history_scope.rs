@@ -828,6 +828,12 @@ pub struct ValidationWatermark {
     /// Present when the complete semantic history is also certified through
     /// `frontier`.
     pub semantic: Option<SemanticState>,
+    /// The inadmissible-artifact disposition chain this certification was
+    /// made under; absent when the store carried none. A covered artifact may
+    /// have validated only because of a disposition, so the watermark applies
+    /// only while the chain is exactly this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inadmissible_dispositions: Option<String>,
     /// When the covered validation completed.
     pub validated_at: String,
 }
@@ -879,6 +885,13 @@ impl ValidationWatermark {
                     hasher.update(head.evaluation_revision.to_be_bytes());
                 }
             }
+        }
+        // Appended only when present, so the commitment of a store without
+        // dispositions is the one earlier binaries computed.
+        if let Some(binding) = &self.inadmissible_dispositions {
+            hasher.update(b"inadmissible_dispositions");
+            hasher.update(u64::try_from(binding.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hasher.update(binding.as_bytes());
         }
         format!("sha256:{}", hex(&hasher.finalize()))
     }
@@ -934,6 +947,8 @@ pub(crate) struct StoreIdentity {
     pub schema_version: i64,
     pub schema_artifact_digest: String,
     pub retention: RetentionWitness,
+    /// Digest of the disposition chain, `None` when there is none.
+    pub inadmissible_dispositions: Option<String>,
 }
 
 /// A sidecar as read from disk, before it is related to the database.
@@ -997,6 +1012,7 @@ pub(crate) fn applies_except_retention(
         && watermark.genesis_id == identity.genesis_id
         && watermark.schema_version == identity.schema_version
         && watermark.schema_artifact_digest == identity.schema_artifact_digest
+        && watermark.inadmissible_dispositions == identity.inadmissible_dispositions
 }
 
 /// Prove an applicable watermark's frontier still bounds this store.
@@ -1059,6 +1075,7 @@ pub(crate) fn regresses_shared_sidecar(
         || current.validation_rules != watermark.validation_rules
         || current.schema_version != watermark.schema_version
         || current.schema_artifact_digest != watermark.schema_artifact_digest
+        || current.inadmissible_dispositions != watermark.inadmissible_dispositions
     {
         return None;
     }
@@ -1094,6 +1111,7 @@ pub(crate) fn build_watermark(
         schema_version: identity.schema_version,
         schema_artifact_digest: identity.schema_artifact_digest.clone(),
         retention: identity.retention.clone(),
+        inadmissible_dispositions: identity.inadmissible_dispositions.clone(),
         commitment_digest: String::new(),
         frontier,
         semantic: match semantic {

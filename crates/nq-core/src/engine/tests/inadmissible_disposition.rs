@@ -113,6 +113,16 @@ fn raw(fixture: &Fixture) -> rusqlite::Connection {
 /// does; a watermark that still covered the edited row would refuse first.
 fn with_trigger_lifted(fixture: &Fixture, trigger: &str, edit: impl FnOnce(&rusqlite::Connection)) {
     let _ = fs::remove_file(nq_store::watermark_path(&fixture.config.database_path));
+    with_trigger_lifted_keeping_watermark(fixture, trigger, edit);
+}
+
+/// As [`with_trigger_lifted`], leaving the validation watermark sidecar in
+/// place: what an editor with raw write access leaves behind.
+fn with_trigger_lifted_keeping_watermark(
+    fixture: &Fixture,
+    trigger: &str,
+    edit: impl FnOnce(&rusqlite::Connection),
+) {
     let connection = raw(fixture);
     let sql: String = connection
         .query_row(
@@ -946,4 +956,234 @@ fn unrelated_integrity_fault_is_reported_unchanged_beside_a_disposition() {
     let error = history_error(&fixture);
     assert!(error.contains(fixture.good.as_str()), "{error}");
     assert!(!error.contains(poisoned.as_str()), "{error}");
+}
+
+/// Open through the engine twice so the second open applies a watermark
+/// that certifies every artifact, the disposed one included.
+fn watermark_covering_everything(fixture: &Fixture) -> nq_store::ValidationWatermark {
+    drop(open(fixture, admitted_identity()).expect("open records a watermark"));
+    let engine = open(fixture, admitted_identity()).expect("watermarked open");
+    let watermark = engine
+        .store
+        .applied_watermark()
+        .expect("the open applied a watermark")
+        .clone();
+    assert_eq!(
+        watermark.frontier.max_rowid("diagnostic_artifact_commitments"),
+        Some(count(fixture, "diagnostic_artifact_commitments")),
+        "the watermark covers the disposed artifact"
+    );
+    watermark
+}
+
+/// Review finding 1. A watermark certified the disposed artifact; the
+/// disposition is then removed while the sidecar stays. Every open must
+/// refuse with the artifact's original error.
+#[test]
+fn removed_disposition_refuses_an_ordinary_open_under_an_applicable_watermark() {
+    let Some(fixture) = fixture("disposition-watermark") else {
+        return;
+    };
+    let poisoned = poison(&fixture, "poison-a");
+    dispose(&fixture, &poisoned);
+    let expected = format!(
+        "local v2 diagnostic artifact {poisoned} substitutes its exact diagnostic semantic surface: producer.build"
+    );
+    let watermark = watermark_covering_everything(&fixture);
+    assert!(
+        watermark.inadmissible_dispositions.is_some(),
+        "the watermark is bound to the disposition chain"
+    );
+    let sidecar = fs::read(nq_store::watermark_path(&fixture.config.database_path)).expect("sidecar");
+
+    // The record removed, trigger restored, sidecar untouched.
+    with_trigger_lifted_keeping_watermark(
+        &fixture,
+        "immutable_inadmissible_artifact_dispositions_delete",
+        |connection| {
+            assert_eq!(
+                connection
+                    .execute("DELETE FROM inadmissible_artifact_dispositions", [])
+                    .expect("remove"),
+                1
+            );
+        },
+    );
+    assert_eq!(
+        fs::read(nq_store::watermark_path(&fixture.config.database_path)).expect("sidecar"),
+        sidecar,
+        "the applicable sidecar is still in place"
+    );
+    let error = history_error(&fixture);
+    assert!(error.contains(&expected), "{error}");
+    let error = history_error(&fixture);
+    assert!(error.contains(&expected), "a second ordinary open: {error}");
+    assert_eq!(
+        fs::read(nq_store::watermark_path(&fixture.config.database_path)).expect("sidecar"),
+        sidecar,
+        "a refused open certifies nothing"
+    );
+
+    // The whole extension dropped: the base schema fingerprint is accepted,
+    // the sidecar is still there, and the open still refuses.
+    raw(&fixture)
+        .execute_batch("DROP TABLE inadmissible_artifact_dispositions;")
+        .expect("drop extension");
+    let error = history_error(&fixture);
+    assert!(error.contains(&expected), "{error}");
+    let store = Store::open_validating_fully(&fixture.config.database_path).expect("store open");
+    let error = validate_fully_and_record(&store).expect_err("validate --full refuses").to_string();
+    assert!(error.contains(&expected), "{error}");
+}
+
+/// Review finding 1, second half: with two dispositions, removing only the
+/// latest leaves a chain that still decodes. The watermark must not apply.
+#[test]
+fn removed_latest_disposition_refuses_under_an_applicable_watermark() {
+    let Some(fixture) = fixture("disposition-watermark-tail") else {
+        return;
+    };
+    let first = poison(&fixture, "poison-a");
+    dispose(&fixture, &first);
+    let second = poison(&fixture, "poison-b");
+    dispose(&fixture, &second);
+    watermark_covering_everything(&fixture);
+    with_trigger_lifted_keeping_watermark(
+        &fixture,
+        "immutable_inadmissible_artifact_dispositions_delete",
+        |connection| {
+            assert_eq!(
+                connection
+                    .execute(
+                        "DELETE FROM inadmissible_artifact_dispositions WHERE disposition_sequence = 2",
+                        [],
+                    )
+                    .expect("remove the tail"),
+                1
+            );
+        },
+    );
+    let error = history_error(&fixture);
+    assert!(
+        error.contains(&format!(
+            "local v2 diagnostic artifact {second} substitutes its exact diagnostic semantic surface: producer.build"
+        )),
+        "{error}"
+    );
+}
+
+/// The production shape: a sidecar written before the artifact existed is
+/// still beside the database when the disposition is recorded. The first
+/// open must not apply it; it validates in full and writes a bound one.
+#[test]
+fn watermark_written_before_the_disposition_is_not_applied_after_it() {
+    let Some(fixture) = fixture("disposition-old-sidecar") else {
+        return;
+    };
+    drop(open(&fixture, admitted_identity()).expect("open records a watermark"));
+    let before = open(&fixture, admitted_identity())
+        .expect("watermarked open")
+        .store
+        .applied_watermark()
+        .expect("applied")
+        .clone();
+    assert_eq!(before.inadmissible_dispositions, None);
+
+    let poisoned = poison(&fixture, "poison-a");
+    assert!(history_error(&fixture).contains("producer.build"));
+    let old_sidecar = fs::read(nq_store::watermark_path(&fixture.config.database_path)).expect("sidecar");
+    let old: nq_store::ValidationWatermark = serde_json::from_slice(&old_sidecar).expect("watermark");
+    assert_eq!(old.inadmissible_dispositions, None);
+    assert!(
+        old.frontier.max_rowid("diagnostic_artifact_commitments")
+            < Some(count(&fixture, "diagnostic_artifact_commitments")),
+        "the sidecar predates the artifact"
+    );
+    dispose(&fixture, &poisoned);
+    assert_eq!(
+        fs::read(nq_store::watermark_path(&fixture.config.database_path)).expect("sidecar"),
+        old_sidecar,
+        "recording a disposition does not touch the sidecar"
+    );
+
+    let engine = open(&fixture, admitted_identity()).expect("first open after the disposition");
+    assert!(
+        matches!(
+            engine.store.open_validation(),
+            nq_store::OpenValidation::Full(nq_store::FullValidationReason::InapplicableWatermark)
+        ),
+        "{:?}",
+        engine.store.open_validation()
+    );
+    drop(engine);
+    let engine = open(&fixture, admitted_identity()).expect("second open");
+    let applied = engine.store.applied_watermark().expect("the new watermark applies");
+    assert!(applied.inadmissible_dispositions.is_some());
+    assert_eq!(
+        validate_diagnostic_artifact_history(&engine.store)
+            .expect("history")
+            .inadmissible_dispositions
+            .len(),
+        1
+    );
+}
+
+/// Review finding 3. A stored disposition that no longer verifies
+/// semantically refuses a new one before anything is appended, and the
+/// preview refuses whatever recording refuses.
+#[test]
+fn nothing_is_appended_when_recording_refuses_and_preview_matches() {
+    let Some(fixture) = fixture("disposition-ordering") else {
+        return;
+    };
+    let first = poison(&fixture, "poison-a");
+    dispose(&fixture, &first);
+    let second = poison(&fixture, "poison-b");
+
+    // Blank operator text: the preview and the record refuse alike.
+    for (reason, authorization) in [("why", " "), ("", "who")] {
+        let mut blank = request(&second, NEW_RELEASE);
+        blank.reason = reason.to_owned();
+        blank.authorization = authorization.to_owned();
+        let preview = plan_inadmissible_artifact_disposition(&store(&fixture), &blank)
+            .expect_err("preview refuses")
+            .to_string();
+        let record = record_inadmissible_artifact_disposition(&mut store(&fixture), &blank)
+            .expect_err("record refuses")
+            .to_string();
+        assert_eq!(preview, record);
+        assert!(preview.contains("must be 1 to 2048 bytes of printable text"), "{preview}");
+    }
+    assert_eq!(count(&fixture, "inadmissible_artifact_dispositions"), 1);
+
+    // The first record re-pinned to another admitted kernel: structurally
+    // valid, semantically false.
+    forge(&fixture, 1, |document| {
+        let preimage = document
+            .predicate
+            .admitted_build_preimage
+            .replace(r#""platform_runtime_version":"test""#, r#""platform_runtime_version":"other""#);
+        document.predicate.admitted_build_digest =
+            nq_protocol::sha256_bytes(preimage.as_bytes()).into_string();
+        document.predicate.admitted_build_preimage = preimage;
+    });
+    store(&fixture)
+        .inadmissible_artifact_dispositions()
+        .expect("the forged chain still decodes at store level");
+    let preview = plan_inadmissible_artifact_disposition(&store(&fixture), &request(&second, NEW_RELEASE))
+        .expect_err("preview refuses")
+        .to_string();
+    assert!(preview.contains("is not admission"), "{preview}");
+    for attempt in ["first attempt", "retry"] {
+        let record =
+            record_inadmissible_artifact_disposition(&mut store(&fixture), &request(&second, NEW_RELEASE))
+                .expect_err("record refuses")
+                .to_string();
+        assert_eq!(record, preview, "{attempt}");
+        assert_eq!(
+            count(&fixture, "inadmissible_artifact_dispositions"),
+            1,
+            "{attempt}: nothing was appended"
+        );
+    }
 }

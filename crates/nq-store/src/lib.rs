@@ -47,7 +47,7 @@ pub use inadmissible::{
     INADMISSIBLE_CLASSIFICATION, INADMISSIBLE_DISPOSITION_SCHEMA, InadmissibleArtifactDisposition,
     InadmissibleArtifactDispositionV1, PINNED_BUILD_ID, PINNED_BUILD_PREIMAGE_SCHEMA, PINNED_BUILD_VERSION,
     PREIMAGE_DIGEST_METHOD, PRESERVED as INADMISSIBLE_PRESERVED, PRODUCER_BUILD_PREDICATE, PinnedBuildFields,
-    ProducerBuildPredicateV1,
+    ProducerBuildPredicateV1, validate_disposition_text,
 };
 mod replay_index;
 pub use replay_index::{ReplayActivation, ReplayIndexBuilder, ReplayProjectionCommitment, RolloverFence, REPLAY_PROJECTION_SCHEMA, index_path as replay_index_path};
@@ -3055,6 +3055,7 @@ impl Store {
             schema_version: SCHEMA_VERSION,
             schema_artifact_digest: schema_artifact_digest(),
             retention: retention::witness(&self.connection)?,
+            inadmissible_dispositions: inadmissible::chain_binding(&self.connection)?,
         }))
     }
 
