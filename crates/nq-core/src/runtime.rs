@@ -222,6 +222,80 @@ impl StartupRuntimeIdentity {
         content
     }
 
+    /// Append every content-identity difference against `current` (both
+    /// already passed through [`Self::content_identity`]): each loader or
+    /// shared object added, removed or changed by path and field, and any
+    /// change to native linkage or directory identities.
+    pub(crate) fn push_differences(
+        &self,
+        current: &Self,
+        out: &mut Vec<crate::identity::IdentityDifference>,
+    ) {
+        use crate::identity::IdentityDifference;
+        let root = Path::new("/");
+        if self.native_objects != current.native_objects {
+            out.push(IdentityDifference::new(
+                "startup_runtime.native_objects",
+                root,
+                "native_objects",
+                &self.native_objects,
+                &current.native_objects,
+            ));
+        }
+        if self.directories != current.directories {
+            out.push(IdentityDifference::new(
+                "startup_runtime.directories",
+                root,
+                "directories",
+                &self.directories,
+                &current.directories,
+            ));
+        }
+        for admitted in &self.artifacts {
+            match current.artifacts.iter().find(|c| c.path == admitted.path) {
+                None => out.push(IdentityDifference::new(
+                    "startup_runtime.artifact",
+                    &admitted.path,
+                    "presence",
+                    &true,
+                    &false,
+                )),
+                Some(c) => {
+                    let pairs: [(&str, serde_json::Value, serde_json::Value); 6] = [
+                        ("kind", serde_json::json!(admitted.kind), serde_json::json!(c.kind)),
+                        ("sha256", serde_json::json!(admitted.sha256), serde_json::json!(c.sha256)),
+                        ("size", serde_json::json!(admitted.size), serde_json::json!(c.size)),
+                        ("mode", serde_json::json!(admitted.mode), serde_json::json!(c.mode)),
+                        ("owner", serde_json::json!(admitted.owner), serde_json::json!(c.owner)),
+                        ("group", serde_json::json!(admitted.group), serde_json::json!(c.group)),
+                    ];
+                    for (field, a, b) in pairs {
+                        if a != b {
+                            out.push(IdentityDifference::new(
+                                "startup_runtime.artifact",
+                                &admitted.path,
+                                field,
+                                &a,
+                                &b,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for added in &current.artifacts {
+            if !self.artifacts.iter().any(|a| a.path == added.path) {
+                out.push(IdentityDifference::new(
+                    "startup_runtime.artifact",
+                    &added.path,
+                    "presence",
+                    &false,
+                    &true,
+                ));
+            }
+        }
+    }
+
     pub(crate) fn validate_and_reserve(
         &self,
         budget: &mut ArtifactBudget,

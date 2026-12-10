@@ -1,0 +1,143 @@
+"""Offline tests for nq-package-readmit: rotation only when the package explains the whole drift.
+
+The tool is loaded as a module with every host command stubbed (dpkg, systemctl,
+the transient nq runs), so nothing touches the host. Run: python3 -m pytest -q packaging/tools/tests
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+import pytest
+
+TOOL = os.path.join(os.path.dirname(__file__), "..", "nq-package-readmit")
+EVALUATOR = "sha256:" + "e" * 64
+HELPER = "/usr/lib/nq/helpers/nq-host-resource-helper"
+SITE = "/etc/nq/site/thresholds.conf"
+OWNERS = {HELPER: "nq-ng", "/usr/bin/nq": "nq-ng", "/usr/bin/python3.10": "python3.10",
+          "/usr/lib/x86_64-linux-gnu/libc.so.6": "libc6"}
+
+
+def load(monkeypatch, doctor_reports, rotations):
+    loader = importlib.machinery.SourceFileLoader("nq_package_readmit", TOOL)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+
+    class Result:
+        def __init__(self, stdout="", returncode=0):
+            self.stdout, self.returncode, self.stderr = stdout, returncode, ""
+
+    def run(argv, check=True):
+        if argv[:2] == ["dpkg-query", "-W"]:
+            return Result("0.2.6+test")
+        if argv[:2] == ["dpkg", "--verify"]:
+            return Result("")
+        raise AssertionError(f"unexpected command {argv}")
+
+    def nq_as_unit(props, args, workdir, name):
+        if "doctor" in args:
+            return 1, json.dumps({"instances": [doctor_reports.pop(0)]}), ""
+        if "rotate" in args:
+            rotations.append(args[-1])
+            return 0, json.dumps({"outcome": "activated"}), ""
+        raise AssertionError(f"unexpected nq {args}")
+
+    monkeypatch.setattr(module, "run", run)
+    monkeypatch.setattr(module, "nq_as_unit", nq_as_unit)
+    monkeypatch.setattr(module, "package_owner", lambda path: OWNERS.get(path))
+    monkeypatch.setattr(module, "sha256", lambda path: EVALUATOR)
+    monkeypatch.setattr(module, "unit_properties",
+                        lambda unit: {"User": "nq", "ActiveState": "inactive", "LoadState": "loaded"})
+    monkeypatch.setattr(module.os, "geteuid", lambda: 0)
+    return module
+
+
+def difference(component, path, field="sha256"):
+    return {"component": component, "path": path, "field": field,
+            "admitted": "sha256:" + "a" * 64, "current": "sha256:" + "b" * 64}
+
+
+def instance(execution, evaluator_drift=True, **flags):
+    report = {"schema": "nq.admission_drift.v1", "instance_id": "fs", "config_differs": False,
+              "profile_differs": False, "protocol_differs": False,
+              "capabilities_escape_ceiling": False, "conformance_differs": False,
+              "execution": execution}
+    report.update(flags)
+    healthy = not execution and not any(flags.values())
+    return {"instance_id": "fs", "state": "healthy" if healthy else "failed",
+            "diagnostic": None if healthy else f"binary drift for {HELPER}: sha256",
+            "evaluator_binding": ({"state": "drift", "diagnostic": f"... running {EVALUATOR}"}
+                                  if evaluator_drift else {"state": "current"}),
+            "binding_differences": report}
+
+
+def run_tool(module, monkeypatch, tmp_path, *extra):
+    receipt = tmp_path / "receipt.json"
+    monkeypatch.setattr(sys, "argv", ["nq-package-readmit", "--config", "/etc/nq/nq.toml",
+                                      "--unit", "nqd.service", "--receipt", str(receipt), *extra])
+    status = module.main()
+    return status, json.loads(receipt.read_text())
+
+
+def test_package_helper_change_with_a_changed_site_file_refuses_and_rotates_nothing(
+        monkeypatch, tmp_path):
+    rotations = []
+    drifted = instance([difference("root", HELPER), difference("execution_chain[1]", SITE)])
+    module = load(monkeypatch, [drifted], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and receipt["outcome"] == "refused"
+    assert rotations == []
+    (plan,) = receipt["plan"]
+    assert plan["classification"] == "blocked"
+    assert any(SITE in reason for reason in plan["reasons"])
+    # The receipt keeps the whole difference, both components.
+    assert [d["path"] for d in plan["differences"]["execution"]] == [HELPER, SITE]
+
+
+def test_only_package_helper_bytes_and_evaluator_rotate(monkeypatch, tmp_path):
+    rotations = []
+    drifted = instance([difference("root", HELPER), difference("root", HELPER, "size")],
+                       conformance_differs=True)
+    module = load(monkeypatch, [drifted, instance([], evaluator_drift=False)], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 0, receipt
+    assert rotations == ["fs"]
+    assert receipt["plan"][0]["classification"] == "package_drift"
+
+
+@pytest.mark.parametrize("execution,flags,evaluator_drift", [
+    ([difference("root", HELPER, "mode")], {}, True),
+    ([difference("root", HELPER, "owner")], {}, True),
+    ([difference("execution_chain[0]", "/usr/bin/python3.10")], {}, True),
+    ([difference("startup_runtime.artifact", "/usr/lib/x86_64-linux-gnu/libc.so.6")], {}, True),
+    ([difference("root", HELPER, "working_directory_identity")], {}, True),
+    ([], {"config_differs": True}, True),
+    ([], {"capabilities_escape_ceiling": True}, True),
+    ([], {"profile_differs": True}, False),
+])
+def test_unexplained_differences_block(monkeypatch, tmp_path, execution, flags, evaluator_drift):
+    rotations = []
+    module = load(monkeypatch, [instance(execution, evaluator_drift, **flags)], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and rotations == []
+    assert receipt["plan"][0]["classification"] == "blocked"
+
+
+def test_missing_whole_difference_report_blocks(monkeypatch, tmp_path):
+    rotations = []
+    drifted = instance([difference("root", HELPER)])
+    drifted["binding_differences"] = {"unavailable": "helper cannot be resolved"}
+    module = load(monkeypatch, [drifted], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and rotations == []
+    assert "unavailable" in receipt["plan"][0]["reasons"][0]
+
+
+def test_byte_identical_reinstall_has_nothing_to_rotate(monkeypatch, tmp_path):
+    rotations = []
+    module = load(monkeypatch, [instance([], evaluator_drift=False)], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 0 and rotations == []
+    assert receipt["plan"][0]["classification"] == "unchanged"

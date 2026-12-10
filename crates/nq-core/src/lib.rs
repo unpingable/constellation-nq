@@ -29,7 +29,7 @@ pub mod runtime;
 mod snapshot_history;
 pub mod unix_runner;
 
-pub use admission::{AdmissionLock, AdmissionManager, AdmissionVerification};
+pub use admission::{AdmissionDriftReport, AdmissionLock, AdmissionManager, AdmissionVerification};
 pub use config::{MAX_WATCHERS, NqConfig, WatcherConfig};
 pub use coordination::{CoordinationError, InstanceGuard};
 pub use diagnostic_admission::{

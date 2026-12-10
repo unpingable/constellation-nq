@@ -2427,18 +2427,34 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
                 }
                 Err(error) => json!({"state": "unverified", "diagnostic": error.to_string()}),
             };
+        // The whole binding difference, not only the first drift reported in
+        // "diagnostic": package re-admission must establish that the package
+        // explains every changed component before it rotates.
+        let binding_differences = match nq_core::AdmissionManager.load(&lock_path).and_then(|lock| {
+            nq_core::AdmissionManager.drift_report(
+                watcher,
+                &lock,
+                profile_digest.as_str(),
+                nq_protocol::HELPER_PROTOCOL_VERSION,
+            )
+        }) {
+            Ok(report) => serde_json::to_value(report)?,
+            Err(error) => json!({"unavailable": error.to_string()}),
+        };
         diagnostics.push(match outcome {
             Ok(verification) => json!({
                 "instance_id": watcher.instance_id,
                 "state": "healthy",
                 "binding_digest": verification.binding_digest,
                 "evaluator_binding": evaluator_binding,
+                "binding_differences": binding_differences,
             }),
             Err(error) => json!({
                 "instance_id": watcher.instance_id,
                 "state": "failed",
                 "diagnostic": error.to_string(),
                 "evaluator_binding": evaluator_binding,
+                "binding_differences": binding_differences,
             }),
         });
     }

@@ -1753,16 +1753,30 @@ Packaged `nqd` execs its sibling `nq daemon`, so pin and hash the actual
 
 ### Package-managed upgrade and helper re-admission
 
-Admissions bind helper files by content identity: configured and canonical
-path, SHA-256, size and mode of the executable, every interpreter and fixed
-argument file, and every startup loader and shared object (with owner and
-group). The device, inode and mtime of those files are recorded in the lock
-but not compared, so reinstalling the same package, or rolling back to a
-retained package with the same bytes, keeps every admission, binding digest
-and checkpoint namespace. Directories are compared exactly, inode included:
-a replaced working directory or ancestor is still drift. Any changed byte,
-size, mode, owner, path or chain member is drift (`binary drift for PATH:
-FIELD`) and the instance refuses collection until it is re-admitted.
+Admissions bind helper files by content identity. Exactly these facts are
+compared:
+
+- the execution account, configured executable path, canonical path and
+  fixed argument vector;
+- for the root helper and every interpreter, wrapper target and
+  fixed-argument file: canonical path, role, SHA-256, size, complete mode
+  (including setuid, setgid and sticky bits), owning UID and owning GID;
+- for every startup loader and shared object: canonical path, kind, SHA-256,
+  size, complete mode, owning UID and GID, plus the native linkage of each
+  retained object;
+- the working directory and each configured ancestor, and every runtime
+  library directory: device, inode, mode, owner and group (exact, inode
+  included).
+
+The device, inode and mtime of files are recorded in the lock but not
+compared, so reinstalling the same package, or rolling back to a retained
+package with the same bytes and metadata, keeps every admission, binding
+digest and checkpoint namespace. A replaced directory is still drift. Any
+other changed fact is drift (`binary drift for PATH: FIELD`) and the instance
+refuses collection until it is re-admitted. A lock written by an earlier
+release has no owner/group for the root helper and no mode/owner/group for
+chain files; it is compared on the facts it recorded and gains the rest at
+its next rotation (every evaluator upgrade rotates).
 
 A package that changes `/usr/bin/nq` changes the evaluator that every
 admission binds, so every instance of every store needs `watcher rotate`
@@ -1785,11 +1799,22 @@ sudo systemctl stop nqd.service
 
 It first requires `dpkg --verify nq-ng` to be clean and `/usr/bin/nq` to be
 owned by `nq-ng`. It runs `doctor` through a transient unit with the store
-unit's account and paths and the capability set above, then classifies every
-instance. `unchanged` needs nothing. `package_drift` means the only drift is
-a helper path owned by `nq-ng` and/or evaluator drift to the installed
-`/usr/bin/nq`. `blocked` is anything else: configuration, profile, protocol
-or conformance drift, a helper outside the package, or an unverified binding.
+unit's account and paths and the capability set above. `doctor` reports, per
+instance, `binding_differences` (`nq.admission_drift.v1`): every difference
+between the admitted lock and the host, not only the first drift — each
+changed execution fact by component (`root`, `execution_chain[N]`,
+`startup_runtime.*`), path and field, and whether configuration, profile,
+protocol, conformance corpus or the capability ceiling differ. The tool
+classifies every instance on that whole difference. `unchanged` needs
+nothing. `package_drift` means the package explains all of it: every
+execution difference is the bytes (SHA-256, size) of a file owned by `nq-ng`
+(whose installed bytes `dpkg --verify` just confirmed), profile, protocol and
+conformance differences occur only with evaluator drift to the installed
+`/usr/bin/nq`, and nothing else differs. `blocked` is anything else — for
+example a changed site-owned fixed-argument file beside a package helper
+change, a mode or ownership change, a runtime library update, configuration
+drift, or an unavailable difference report. While any instance is blocked
+nothing is rotated; the receipt records every difference of every instance.
 Without `--apply` it prints the plan and exits 2 when rotation is needed.
 With `--apply`, and only when no instance is blocked and the unit is
 inactive, it runs `watcher rotate` for each `package_drift` instance, runs
@@ -1803,15 +1828,21 @@ ID and binding digest, an archived previous lock and an empty cursor for
 checkpoint-enabled watchers. Consumers keyed on admission or binding
 identities must follow the receipts.
 
-`/usr/lib/nq/tools/nq-verify-units DECLARATION.json` compares the effective
-systemd configuration of the NQ units on a host with a site declaration
-(`nq.unit_declaration.v1`): the fragment, the exact drop-in set and digests,
-resolved `ExecStart`/`ExecStartPre` argv, environment files and inline
-environment, account, enablement, and for a running unit `/proc/MAINPID/exe`,
-which must be the declared package-owned path, unmodified according to
-`dpkg --verify` and identical to the installed file. It also lists units
-matching declared name patterns that the declaration does not name. Every
-difference is a finding (exit 1); nothing is changed or removed.
+`/usr/lib/nq/tools/nq-verify-units DECLARATION.json` compares the systemd
+configuration of the NQ units on a host with a site declaration
+(`nq.unit_declaration.v1`), both as loaded and as it is on disk: the loaded
+fragment and the fragment a reload would select, `NeedDaemonReload`, the
+exact drop-in set and digests (every `*.conf` in the unit's `UNIT.d`,
+dash-prefix and `service.d` directories across every unit search directory,
+loaded or not, so a drop-in written without `daemon-reload` is a finding),
+resolved `ExecStart`/`ExecStartPre` argv, environment files (loaded, and
+every `EnvironmentFile=` those unit files name) and inline environment,
+account, enablement, and for a running unit `/proc/MAINPID/exe`, which must
+be the declared package-owned path, unmodified according to `dpkg --verify`
+and identical to the installed file. `--static` omits the running state and
+process, for units loaded but deliberately not yet started. It also lists
+units matching declared name patterns that the declaration does not name.
+Every difference is a finding (exit 1); nothing is changed or removed.
 
 Schema v15 is current. `admin upgrade` creates and semantically verifies a
 digest-addressed backup before each supported transition and reports

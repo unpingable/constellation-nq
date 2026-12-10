@@ -19,6 +19,7 @@ struct Fixture {
     config: PathBuf,
     database: PathBuf,
     helper: PathBuf,
+    site_file: PathBuf,
     cursor_log: PathBuf,
 }
 
@@ -41,6 +42,16 @@ fn reinstall(path: &Path, bytes: &[u8]) {
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// The helper additionally names a site-owned fixed-argument file, which
+    /// the admission binds as part of the execution chain.
+    fn with_site_file() -> Self {
+        Self::build(true)
+    }
+
+    fn build(site_argument: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         fs::set_permissions(root.path(), Permissions::from_mode(0o711)).unwrap();
         let helpers = root.path().join("helpers");
@@ -54,6 +65,14 @@ impl Fixture {
         let database = state.join("nq.db");
         let load = root.path().join("load");
         fs::write(&load, "8.0\n").unwrap();
+        let site_file = root.path().join("site.conf");
+        fs::write(&site_file, "threshold = 1\n").unwrap();
+        fs::set_permissions(&site_file, Permissions::from_mode(0o644)).unwrap();
+        let args = if site_argument {
+            format!("[{site_file:?}]")
+        } else {
+            "[]".to_owned()
+        };
         let cursor_log = root.path().join("cursor");
         fs::write(&cursor_log, "").unwrap();
         let config = root.path().join("nq.toml");
@@ -82,7 +101,7 @@ checkpoint_policy = "advance_after_admission"
 
 [watchers.command]
 executable = {helper:?}
-args = []
+args = {args}
 env = {{ NQ_TEST_LOAD_FILE = {load:?}, NQ_TEST_CURSOR_LOG = {cursor_log:?} }}
 execution_account = "{account}"
 allow_same_identity_in_debug = true
@@ -110,6 +129,7 @@ version = 1
             config,
             database,
             helper,
+            site_file,
             cursor_log,
         }
     }
@@ -252,4 +272,52 @@ fn byte_identical_reinstall_stays_admitted_and_changed_helper_needs_rotate() {
     assert_eq!(runs[2].0, rotated["admission_id"].as_str().unwrap());
     let (healthy, instance) = fixture.doctor_instance();
     assert!(healthy, "{instance}");
+}
+
+/// The whole binding difference is reported, not only the first drift: a
+/// helper change (what a package upgrade explains) together with a changed
+/// site-owned fixed-argument file. `watcher inspect` names only the first
+/// difference; doctor's `binding_differences` names both, which is what
+/// package re-admission must see to refuse a rotation that would bind the
+/// site change.
+#[test]
+fn doctor_reports_every_changed_component_of_a_drifted_binding() {
+    let fixture = Fixture::with_site_file();
+    fixture.success(&["init"]);
+    fixture.success(&["watcher", "admit", WATCHER]);
+    let (healthy, instance) = fixture.doctor_instance();
+    assert!(healthy, "{instance}");
+    assert_eq!(instance["binding_differences"]["execution"], serde_json::json!([]));
+
+    reinstall(&fixture.helper, &helper_bytes("# package upgrade\n"));
+    fs::write(&fixture.site_file, "threshold = 2\n").unwrap();
+    let (healthy, instance) = fixture.doctor_instance();
+    assert!(!healthy);
+    let report = &instance["binding_differences"];
+    assert_eq!(report["schema"], "nq.admission_drift.v1", "{instance}");
+    assert_eq!(report["config_differs"], false);
+    let changed: Vec<(String, String, String)> = report["execution"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["component"].as_str().unwrap().to_owned(),
+                d["field"].as_str().unwrap().to_owned(),
+                d["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let helper = fs::canonicalize(&fixture.helper).unwrap().display().to_string();
+    let site = fs::canonicalize(&fixture.site_file).unwrap().display().to_string();
+    assert!(
+        changed.iter().any(|(c, f, p)| c == "root" && f == "sha256" && p == &helper),
+        "{changed:?}"
+    );
+    assert!(
+        changed
+            .iter()
+            .any(|(c, f, p)| c.starts_with("execution_chain[") && f == "sha256" && p == &site),
+        "the site file change must be reported beside the helper change: {changed:?}"
+    );
 }

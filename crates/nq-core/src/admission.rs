@@ -375,6 +375,54 @@ impl AdmissionManager {
         )
     }
 
+    /// Every difference between an active lock and the current watcher
+    /// configuration, compiled profile, protocol, embedded conformance corpus
+    /// and execution identity. Unlike [`Self::verify`], which stops at the
+    /// first drift, this reports the whole difference so that re-admission
+    /// tooling can refuse a rotation that something other than a package
+    /// upgrade would also authorize. It changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a malformed-lock or execution-resolution error; a helper that
+    /// cannot be resolved has no comparable identity.
+    pub fn drift_report(
+        &self,
+        watcher: &WatcherConfig,
+        lock: &AdmissionLock,
+        compiled_profile_digest: &str,
+        protocol_version: &str,
+    ) -> Result<AdmissionDriftReport, AdmissionError> {
+        lock.validate_shape()?;
+        let current_execution = ExecutionIdentity::resolve_command(&watcher.command)?;
+        let conformance_differs = match nq_protocol::verify_embedded_conformance_corpus() {
+            Ok(corpus) => {
+                lock.conformance.tool_version != corpus.version.verifier_version
+                    || lock.conformance.protocol_corpus_digest
+                        != corpus.version.corpus_digest.to_string()
+                    || lock.conformance.protocol_fixtures_checked != corpus.fixtures_checked
+                    || lock.protocol_version != corpus.version.protocol_version
+            }
+            Err(_) => true,
+        };
+        Ok(AdmissionDriftReport {
+            schema: "nq.admission_drift.v1",
+            instance_id: watcher.instance_id.clone(),
+            config_differs: lock.instance_id != watcher.instance_id
+                || lock.config_digest != config_digest(watcher)?,
+            profile_differs: lock.profile.id != watcher.profile.id
+                || lock.profile.version != watcher.profile.version
+                || lock.profile.digest != compiled_profile_digest
+                || lock.threshold_policy != watcher.threshold_policy,
+            protocol_differs: lock.protocol_version != protocol_version,
+            capabilities_escape_ceiling: !lock
+                .granted_capabilities
+                .is_subset(&watcher.capability_ceiling),
+            conformance_differs,
+            execution: lock.execution.differences(&current_execution),
+        })
+    }
+
     /// Verify an active lock against an identity computed from the exact
     /// descriptors that will be used for this launch.
     pub(crate) fn verify_opened_execution(
@@ -441,6 +489,27 @@ impl AdmissionManager {
             admitted_at: lock.admitted_at,
         })
     }
+}
+
+/// Whole difference between an active admission and the current host.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdmissionDriftReport {
+    /// `nq.admission_drift.v1`.
+    pub schema: &'static str,
+    /// Configured instance.
+    pub instance_id: String,
+    /// The watcher configuration digest differs from the admitted one.
+    pub config_differs: bool,
+    /// Profile identity, compiled profile digest or threshold policy differs.
+    pub profile_differs: bool,
+    /// Helper protocol version differs.
+    pub protocol_differs: bool,
+    /// Granted capabilities are no longer within the configured ceiling.
+    pub capabilities_escape_ceiling: bool,
+    /// The embedded conformance corpus identity differs.
+    pub conformance_differs: bool,
+    /// Every differing execution fact, all components.
+    pub execution: Vec<crate::identity::IdentityDifference>,
 }
 
 impl AdmissionLock {

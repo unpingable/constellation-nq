@@ -14,12 +14,18 @@ requalifies them. This tool is that supported, scriptable step:
 2. It runs `nq doctor` for the store, through the same transient capability
    wrapper the operator procedure uses, and classifies every instance:
    - unchanged: helper binding healthy and evaluator binding current;
-   - package_drift: the only drift is a package-owned helper path (binary drift
-     on a path owned by nq-ng) and/or evaluator drift to the installed
-     /usr/bin/nq digest;
-   - blocked: anything else (configuration, profile, protocol or conformance
-     drift, a helper outside the package, an unverified binding). A blocked
-     instance is reported and never rotated.
+   - package_drift: the package explains the whole difference between the
+     admitted binding and the host. doctor's binding_differences lists every
+     changed component (helper, interpreter, fixed-argument files, startup
+     runtime, configuration, profile, protocol, conformance); each execution
+     difference must be the bytes of a file owned by nq-ng, and profile,
+     protocol or conformance changes must come with evaluator drift to the
+     installed /usr/bin/nq;
+   - blocked: anything else, for example a changed site-owned fixed-argument
+     file beside a package helper change, a mode or ownership change, a
+     runtime library change, configuration drift, or an unavailable report.
+     Nothing is rotated while any instance is blocked.
+   The receipt records every difference of every instance.
 3. Without --apply it prints the plan. With --apply, and only when nothing is
    blocked and the store's unit is inactive, it rotates each package_drift
    instance and runs doctor again, requiring every instance to be unchanged.
@@ -43,7 +49,6 @@ from datetime import datetime, timezone
 
 PACKAGE = "nq-ng"
 NQ = "/usr/bin/nq"
-DRIFT = re.compile(r"^binary drift for (?P<path>/\S+): (?P<field>\S+)$")
 HARDENING = [
     "UMask=0077",
     "NoNewPrivileges=yes",
@@ -163,33 +168,85 @@ def doctor(config, unit_props, workdir, name):
     return report
 
 
+# Execution facts a package transaction may change on a file it owns: the
+# bytes. Mode, owner and group come from the package too, but dpkg --verify
+# does not check them, so a change there is never taken as package-explained.
+PACKAGE_FIELDS = {"sha256", "size"}
+FILE_COMPONENT = re.compile(r"^(root|execution_chain\[\d+\])$")
+
+
+def explain_execution(difference):
+    """Return None if the package explains this execution difference, else why not."""
+    component, field, path = difference.get("component"), difference.get("field"), difference.get("path")
+    if not FILE_COMPONENT.match(component or ""):
+        return f"{component} {field} changed (not a helper file the package replaces)"
+    if field not in PACKAGE_FIELDS:
+        return f"{component} {path} {field} changed (only bytes are package-explained)"
+    owner = package_owner(path)
+    if owner != PACKAGE:
+        return f"{component} {path} {field} changed and is owned by {owner or 'no package'}, not {PACKAGE}"
+    return None
+
+
 def classify(instance, evaluator_digest):
-    """Return (classification, reasons)."""
+    """Return (classification, reasons, differences).
+
+    package_drift requires that the package explain the WHOLE difference
+    between the admitted binding and the current host, as reported by doctor's
+    binding_differences (every component, not only the first drift):
+    - each execution difference is the bytes of a file owned by nq-ng
+      (dpkg --verify is clean, so those bytes are the package's);
+    - profile, protocol or conformance differences only together with an
+      evaluator drift to the installed /usr/bin/nq, which embeds them;
+    - no configuration difference and no capability outside the ceiling.
+    Anything else blocks the instance, and the receipt records every
+    difference either way.
+    """
     reasons = []
-    package_drift = False
     evaluator = instance.get("evaluator_binding") or {}
     state = evaluator.get("state")
+    evaluator_explained = False
     if state == "drift":
         diagnostic = evaluator.get("diagnostic", "")
-        if f"running {evaluator_digest}" in diagnostic:
-            package_drift = True
-            reasons.append("evaluator drift to the installed package /usr/bin/nq")
-        else:
-            return "blocked", [f"evaluator drift not explained by the package: {diagnostic}"]
+        if f"running {evaluator_digest}" not in diagnostic:
+            return "blocked", [f"evaluator drift not explained by the package: {diagnostic}"], None
+        evaluator_explained = True
+        reasons.append("evaluator drift to the installed package /usr/bin/nq")
     elif state != "current":
-        return "blocked", [f"evaluator binding {state}: {evaluator.get('diagnostic', '')}"]
-    if instance.get("state") != "healthy":
-        diagnostic = instance.get("diagnostic", "")
-        match = DRIFT.match(diagnostic)
-        if not match:
-            return "blocked", [f"admission failed: {diagnostic}"]
-        path = match.group("path")
-        owner = package_owner(path)
-        if owner != PACKAGE:
-            return "blocked", [f"binary drift on {path} which is not owned by {PACKAGE} ({owner})"]
-        package_drift = True
-        reasons.append(f"helper {path} changed ({match.group('field')}) and is owned by {PACKAGE}")
-    return ("package_drift" if package_drift else "unchanged"), reasons
+        return "blocked", [f"evaluator binding {state}: {evaluator.get('diagnostic', '')}"], None
+    report = instance.get("binding_differences")
+    if not isinstance(report, dict) or report.get("schema") != "nq.admission_drift.v1":
+        unavailable = (report or {}).get("unavailable") if isinstance(report, dict) else None
+        return "blocked", [f"the whole binding difference is unavailable: {unavailable or report}"], report
+    blockers = []
+    if report.get("config_differs"):
+        blockers.append("watcher configuration differs from the admitted configuration")
+    if report.get("capabilities_escape_ceiling"):
+        blockers.append("granted capabilities escape the configured ceiling")
+    for key, label in (("profile_differs", "profile"), ("protocol_differs", "protocol"),
+                       ("conformance_differs", "conformance corpus")):
+        if report.get(key):
+            if evaluator_explained:
+                reasons.append(f"{label} changed with the packaged evaluator")
+            else:
+                blockers.append(f"{label} differs without a package evaluator change")
+    execution = report.get("execution") or []
+    for difference in execution:
+        why = explain_execution(difference)
+        if why:
+            blockers.append(why)
+        else:
+            reasons.append(f"{difference['component']} {difference['path']} {difference['field']} "
+                           f"changed and is owned by {PACKAGE}")
+    if instance.get("state") != "healthy" and not (execution or evaluator_explained or
+                                                   report.get("profile_differs") or
+                                                   report.get("protocol_differs") or
+                                                   report.get("conformance_differs")):
+        blockers.append(f"admission failed with no reported difference: {instance.get('diagnostic', '')}")
+    if blockers:
+        return "blocked", blockers, report
+    drift = evaluator_explained or bool(execution) or instance.get("state") != "healthy"
+    return ("package_drift" if drift else "unchanged"), reasons, report
 
 
 def main():
@@ -227,9 +284,10 @@ def main():
         before = doctor(options.config, props, workdir, "doctor-before")
         plan = []
         for instance in before.get("instances", []):
-            classification, reasons = classify(instance, evaluator)
+            classification, reasons, differences = classify(instance, evaluator)
             plan.append({"instance_id": instance["instance_id"],
-                         "classification": classification, "reasons": reasons})
+                         "classification": classification, "reasons": reasons,
+                         "differences": differences})
         receipt["plan"] = plan
         blocked = [p for p in plan if p["classification"] == "blocked"]
         pending = [p for p in plan if p["classification"] == "package_drift"]
@@ -261,7 +319,7 @@ def main():
             after = doctor(options.config, props, workdir, "doctor-after")
             residual = []
             for instance in after.get("instances", []):
-                classification, reasons = classify(instance, evaluator)
+                classification, reasons, _ = classify(instance, evaluator)
                 if classification != "unchanged":
                     residual.append({"instance_id": instance["instance_id"],
                                      "classification": classification, "reasons": reasons})
