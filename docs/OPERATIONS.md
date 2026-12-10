@@ -1828,7 +1828,10 @@ guard and refuses, committing nothing, unless the resolved identity has that
 digest; the existing stability check across the dry exchange then binds the
 commit to the same bytes. A bound file that changes between classification
 and rotation is therefore refused, never admitted. The tool then runs
-`doctor` again and requires every instance to be `unchanged`. Exit 0 means
+`doctor` again and requires every instance to be `unchanged`; any instance
+that is not is recorded in the post-rotation result with the same complete
+entry as the plan (whole difference report, blockers, admission diagnostic
+and evaluator diagnostic). Exit 0 means
 nothing to do or done, 3 means refused (nothing was rotated when the refusal
 is before rotation; the receipt lists each completed rotation otherwise).
 The JSON receipt (`nq.package_readmission.v1`) carries the plan, every

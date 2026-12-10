@@ -187,3 +187,20 @@ def test_missing_current_execution_digest_blocks(monkeypatch, tmp_path):
     module = load(monkeypatch, [drifted], rotations)
     status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
     assert status == 3 and rotations == []
+
+
+def test_post_rotation_drift_receipt_records_every_reported_difference(monkeypatch, tmp_path):
+    # The package-only rotation commits; a site writer then changes the
+    # fixed-argument file before doctor-after. The tool refuses, and the
+    # residual entry keeps doctor's whole report, not just the reasons.
+    rotations = []
+    residual_doctor = instance([difference("execution_chain[1]", SITE)], evaluator_drift=False)
+    module = load(monkeypatch, [instance([difference("root", HELPER)]), residual_doctor], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and receipt["outcome"] == "refused" and rotations == ["fs"]
+    (residual,) = receipt["after"]["residual"]
+    assert residual["classification"] == "blocked"
+    (site,) = residual["differences"]["execution"]
+    assert site["path"] == SITE and site["admitted"] and site["current"]
+    assert residual["admission_diagnostic"] == residual_doctor["diagnostic"]
+    assert residual["evaluator_binding"] == {"state": "current"}
