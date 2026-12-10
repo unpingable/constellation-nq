@@ -1,0 +1,255 @@
+//! Helper admission lifecycle across package-style reinstalls
+//! (constellation-nq#24): a byte-identical reinstall (same bytes, new inode)
+//! stays admitted under the same admission and binding; a changed helper is
+//! refused until the explicit `watcher rotate` re-admission, after which it
+//! collects under a new admission. `doctor` reports the evaluator binding
+//! that package upgrade tooling uses to select instances for re-admission.
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const WATCHER: &str = "reinstall-host";
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    config: PathBuf,
+    database: PathBuf,
+    helper: PathBuf,
+    cursor_log: PathBuf,
+}
+
+fn helper_bytes(extra: &str) -> Vec<u8> {
+    format!(
+        "#!/usr/bin/python3\n{}{extra}",
+        include_str!("fixtures/host_load.py")
+    )
+    .into_bytes()
+}
+
+/// Replace a file the way dpkg unpacks one: write a sibling, then rename it
+/// over the original so the configured path names a new inode.
+fn reinstall(path: &Path, bytes: &[u8]) {
+    let staged = path.with_extension("dpkg-new");
+    fs::write(&staged, bytes).unwrap();
+    fs::set_permissions(&staged, Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&staged, path).unwrap();
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), Permissions::from_mode(0o711)).unwrap();
+        let helpers = root.path().join("helpers");
+        fs::create_dir(&helpers).unwrap();
+        fs::set_permissions(&helpers, Permissions::from_mode(0o755)).unwrap();
+        let helper = helpers.join("nq-host-load-helper");
+        reinstall(&helper, &helper_bytes(""));
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
+        let database = state.join("nq.db");
+        let load = root.path().join("load");
+        fs::write(&load, "8.0\n").unwrap();
+        let cursor_log = root.path().join("cursor");
+        fs::write(&cursor_log, "").unwrap();
+        let config = root.path().join("nq.toml");
+        let account = nix::unistd::geteuid().as_raw();
+        fs::write(
+            &config,
+            format!(
+                r#"schema = "nq.config.v1"
+database_path = {database:?}
+socket_path = {socket:?}
+admissions_dir = {admissions:?}
+helper_runtime_dir = {runtime:?}
+
+[retention]
+byte_ceiling = 16777216
+reserve_bytes = 1048576
+auxiliary_bytes = 1048576
+
+[[watchers]]
+instance_id = "{WATCHER}"
+subject = "host:{WATCHER}"
+scope = {{ kind = "host", value = {{ id = "{WATCHER}" }} }}
+vantage = {{ kind = "local", value = {{}} }}
+capability_ceiling = ["read_procfs", "read_system_info"]
+checkpoint_policy = "advance_after_admission"
+
+[watchers.command]
+executable = {helper:?}
+args = []
+env = {{ NQ_TEST_LOAD_FILE = {load:?}, NQ_TEST_CURSOR_LOG = {cursor_log:?} }}
+execution_account = "{account}"
+allow_same_identity_in_debug = true
+working_directory = "/usr"
+
+[watchers.schedule]
+interval_seconds = 3600
+deadline_ms = 30000
+retry_backoff_seconds = 1
+max_retry_backoff_seconds = 10
+jitter_seconds = 0
+
+[watchers.profile]
+id = "nq.host"
+version = 1
+"#,
+                socket = state.join("nqd.sock"),
+                admissions = state.join("admissions"),
+                runtime = state.join("helpers"),
+            ),
+        )
+        .unwrap();
+        Self {
+            _root: root,
+            config,
+            database,
+            helper,
+            cursor_log,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_nq"))
+            .arg("--config")
+            .arg(&self.config)
+            .arg("--json")
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn success(&self, args: &[&str]) -> Value {
+        let output = self.run(args);
+        assert!(output.status.success(), "{args:?}: {}", transcript(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn runs(&self) -> Vec<(String, String)> {
+        let connection = rusqlite::Connection::open_with_flags(
+            &self.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut query = connection
+            .prepare(
+                "SELECT r.admission_id, r.binding_digest FROM watcher_runs r
+                 JOIN admitted_reports p ON p.submission_id IN
+                   (SELECT submission_id FROM raw_submissions s WHERE s.run_id = r.run_id)
+                 WHERE r.instance_id = ?1 ORDER BY r.rowid",
+            )
+            .unwrap();
+        query
+            .query_map([WATCHER], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn doctor_instance(&self) -> (bool, Value) {
+        let output = self.run(&["doctor"]);
+        let report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("doctor JSON: {}", transcript(&output)));
+        let instance = report["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["instance_id"] == WATCHER)
+            .cloned()
+            .unwrap();
+        (output.status.success(), instance)
+    }
+}
+
+fn transcript(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn byte_identical_reinstall_stays_admitted_and_changed_helper_needs_rotate() {
+    let fixture = Fixture::new();
+    fixture.success(&["init"]);
+    let admitted = fixture.success(&["watcher", "admit", WATCHER]);
+    assert_eq!(admitted["outcome"], "activated");
+    let admission_id = admitted["admission_id"].as_str().unwrap().to_owned();
+    let binding_digest = admitted["binding_digest"].as_str().unwrap().to_owned();
+    fixture.success(&["collect", WATCHER]);
+    let (healthy, instance) = fixture.doctor_instance();
+    assert!(healthy, "{instance}");
+    assert_eq!(instance["evaluator_binding"]["state"], "current");
+
+    // 1. Byte-identical reinstall: new inode, new mtime, same bytes and mode.
+    let before = fs::metadata(&fixture.helper).unwrap();
+    let _hold_old_inode = fs::File::open(&fixture.helper).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    reinstall(&fixture.helper, &helper_bytes(""));
+    let after = fs::metadata(&fixture.helper).unwrap();
+    assert_ne!(before.ino(), after.ino());
+
+    let inspection = fixture.success(&["watcher", "inspect", WATCHER]);
+    assert_eq!(inspection["admission_id"], admission_id.as_str());
+    assert_eq!(inspection["binding_digest"], binding_digest.as_str());
+    let (healthy, instance) = fixture.doctor_instance();
+    assert!(healthy, "byte-identical reinstall must stay healthy: {instance}");
+    assert_eq!(instance["binding_digest"], binding_digest.as_str());
+    fixture.success(&["collect", WATCHER]);
+    let runs = fixture.runs();
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter()
+            .all(|(admission, binding)| admission == &admission_id && binding == &binding_digest),
+        "collections after a byte-identical reinstall keep the admission: {runs:?}"
+    );
+
+    // 2. Changed helper bytes: every surface refuses and nothing is dispatched.
+    reinstall(&fixture.helper, &helper_bytes("# changed build\n"));
+    let cursor_before = fs::read_to_string(&fixture.cursor_log).unwrap();
+    let inspect = fixture.run(&["watcher", "inspect", WATCHER]);
+    assert!(!inspect.status.success());
+    assert!(
+        transcript(&inspect).contains("binary drift"),
+        "{}",
+        transcript(&inspect)
+    );
+    let (healthy, instance) = fixture.doctor_instance();
+    assert!(!healthy);
+    assert_eq!(instance["state"], "failed");
+    assert!(
+        instance["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("binary drift"),
+        "{instance}"
+    );
+    let refused = fixture.run(&["collect", WATCHER]);
+    assert!(!refused.status.success(), "{}", transcript(&refused));
+    assert_eq!(fixture.runs().len(), 2);
+    assert_eq!(
+        fs::read_to_string(&fixture.cursor_log).unwrap(),
+        cursor_before,
+        "a drifted helper must not be dispatched"
+    );
+
+    // 3. Explicit re-admission is the supported step; it requalifies the new
+    // bytes and archives the previous lock.
+    let rotated = fixture.success(&["watcher", "rotate", WATCHER]);
+    assert_eq!(rotated["outcome"], "activated");
+    assert_eq!(rotated["previous_lock_archived"], true);
+    assert_ne!(rotated["admission_id"], admission_id.as_str());
+    fixture.success(&["collect", WATCHER]);
+    let runs = fixture.runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[2].0, rotated["admission_id"].as_str().unwrap());
+    let (healthy, instance) = fixture.doctor_instance();
+    assert!(healthy, "{instance}");
+}

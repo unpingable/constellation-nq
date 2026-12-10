@@ -331,6 +331,10 @@ install -Dm0755 "$bin_dir/nq-synthetic-cache-result-helper" \
 install -Dm0755 \
     "$root/helpers/python-conformance/nq_conformance_helper.py" \
     "$stage/lib/nq/helpers/nq_conformance_helper.py"
+install -Dm0755 "$root/packaging/tools/nq-package-readmit" \
+    "$stage/lib/nq/tools/nq-package-readmit"
+install -Dm0755 "$root/packaging/tools/nq-verify-units" \
+    "$stage/lib/nq/tools/nq-verify-units"
 install -Dm0644 "$root/packaging/systemd/nqd.service" \
     "$stage/lib/systemd/system/nqd.service"
 install -Dm0644 "$root/packaging/systemd/nq.sysusers" \

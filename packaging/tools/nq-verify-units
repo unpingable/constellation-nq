@@ -1,0 +1,228 @@
+#!/usr/bin/python3
+"""Verify the effective systemd configuration of NQ units against a site declaration.
+
+Usage: nq-verify-units DECLARATION.json
+
+The declaration (schema nq.unit_declaration.v1) names every NQ unit on the
+host and what its effective configuration must be: the fragment, the exact set
+of drop-ins with their digests, the resolved ExecStart/ExecStartPre argv,
+environment files with digests, inline environment, account, and, for running
+units, the package-owned executable that /proc/<MainPID>/exe must be.
+
+Everything is read from the running system: `systemctl show` for the
+effective unit (fragment plus every drop-in), the files themselves for digests,
+`dpkg --verify` and `dpkg-query -S` for package ownership, and /proc for the
+running process. Anything present but not declared (a drop-in, an override
+fragment, an environment file, an extra ExecStart) is reported as a finding.
+Nothing is changed or deleted: an undeclared override is for an operator to
+disposition.
+
+Exit status: 0 the host matches the declaration; 1 one or more findings;
+2 usage or read error. The report (schema nq.unit_verification.v1) is JSON on
+stdout.
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+PROPERTIES = [
+    "LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths",
+    "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecReload",
+    "EnvironmentFiles", "Environment", "User", "Group", "MainPID", "WorkingDirectory",
+]
+ARGV = re.compile(r"argv\[\]=(.*?) ; ignore_errors=")
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
+
+
+def run(argv):
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+
+def show(unit):
+    argv = ["systemctl", "show", unit, "--no-pager"] + [f"--property={p}" for p in PROPERTIES]
+    result = run(argv)
+    if result.returncode != 0:
+        raise OSError(f"systemctl show {unit}: {result.stderr.strip()}")
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def commands(value):
+    return [match.group(1).split(" ") for match in ARGV.finditer(value or "")]
+
+
+def environment_files(value):
+    # "path (ignore_errors=no)" entries separated by spaces
+    return [entry for entry in re.findall(r"(/\S+) \(ignore_errors=\w+\)", value or "")]
+
+
+def package_owner(path):
+    result = run(["dpkg-query", "-S", path])
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        owner, _, owned = line.partition(": ")
+        if owned == path:
+            return owner.split(":")[0]
+    return None
+
+
+def verify_unit(declared, package, modified, findings):
+    unit = declared["unit"]
+    found = lambda kind, detail: findings.append({"unit": unit, "finding": kind, "detail": detail})
+    props = show(unit)
+    observed = {"unit": unit, "active_state": props.get("ActiveState"),
+                "unit_file_state": props.get("UnitFileState")}
+    if props.get("LoadState") != "loaded":
+        found("not_loaded", props.get("LoadState"))
+        return observed
+
+    fragment = props.get("FragmentPath", "")
+    observed["fragment"] = fragment
+    if fragment != declared["fragment"]:
+        found("fragment_differs", {"declared": declared["fragment"], "effective": fragment})
+    elif "fragment_sha256" in declared:
+        if sha256(fragment) != declared["fragment_sha256"]:
+            found("fragment_digest_differs", {"path": fragment, "effective": sha256(fragment),
+                                              "declared": declared["fragment_sha256"]})
+    else:
+        owner = package_owner(fragment)
+        if owner != package:
+            found("fragment_not_package_owned", {"path": fragment, "owner": owner})
+        elif fragment in modified:
+            found("fragment_modified_from_package", fragment)
+
+    effective_dropins = sorted((props.get("DropInPaths") or "").split())
+    declared_dropins = {d["path"]: d["sha256"] for d in declared.get("drop_ins", [])}
+    observed["drop_ins"] = {path: sha256(path) for path in effective_dropins}
+    for path in effective_dropins:
+        if path not in declared_dropins:
+            found("undeclared_drop_in", {"path": path, "sha256": observed["drop_ins"][path]})
+        elif observed["drop_ins"][path] != declared_dropins[path]:
+            found("drop_in_digest_differs", {"path": path, "effective": observed["drop_ins"][path],
+                                             "declared": declared_dropins[path]})
+    for path in declared_dropins:
+        if path not in effective_dropins:
+            found("declared_drop_in_missing", path)
+
+    for key, prop in (("exec_start", "ExecStart"), ("exec_start_pre", "ExecStartPre"),
+                      ("exec_start_post", "ExecStartPost"), ("exec_stop", "ExecStop"),
+                      ("exec_reload", "ExecReload")):
+        effective = commands(props.get(prop))
+        observed[key] = effective
+        if effective != declared.get(key, []):
+            found(f"{key}_differs", {"declared": declared.get(key, []), "effective": effective})
+
+    files = environment_files(props.get("EnvironmentFiles"))
+    declared_files = {e["path"]: e["sha256"] for e in declared.get("environment_files", [])}
+    observed["environment_files"] = files
+    for path in files:
+        if path not in declared_files:
+            found("undeclared_environment_file", path)
+        elif not os.path.exists(path) or sha256(path) != declared_files[path]:
+            found("environment_file_differs", path)
+    for path in declared_files:
+        if path not in files:
+            found("declared_environment_file_missing", path)
+
+    environment = (props.get("Environment") or "").split()
+    observed["environment"] = environment
+    if sorted(environment) != sorted(declared.get("environment", [])):
+        found("environment_differs", {"declared": declared.get("environment", []),
+                                      "effective": environment})
+    for key, prop in (("user", "User"), ("group", "Group"), ("working_directory", "WorkingDirectory")):
+        if key in declared and props.get(prop) != declared[key]:
+            found(f"{key}_differs", {"declared": declared[key], "effective": props.get(prop)})
+    if "enabled" in declared and (props.get("UnitFileState") == "enabled") != declared["enabled"]:
+        found("enablement_differs", {"declared": declared["enabled"],
+                                     "effective": props.get("UnitFileState")})
+
+    expect_running = declared.get("running")
+    active = props.get("ActiveState") == "active"
+    if expect_running is not None and active != expect_running:
+        found("active_state_differs", {"declared_running": expect_running,
+                                       "effective": props.get("ActiveState")})
+    pid = int(props.get("MainPID") or 0)
+    if active and pid > 0 and "main_executable" in declared:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+            running_digest = sha256(f"/proc/{pid}/exe")
+            with open(f"/proc/{pid}/cmdline", "rb") as source:
+                cmdline = [a.decode() for a in source.read().split(b"\0") if a]
+        except OSError as error:
+            found("process_unreadable", str(error))
+            return observed
+        observed["process"] = {"pid": pid, "exe": exe, "sha256": running_digest, "cmdline": cmdline}
+        want = declared["main_executable"]
+        if exe != want:
+            found("process_executable_differs", {"declared": want, "effective": exe})
+        else:
+            owner = package_owner(want)
+            if owner != package:
+                found("process_executable_not_package_owned", {"path": want, "owner": owner})
+            elif want in modified:
+                found("process_executable_modified_from_package", want)
+            elif running_digest != sha256(want):
+                found("process_executable_replaced_since_start",
+                      {"path": want, "running": running_digest, "installed": sha256(want)})
+        if "main_cmdline" in declared and cmdline != declared["main_cmdline"]:
+            found("process_cmdline_differs", {"declared": declared["main_cmdline"], "effective": cmdline})
+    return observed
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        with open(sys.argv[1], encoding="utf-8") as source:
+            declaration = json.load(source)
+        if declaration.get("schema") != "nq.unit_declaration.v1":
+            raise ValueError("declaration schema must be nq.unit_declaration.v1")
+        package = declaration.get("package", "nq-ng")
+        findings = []
+        version = run(["dpkg-query", "-W", "-f=${Version}", package])
+        verify = run(["dpkg", "--verify", package])
+        modified = {line.split()[-1] for line in verify.stdout.splitlines() if line.strip()}
+        if version.returncode != 0:
+            findings.append({"unit": None, "finding": "package_not_installed", "detail": package})
+        for path in sorted(modified):
+            findings.append({"unit": None, "finding": "package_file_modified", "detail": path})
+        units = [verify_unit(unit, package, modified, findings) for unit in declaration["units"]]
+        for pattern in declaration.get("undeclared_unit_patterns", []):
+            listed = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", pattern])
+            names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
+            listed = run(["systemctl", "list-unit-files", "--plain", "--no-legend", pattern])
+            names |= {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
+            declared = {unit["unit"] for unit in declaration["units"]}
+            declared |= set(declaration.get("other_declared_units", []))
+            for name in sorted(names - declared):
+                findings.append({"unit": name, "finding": "undeclared_unit", "detail": pattern})
+    except (OSError, ValueError, KeyError) as error:
+        print(json.dumps({"schema": "nq.unit_verification.v1", "error": str(error)}), file=sys.stdout)
+        return 2
+    report = {
+        "schema": "nq.unit_verification.v1",
+        "declaration": os.path.abspath(sys.argv[1]),
+        "declaration_sha256": sha256(sys.argv[1]),
+        "package": {"name": package, "version": version.stdout.strip()},
+        "units": units,
+        "findings": findings,
+        "verdict": "match" if not findings else "findings",
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if not findings else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

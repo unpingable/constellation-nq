@@ -379,15 +379,16 @@ impl ExecutionIdentity {
     /// Compare an already-opened execution identity with this qualified
     /// identity without consulting a pathname again.
     ///
-    /// The comparison is over content identity: account, configured and
-    /// canonical paths, fixed argv, exact bytes (SHA-256 and size), mode, the
-    /// complete interpreter/fixed-argument chain, the working directory's
-    /// path/owner/group/mode ancestry and the startup runtime closure. The
-    /// placement facts recorded at admission (device, inode and mtime) are
-    /// retained in the lock as evidence but are not compared: a package
-    /// reinstall writes the same bytes to a new inode, and that must not
-    /// invalidate the admission (constellation-nq#24). Any byte, size, mode,
-    /// ownership, path or chain change is still drift.
+    /// Byte artifacts are compared by content identity: account, configured
+    /// and canonical paths, fixed argv, exact bytes (SHA-256 and size), mode,
+    /// the complete interpreter/fixed-argument chain and the startup runtime
+    /// closure. The placement facts recorded for files at admission (device,
+    /// inode and mtime) stay in the lock as evidence but are not compared: a
+    /// package reinstall writes the same bytes to a new inode, and that must
+    /// not invalidate the admission (constellation-nq#24). Any byte, size,
+    /// mode, ownership, path or chain change is still drift, and directory
+    /// identities (working directory, ancestry, runtime directories) are
+    /// compared exactly, inode included.
     ///
     /// # Errors
     ///
@@ -399,8 +400,11 @@ impl ExecutionIdentity {
             .verify_content_matches(&current.content_identity())
     }
 
-    /// Copy of this identity with every placement fact (device, inode and
-    /// modification time) cleared, for content-identity comparison only.
+    /// Copy of this identity with the placement facts of every byte artifact
+    /// (device, inode and modification time) cleared, for content-identity
+    /// comparison only. Directory identities, including the working directory
+    /// and every ancestor, keep their device and inode: a package transaction
+    /// does not replace directories, so a replaced directory remains drift.
     #[must_use]
     pub fn content_identity(&self) -> Self {
         let mut content = self.clone();
@@ -410,11 +414,6 @@ impl ExecutionIdentity {
         for artifact in &mut content.execution_chain {
             artifact.device = 0;
             artifact.inode = 0;
-        }
-        if let Some(directory) = &mut content.working_directory_identity {
-            directory.device = 0;
-            directory.inode = 0;
-            clear_directory_placement(&mut directory.ancestry);
         }
         if let Some(runtime) = &mut content.startup_runtime {
             *runtime = runtime.content_identity();
@@ -636,16 +635,13 @@ impl VerifiedLaunch {
             .working_directory
             .as_ref()
             .ok_or_else(|| descriptor_error("configured working directory is absent"))?;
-        let mut current_ancestry = qualify_directory_ancestry(
+        let current_ancestry = qualify_directory_ancestry(
             configured_directory,
             account,
             !account.debug_same_identity,
         )?;
-        let mut expected_ancestry = expected_directory.ancestry.clone();
-        clear_directory_placement(&mut current_ancestry);
-        clear_directory_placement(&mut expected_ancestry);
         compare_field(
-            current_ancestry == expected_ancestry,
+            current_ancestry == expected_directory.ancestry,
             configured_directory,
             "working_directory_ancestry",
         )?;
@@ -1279,13 +1275,6 @@ fn descriptor_error(message: impl Into<String>) -> IdentityError {
 
 fn identity_io(error: IdentityError) -> io::Error {
     io::Error::other(error)
-}
-
-fn clear_directory_placement(directories: &mut [RuntimeDirectoryIdentity]) {
-    for directory in directories {
-        directory.device = 0;
-        directory.inode = 0;
-    }
 }
 
 fn compare_field(ok: bool, path: &Path, field: &'static str) -> Result<(), IdentityError> {

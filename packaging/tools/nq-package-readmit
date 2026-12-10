@@ -1,0 +1,276 @@
+#!/usr/bin/python3
+"""Re-admit NQ watchers whose admission drifted only because of the installed nq-ng package.
+
+Usage: nq-package-readmit --config FILE --unit UNIT [--apply] [--receipt FILE]
+
+A package upgrade replaces /usr/bin/nq (the evaluator every admission binds) and
+the packaged helpers under /usr/lib/nq/helpers. A byte-identical reinstall keeps
+every admission (content identity, constellation-nq#24). A changed evaluator or
+helper makes the affected admissions refuse collection until `watcher rotate`
+requalifies them. This tool is that supported, scriptable step:
+
+1. It verifies the installed package with `dpkg --verify` and refuses if any
+   package-owned file differs from the package database.
+2. It runs `nq doctor` for the store, through the same transient capability
+   wrapper the operator procedure uses, and classifies every instance:
+   - unchanged: helper binding healthy and evaluator binding current;
+   - package_drift: the only drift is a package-owned helper path (binary drift
+     on a path owned by nq-ng) and/or evaluator drift to the installed
+     /usr/bin/nq digest;
+   - blocked: anything else (configuration, profile, protocol or conformance
+     drift, a helper outside the package, an unverified binding). A blocked
+     instance is reported and never rotated.
+3. Without --apply it prints the plan. With --apply, and only when nothing is
+   blocked and the store's unit is inactive, it rotates each package_drift
+   instance and runs doctor again, requiring every instance to be unchanged.
+
+Exit status: 0 nothing to do or applied successfully; 2 re-admission needed
+(plan only); 3 blocked or verification failed; 1 usage or execution error.
+The receipt (JSON, schema nq.package_readmission.v1) goes to stdout and, with
+--receipt, to that file.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+PACKAGE = "nq-ng"
+NQ = "/usr/bin/nq"
+DRIFT = re.compile(r"^binary drift for (?P<path>/\S+): (?P<field>\S+)$")
+HARDENING = [
+    "UMask=0077",
+    "NoNewPrivileges=yes",
+    "PrivateTmp=yes",
+    "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64M "
+    "/var/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64M",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "ProtectClock=yes",
+    "ProtectControlGroups=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectHostname=yes",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "LockPersonality=yes",
+    "RemoveIPC=yes",
+    "KeyringMode=private",
+    "SystemCallArchitectures=native",
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+    "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
+    "AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
+    "LimitNOFILE=4096",
+    "LimitFSIZE=1G",
+    "LimitCORE=0",
+    "TasksMax=256",
+    "MemoryMax=4G",
+    "MemorySwapMax=0",
+    "CPUQuota=200%",
+    "StandardInput=null",
+]
+
+
+class Refusal(Exception):
+    pass
+
+
+def run(argv, check=True):
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise Refusal(f"{' '.join(argv)} exited {result.returncode}: {result.stderr.strip()}")
+    return result
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
+
+
+def package_owner(path):
+    result = run(["dpkg-query", "-S", path], check=False)
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        owner, _, owned = line.partition(": ")
+        if owned == path:
+            return owner.split(":")[0]
+    return None
+
+
+def unit_properties(unit):
+    names = ["User", "Group", "ReadWritePaths", "ReadOnlyPaths", "ActiveState", "LoadState"]
+    out = run(["systemctl", "show", unit, "--no-pager"] + [f"--property={n}" for n in names]).stdout
+    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if values.get("LoadState") != "loaded":
+        raise Refusal(f"unit {unit} is not loaded")
+    return values
+
+
+def nq_as_unit(unit_props, args, workdir, name):
+    """Run nq as the store's service account in a transient unit; return (rc, stdout, stderr)."""
+    stdout = os.path.join(workdir, f"{name}.out")
+    stderr = os.path.join(workdir, f"{name}.err")
+    props = [f"User={unit_props['User']}", f"Group={unit_props.get('Group') or unit_props['User']}"]
+    props += HARDENING
+    if unit_props.get("ReadOnlyPaths"):
+        props.append(f"ReadOnlyPaths={unit_props['ReadOnlyPaths']}")
+    if unit_props.get("ReadWritePaths"):
+        props.append(f"ReadWritePaths={unit_props['ReadWritePaths']}")
+    props += [f"StandardOutput=truncate:{stdout}", f"StandardError=truncate:{stderr}"]
+    argv = ["systemd-run", "--quiet", "--wait", "--collect"]
+    for prop in props:
+        argv += ["--property", prop]
+    argv += ["--", NQ] + args
+    result = run(argv, check=False)
+    with open(stdout, encoding="utf-8", errors="replace") as source:
+        out = source.read()
+    with open(stderr, encoding="utf-8", errors="replace") as source:
+        err = source.read()
+    return result.returncode, out, err
+
+
+def doctor(config, unit_props, workdir, name):
+    _, out, err = nq_as_unit(unit_props, ["--config", config, "--json", "doctor"], workdir, name)
+    try:
+        report = json.loads(out)
+    except json.JSONDecodeError as error:
+        raise Refusal(f"doctor produced no JSON report ({error}): {err.strip()[-2000:]}")
+    return report
+
+
+def classify(instance, evaluator_digest):
+    """Return (classification, reasons)."""
+    reasons = []
+    package_drift = False
+    evaluator = instance.get("evaluator_binding") or {}
+    state = evaluator.get("state")
+    if state == "drift":
+        diagnostic = evaluator.get("diagnostic", "")
+        if f"running {evaluator_digest}" in diagnostic:
+            package_drift = True
+            reasons.append("evaluator drift to the installed package /usr/bin/nq")
+        else:
+            return "blocked", [f"evaluator drift not explained by the package: {diagnostic}"]
+    elif state != "current":
+        return "blocked", [f"evaluator binding {state}: {evaluator.get('diagnostic', '')}"]
+    if instance.get("state") != "healthy":
+        diagnostic = instance.get("diagnostic", "")
+        match = DRIFT.match(diagnostic)
+        if not match:
+            return "blocked", [f"admission failed: {diagnostic}"]
+        path = match.group("path")
+        owner = package_owner(path)
+        if owner != PACKAGE:
+            return "blocked", [f"binary drift on {path} which is not owned by {PACKAGE} ({owner})"]
+        package_drift = True
+        reasons.append(f"helper {path} changed ({match.group('field')}) and is owned by {PACKAGE}")
+    return ("package_drift" if package_drift else "unchanged"), reasons
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--unit", required=True, help="the nqd unit that serves this store")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--receipt")
+    options = parser.parse_args()
+    if os.geteuid() != 0:
+        print("nq-package-readmit must run as root (it starts transient units)", file=sys.stderr)
+        return 1
+    receipt = {
+        "schema": "nq.package_readmission.v1",
+        "config": options.config,
+        "unit": options.unit,
+        "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": "apply" if options.apply else "plan",
+    }
+    workdir = tempfile.mkdtemp(prefix="nq-package-readmit.")
+    status = 1
+    try:
+        version = run(["dpkg-query", "-W", "-f=${Version}", PACKAGE]).stdout.strip()
+        verify = run(["dpkg", "--verify", PACKAGE], check=False)
+        receipt["package"] = {"name": PACKAGE, "version": version,
+                              "dpkg_verify": verify.stdout.splitlines()}
+        if verify.returncode != 0 or verify.stdout.strip():
+            raise Refusal("installed package files differ from the package database")
+        if package_owner(NQ) != PACKAGE:
+            raise Refusal(f"{NQ} is not owned by {PACKAGE}")
+        evaluator = sha256(NQ)
+        receipt["package"]["evaluator_sha256"] = evaluator
+        props = unit_properties(options.unit)
+        receipt["unit_active_state"] = props["ActiveState"]
+        before = doctor(options.config, props, workdir, "doctor-before")
+        plan = []
+        for instance in before.get("instances", []):
+            classification, reasons = classify(instance, evaluator)
+            plan.append({"instance_id": instance["instance_id"],
+                         "classification": classification, "reasons": reasons})
+        receipt["plan"] = plan
+        blocked = [p for p in plan if p["classification"] == "blocked"]
+        pending = [p for p in plan if p["classification"] == "package_drift"]
+        if blocked:
+            raise Refusal(f"{len(blocked)} instance(s) blocked; nothing was rotated")
+        if not pending:
+            status = 0
+        elif not options.apply:
+            status = 2
+        else:
+            if props["ActiveState"] != "inactive":
+                raise Refusal(f"{options.unit} is {props['ActiveState']}; stop it before re-admission")
+            rotations = []
+            for item in pending:
+                rc, out, err = nq_as_unit(
+                    props,
+                    ["--config", options.config, "--json", "watcher", "rotate", item["instance_id"]],
+                    workdir, f"rotate-{item['instance_id']}")
+                entry = {"instance_id": item["instance_id"], "exit": rc}
+                try:
+                    entry["result"] = json.loads(out)
+                except json.JSONDecodeError:
+                    entry["stderr"] = err.strip()[-2000:]
+                rotations.append(entry)
+                if rc != 0:
+                    receipt["rotations"] = rotations
+                    raise Refusal(f"watcher rotate {item['instance_id']} failed")
+            receipt["rotations"] = rotations
+            after = doctor(options.config, props, workdir, "doctor-after")
+            residual = []
+            for instance in after.get("instances", []):
+                classification, reasons = classify(instance, evaluator)
+                if classification != "unchanged":
+                    residual.append({"instance_id": instance["instance_id"],
+                                     "classification": classification, "reasons": reasons})
+            receipt["after"] = {"healthy": after.get("healthy"), "residual": residual}
+            if residual:
+                raise Refusal("instances still drift after re-admission")
+            status = 0
+        receipt["outcome"] = {0: "complete", 2: "readmission_required"}[status]
+    except Refusal as refusal:
+        receipt["outcome"] = "refused"
+        receipt["refusal"] = str(refusal)
+        status = 3
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        receipt["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        text = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+        sys.stdout.write(text)
+        if options.receipt:
+            with open(options.receipt, "w", encoding="utf-8") as sink:
+                sink.write(text)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

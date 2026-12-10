@@ -81,6 +81,8 @@ def expected_files(descriptors: list[str]) -> dict[str, int]:
         "lib/nq/helpers/nq-operator-beta-helper": 0o755,
         "lib/nq/helpers/nq-synthetic-cache-result-helper": 0o755,
         "lib/nq/helpers/nq_conformance_helper.py": 0o755,
+        "lib/nq/tools/nq-package-readmit": 0o755,
+        "lib/nq/tools/nq-verify-units": 0o755,
         "lib/systemd/system/nqd.service": 0o644,
         "lib/sysusers.d/nq.conf": 0o644,
         "lib/tmpfiles.d/nq.conf": 0o644,
