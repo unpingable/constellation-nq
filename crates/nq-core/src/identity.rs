@@ -2305,7 +2305,7 @@ mod tests {
     }
 
     #[test]
-    fn a_set_id_bit_on_any_bound_file_is_refused() {
+    fn a_set_id_bit_on_a_root_or_chain_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (command, helper, site) = script_helper_with_site_file(dir.path());
         let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
