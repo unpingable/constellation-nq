@@ -204,7 +204,7 @@ pub enum IdentityError {
     /// Configured working directory is not a directory.
     #[error("working directory is not a real directory: {0}")]
     NotDirectory(PathBuf),
-    /// A bound file carries a set-user-ID or set-group-ID bit.
+    /// A root or chain file carries a set-user-ID or set-group-ID bit.
     #[error("bound file {path} has set-user-ID or set-group-ID mode {mode:o}; refusing it")]
     PrivilegeBits {
         /// Refused file.
@@ -426,7 +426,7 @@ impl ExecutionIdentity {
     /// and size) and complete mode, the exact bytes of every interpreter,
     /// wrapper target and fixed-argument file, and the startup runtime closure
     /// (loader and shared objects: bytes, mode, owner, group). Opening any
-    /// bound file refuses a set-user-ID or set-group-ID bit. The lock format
+    /// root or chain file refuses a set-user-ID or set-group-ID bit. The lock format
     /// stays exactly the retained predecessor's, so a rollback can read every
     /// lock written here. The placement facts recorded for files at admission (device,
     /// inode and mtime) stay in the lock as evidence but are not compared: a

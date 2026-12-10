@@ -1774,10 +1774,13 @@ compared, so reinstalling the same package, or rolling back to a retained
 package with the same bytes and metadata, keeps every admission, binding
 digest and checkpoint namespace. A replaced directory is still drift. Any
 other changed fact is drift (`binary drift for PATH: FIELD`) and the instance
-refuses collection until it is re-admitted. Independently of the lock, every
-bound file (root, chain and runtime) is refused while it carries a setuid or
-setgid bit, the only file metadata that changes what executing it does
-without changing its bytes. Ownership and the mode of chain files are not
+refuses collection until it is re-admitted. Independently of the lock, the root
+and every chain file are refused while they carry a setuid or setgid bit, the
+only file metadata that changes what executing them does without changing
+their bytes. Runtime-closure files (loader and shared objects) are not
+refused for set-ID bits; their full mode, owner and group are recorded at
+admission and compared, so adding or removing a set-ID bit after admission
+is drift. Ownership and the mode of chain files are not
 recorded: the lock keeps exactly the format of the retained predecessor
 release, so that release can read, verify and roll back from every lock and
 provider record written here (the CI `upgrade` job). Who can rewrite a bound
