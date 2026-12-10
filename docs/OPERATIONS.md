@@ -1775,9 +1775,7 @@ package with the same bytes and metadata, keeps every admission, binding
 digest and checkpoint namespace. A replaced directory is still drift. Any
 other changed fact is drift (`binary drift for PATH: FIELD`) and the instance
 refuses collection until it is re-admitted. Independently of the lock, the root
-and every chain file are refused while they carry a setuid or setgid bit, the
-only file metadata that changes what executing them does without changing
-their bytes. Runtime-closure files (loader and shared objects) are not
+and every chain file are refused while they carry a setuid or setgid bit. Runtime-closure files (loader and shared objects) are not
 refused for set-ID bits; their full mode, owner and group are recorded at
 admission and compared, so adding or removing a set-ID bit after admission
 is drift. Ownership and the mode of chain files are not

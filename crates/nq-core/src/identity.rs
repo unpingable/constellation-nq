@@ -1567,8 +1567,9 @@ fn open_artifact_with_mode(
         return Err(IdentityError::NotExecutable(resolved_path));
     }
     // A set-user-ID or set-group-ID bit changes what executing a file does
-    // without changing its bytes. Bound files never carry one, so a file that
-    // gains it after admission is refused rather than compared.
+    // without changing its bytes. Root and chain files never carry one, so a
+    // root or chain file that gains it after admission is refused rather than
+    // compared. Runtime-closure files are qualified separately (runtime.rs).
     if metadata.mode() & 0o6000 != 0 {
         return Err(IdentityError::PrivilegeBits {
             path: resolved_path,
