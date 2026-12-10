@@ -379,12 +379,50 @@ impl ExecutionIdentity {
     /// Compare an already-opened execution identity with this qualified
     /// identity without consulting a pathname again.
     ///
+    /// The comparison is over content identity: account, configured and
+    /// canonical paths, fixed argv, exact bytes (SHA-256 and size), mode, the
+    /// complete interpreter/fixed-argument chain, the working directory's
+    /// path/owner/group/mode ancestry and the startup runtime closure. The
+    /// placement facts recorded at admission (device, inode and mtime) are
+    /// retained in the lock as evidence but are not compared: a package
+    /// reinstall writes the same bytes to a new inode, and that must not
+    /// invalidate the admission (constellation-nq#24). Any byte, size, mode,
+    /// ownership, path or chain change is still drift.
+    ///
     /// # Errors
     ///
     /// Returns the first differing execution fact.
     pub fn verify_matches(&self, current: &Self) -> Result<(), IdentityError> {
         self.validate_bounds()?;
         current.validate_bounds()?;
+        self.content_identity()
+            .verify_content_matches(&current.content_identity())
+    }
+
+    /// Copy of this identity with every placement fact (device, inode and
+    /// modification time) cleared, for content-identity comparison only.
+    #[must_use]
+    pub fn content_identity(&self) -> Self {
+        let mut content = self.clone();
+        content.device = 0;
+        content.inode = 0;
+        content.modified_ns = String::new();
+        for artifact in &mut content.execution_chain {
+            artifact.device = 0;
+            artifact.inode = 0;
+        }
+        if let Some(directory) = &mut content.working_directory_identity {
+            directory.device = 0;
+            directory.inode = 0;
+            clear_directory_placement(&mut directory.ancestry);
+        }
+        if let Some(runtime) = &mut content.startup_runtime {
+            *runtime = runtime.content_identity();
+        }
+        content
+    }
+
+    fn verify_content_matches(&self, current: &Self) -> Result<(), IdentityError> {
         compare_field(
             self.execution_account == current.execution_account,
             &self.configured_path,
@@ -417,14 +455,7 @@ impl ExecutionIdentity {
         )?;
         compare_field(self.sha256 == current.sha256, &self.resolved_path, "sha256")?;
         compare_field(self.size == current.size, &self.resolved_path, "size")?;
-        compare_field(self.device == current.device, &self.resolved_path, "device")?;
-        compare_field(self.inode == current.inode, &self.resolved_path, "inode")?;
         compare_field(self.mode == current.mode, &self.resolved_path, "mode")?;
-        compare_field(
-            self.modified_ns == current.modified_ns,
-            &self.resolved_path,
-            "modified_ns",
-        )?;
         compare_field(
             self.execution_chain == current.execution_chain,
             &self.resolved_path,
@@ -605,19 +636,26 @@ impl VerifiedLaunch {
             .working_directory
             .as_ref()
             .ok_or_else(|| descriptor_error("configured working directory is absent"))?;
-        let current_ancestry = qualify_directory_ancestry(
+        let mut current_ancestry = qualify_directory_ancestry(
             configured_directory,
             account,
             !account.debug_same_identity,
         )?;
+        let mut expected_ancestry = expected_directory.ancestry.clone();
+        clear_directory_placement(&mut current_ancestry);
+        clear_directory_placement(&mut expected_ancestry);
         compare_field(
-            current_ancestry == expected_directory.ancestry,
+            current_ancestry == expected_ancestry,
             configured_directory,
             "working_directory_ancestry",
         )?;
         let current_runtime = discover_for_retained(&self.identity, &self.retained)?;
         compare_field(
-            self.identity.startup_runtime.as_ref() == Some(&current_runtime),
+            self.identity
+                .startup_runtime
+                .as_ref()
+                .map(StartupRuntimeIdentity::content_identity)
+                == Some(current_runtime.content_identity()),
             &self.identity.resolved_path,
             "startup_runtime",
         )
@@ -1241,6 +1279,13 @@ fn descriptor_error(message: impl Into<String>) -> IdentityError {
 
 fn identity_io(error: IdentityError) -> io::Error {
     io::Error::other(error)
+}
+
+fn clear_directory_placement(directories: &mut [RuntimeDirectoryIdentity]) {
+    for directory in directories {
+        directory.device = 0;
+        directory.inode = 0;
+    }
 }
 
 fn compare_field(ok: bool, path: &Path, field: &'static str) -> Result<(), IdentityError> {
@@ -1956,6 +2001,171 @@ mod tests {
                 requested_bytes,
                 ..
             }) if requested_bytes == MAX_RESIDENT_LAUNCH_BYTES + 1
+        ));
+    }
+
+    /// Replace `path` the way dpkg does: write a temporary sibling and rename
+    /// it over the original, so the pathname names a new inode.
+    fn reinstall(path: &Path, bytes: &[u8], mode: u32) {
+        let staged = path.with_extension("dpkg-new");
+        fs::write(&staged, bytes).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode)).unwrap();
+        fs::rename(&staged, path).unwrap();
+    }
+
+    fn native_helper_command(dir: &Path) -> (CommandConfig, PathBuf) {
+        let executable = dir.join("nq-host-resource-helper");
+        fs::copy("/bin/true", &executable).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let command = CommandConfig {
+            executable: executable.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            execution_account: nix::unistd::geteuid().as_raw().to_string(),
+            allow_same_identity_in_debug: true,
+            working_directory: dir.to_path_buf(),
+        };
+        (command, executable)
+    }
+
+    #[test]
+    fn byte_identical_reinstall_keeps_the_admitted_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (command, executable) = native_helper_command(dir.path());
+        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
+        let bytes = fs::read(&executable).unwrap();
+        let before = fs::metadata(&executable).unwrap();
+
+        // Hold the old inode open so the filesystem cannot reuse its number.
+        let _old = File::open(&executable).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        reinstall(&executable, &bytes, 0o755);
+        let after = fs::metadata(&executable).unwrap();
+        assert_ne!(before.ino(), after.ino(), "reinstall must create a new inode");
+
+        let current = ExecutionIdentity::resolve_command(&command).unwrap();
+        assert_ne!(current.inode, admitted.inode);
+        assert_eq!(current.sha256, admitted.sha256);
+        admitted.verify_current().expect("same content stays admitted");
+        admitted.verify_matches(&current).expect("same content stays admitted");
+        let launch = VerifiedLaunch::open_expected(&command, &admitted)
+            .expect("a byte-identical reinstall launches under the admission");
+        // The launch still records where its bytes came from.
+        assert_eq!(launch.identity().inode, after.ino());
+    }
+
+    #[test]
+    fn changed_helper_bytes_are_drift_after_reinstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let (command, executable) = native_helper_command(dir.path());
+        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
+        // Same length, different bytes: only the digest can tell them apart.
+        let mut bytes = fs::read(&executable).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        reinstall(&executable, &bytes, 0o755);
+
+        assert!(matches!(
+            admitted.verify_current(),
+            Err(IdentityError::Drift { field: "sha256", .. })
+        ));
+        assert!(matches!(
+            VerifiedLaunch::open_expected(&command, &admitted),
+            Err(IdentityError::Drift { field: "sha256", .. })
+        ));
+    }
+
+    #[test]
+    fn substituted_helper_binary_is_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let (command, executable) = native_helper_command(dir.path());
+        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
+        reinstall(&executable, &fs::read("/bin/false").unwrap(), 0o755);
+        assert!(matches!(
+            VerifiedLaunch::open_expected(&command, &admitted),
+            Err(IdentityError::Drift { .. })
+        ));
+    }
+
+    #[test]
+    fn reinstall_with_a_different_mode_is_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let (command, executable) = native_helper_command(dir.path());
+        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
+        let bytes = fs::read(&executable).unwrap();
+        reinstall(&executable, &bytes, 0o750);
+        assert!(matches!(
+            admitted.verify_current(),
+            Err(IdentityError::Drift { field: "mode", .. })
+        ));
+    }
+
+    #[test]
+    fn byte_identical_reinstall_of_a_fixed_argument_script_keeps_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("helper.py");
+        fs::write(&script, b"print('qualified')\n").unwrap();
+        let command = CommandConfig {
+            executable: PathBuf::from("/usr/bin/python3"),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            execution_account: nix::unistd::geteuid().as_raw().to_string(),
+            allow_same_identity_in_debug: true,
+            working_directory: dir.path().to_path_buf(),
+        };
+        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
+        let _old = File::open(&script).unwrap();
+        reinstall(&script, b"print('qualified')\n", 0o644);
+        admitted.verify_current().expect("same script bytes stay admitted");
+
+        reinstall(&script, b"print('different')\n", 0o644);
+        assert!(matches!(
+            admitted.verify_current(),
+            Err(IdentityError::Drift {
+                field: "execution_chain",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn content_identity_clears_only_placement_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (command, _) = native_helper_command(dir.path());
+        let launch = VerifiedLaunch::open(&command).unwrap();
+        let identity = launch.identity().clone();
+        let content = identity.content_identity();
+        assert_eq!((content.device, content.inode), (0, 0));
+        assert!(content.modified_ns.is_empty());
+        assert_eq!(content.sha256, identity.sha256);
+        assert_eq!(content.size, identity.size);
+        assert_eq!(content.mode, identity.mode);
+        assert_eq!(content.resolved_path, identity.resolved_path);
+        let runtime = content.startup_runtime.as_ref().expect("admitted runtime");
+        assert!(!runtime.artifacts.is_empty());
+        for (cleared, original) in runtime
+            .artifacts
+            .iter()
+            .zip(&identity.startup_runtime.as_ref().unwrap().artifacts)
+        {
+            assert_eq!((cleared.device, cleared.inode), (0, 0));
+            assert_eq!(cleared.sha256, original.sha256);
+            assert_eq!(cleared.path, original.path);
+            assert_eq!(
+                (cleared.owner, cleared.group, cleared.mode),
+                (original.owner, original.group, original.mode)
+            );
+        }
+        // A changed shared-object digest is still a difference.
+        let mut altered = identity.clone();
+        altered.startup_runtime.as_mut().unwrap().artifacts[0].sha256 =
+            format!("sha256:{}", "0".repeat(64));
+        assert!(matches!(
+            identity.verify_matches(&altered),
+            Err(IdentityError::Drift {
+                field: "startup_runtime",
+                ..
+            })
         ));
     }
 }

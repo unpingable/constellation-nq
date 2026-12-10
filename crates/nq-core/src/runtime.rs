@@ -205,6 +205,25 @@ pub(crate) struct RuntimeProbe<'a> {
 }
 
 impl StartupRuntimeIdentity {
+    /// Copy with every placement fact (device, inode and modification time)
+    /// cleared. Admission compares startup runtimes by content identity, so a
+    /// byte-identical package reinstall of the loader or a shared object is
+    /// not drift while any byte, size, owner, group, mode or path change is.
+    #[must_use]
+    pub fn content_identity(&self) -> Self {
+        let mut content = self.clone();
+        for artifact in &mut content.artifacts {
+            artifact.device = 0;
+            artifact.inode = 0;
+            artifact.modified_ns = String::new();
+        }
+        for directory in &mut content.directories {
+            directory.device = 0;
+            directory.inode = 0;
+        }
+        content
+    }
+
     pub(crate) fn validate_and_reserve(
         &self,
         budget: &mut ArtifactBudget,

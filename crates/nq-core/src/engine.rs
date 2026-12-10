@@ -3238,12 +3238,16 @@ impl CollectionEngine {
             }
         };
         let (lock, verification, launch) = lock;
+        // The retained launch matched the admitted content identity above. The
+        // provider and run are bound to the admitted identity itself, so a
+        // byte-identical reinstall (same content, new inode) keeps the same
+        // provider and execution identity digests (constellation-nq#24).
         let provider = self.verified_local_provider(
             &durable,
             profile,
             &lock,
             &verification,
-            launch.identity(),
+            &lock.execution,
             emit_diagnostic,
         )?;
         let provider_identity = provider.identity().clone();

@@ -2415,16 +2415,30 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
                 nq_protocol::HELPER_PROTOCOL_VERSION,
             )
         });
+        // Evaluator binding is reported separately from the helper binding:
+        // an upgraded `nq` refuses collection for every admission made by a
+        // different evaluator artifact until `watcher rotate`. Package upgrade
+        // tooling reads this field to select instances for re-admission.
+        let evaluator_binding =
+            match nq_core::engine::check_collection_binding(&store, &config, watcher) {
+                Ok(()) => json!({"state": "current"}),
+                Err(error @ nq_core::engine::EngineError::EvaluatorArtifactDrift { .. }) => {
+                    json!({"state": "drift", "diagnostic": error.to_string()})
+                }
+                Err(error) => json!({"state": "unverified", "diagnostic": error.to_string()}),
+            };
         diagnostics.push(match outcome {
             Ok(verification) => json!({
                 "instance_id": watcher.instance_id,
                 "state": "healthy",
                 "binding_digest": verification.binding_digest,
+                "evaluator_binding": evaluator_binding,
             }),
             Err(error) => json!({
                 "instance_id": watcher.instance_id,
                 "state": "failed",
                 "diagnostic": error.to_string(),
+                "evaluator_binding": evaluator_binding,
             }),
         });
     }
