@@ -41,7 +41,7 @@ mkdir -p -- "$work"
 work=$(cd -- "$work" && pwd -P)
 src=$work/src-$commit
 out=$work/out/$package_version
-target=$work/target-$commit
+target=$work/target
 mkdir -p -- "$work/cargo" "$target"
 rm -rf -- "$src" "$out"
 mkdir -p -- "$src" "$out"
