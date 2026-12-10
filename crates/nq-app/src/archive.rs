@@ -210,7 +210,10 @@ impl VerifyReport {
         let bytes = serde_json::to_string_pretty(self)?.len() + 1;
         if bytes > VERIFY_RECEIPT_LIMIT {
             bail!(
-                "archive verified, but its verification receipt would be {bytes} bytes with {}                  inadmissible-artifact dispositions; consumers read at most                  {VERIFY_RECEIPT_LIMIT}. No receipt is emitted. Use the archive without a                  receipt (`observations export --archive … --archive-seal …` verifies it again)",
+                "archive verified, but its verification receipt would be {bytes} bytes with {} \
+                 inadmissible-artifact dispositions; consumers read at most \
+                 {VERIFY_RECEIPT_LIMIT}. No receipt is emitted. Use the archive without a \
+                 receipt (`observations export --archive … --archive-seal …` verifies it again)",
                 self.historical_inadmissible_artifact_dispositions
                     .as_ref()
                     .map_or(0, Vec::len),
