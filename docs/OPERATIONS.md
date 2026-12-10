@@ -1750,6 +1750,69 @@ Packaged `nqd` execs its sibling `nq daemon`, so pin and hash the actual
    with a run under the new admission and the selected evaluator digest, before
    resuming consumers. `nqd started` confirms service startup.
 
+
+### Package-managed upgrade and helper re-admission
+
+Admissions bind helper files by content identity: configured and canonical
+path, SHA-256, size and mode of the executable, every interpreter and fixed
+argument file, and every startup loader and shared object (with owner and
+group). The device, inode and mtime of those files are recorded in the lock
+but not compared, so reinstalling the same package, or rolling back to a
+retained package with the same bytes, keeps every admission, binding digest
+and checkpoint namespace. Directories are compared exactly, inode included:
+a replaced working directory or ancestor is still drift. Any changed byte,
+size, mode, owner, path or chain member is drift (`binary drift for PATH:
+FIELD`) and the instance refuses collection until it is re-admitted.
+
+A package that changes `/usr/bin/nq` changes the evaluator that every
+admission binds, so every instance of every store needs `watcher rotate`
+after the upgrade. A package that changes only a helper needs it for the
+instances that run that helper. Helper bytes record the source commit, so a
+helper built from a different commit has a different digest even when its
+source is unchanged. `doctor` reports both bindings per instance: `state`
+for the helper binding and `evaluator_binding.state` (`current`, `drift` or
+`unverified`) for the evaluator.
+
+The package ships the re-admission step as a tool. Run it as root for each
+store with that store's unit:
+
+```sh
+/usr/lib/nq/tools/nq-package-readmit --config /etc/nq/nq.toml --unit nqd.service
+sudo systemctl stop nqd.service
+/usr/lib/nq/tools/nq-package-readmit --config /etc/nq/nq.toml --unit nqd.service \
+  --apply --receipt /var/lib/nq/backups/readmission-$(date -u +%Y%m%dT%H%M%SZ).json
+```
+
+It first requires `dpkg --verify nq-ng` to be clean and `/usr/bin/nq` to be
+owned by `nq-ng`. It runs `doctor` through a transient unit with the store
+unit's account and paths and the capability set above, then classifies every
+instance. `unchanged` needs nothing. `package_drift` means the only drift is
+a helper path owned by `nq-ng` and/or evaluator drift to the installed
+`/usr/bin/nq`. `blocked` is anything else: configuration, profile, protocol
+or conformance drift, a helper outside the package, or an unverified binding.
+Without `--apply` it prints the plan and exits 2 when rotation is needed.
+With `--apply`, and only when no instance is blocked and the unit is
+inactive, it runs `watcher rotate` for each `package_drift` instance, runs
+`doctor` again and requires every instance to be `unchanged`. Exit 0 means
+nothing to do or done, 3 means refused (nothing was rotated when the refusal
+is before rotation; the receipt lists each completed rotation otherwise).
+The JSON receipt (`nq.package_readmission.v1`) carries the plan, every
+rotation receipt and the post-rotation result. Rotation is the same
+requalification as above: a dry exchange and conformance, a new admission
+ID and binding digest, an archived previous lock and an empty cursor for
+checkpoint-enabled watchers. Consumers keyed on admission or binding
+identities must follow the receipts.
+
+`/usr/lib/nq/tools/nq-verify-units DECLARATION.json` compares the effective
+systemd configuration of the NQ units on a host with a site declaration
+(`nq.unit_declaration.v1`): the fragment, the exact drop-in set and digests,
+resolved `ExecStart`/`ExecStartPre` argv, environment files and inline
+environment, account, enablement, and for a running unit `/proc/MAINPID/exe`,
+which must be the declared package-owned path, unmodified according to
+`dpkg --verify` and identical to the installed file. It also lists units
+matching declared name patterns that the declaration does not name. Every
+difference is a finding (exit 1); nothing is changed or removed.
+
 Schema v15 is current. `admin upgrade` creates and semantically verifies a
 digest-addressed backup before each supported transition and reports
 `already_current` only for an exactly compatible v15 store. Current source

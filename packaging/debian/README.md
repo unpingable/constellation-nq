@@ -36,3 +36,11 @@ Debian's unrelated `nq` package. The generated package declares `Conflicts`
 without `Replaces`, so `dpkg -i` refuses while the other package remains
 installed instead of removing it or silently overwriting that file. Removing
 the other package is a separate, visible operator decision.
+
+Two operator tools ship under `/usr/lib/nq/tools/`. `nq-package-readmit`
+re-admits the watchers of one store after a package transaction changed
+`/usr/bin/nq` or a packaged helper, and refuses any drift the package does not
+explain. `nq-verify-units` verifies the effective systemd configuration and
+running executables of the NQ units against a site declaration. Neither runs
+from a maintainer script: both are explicit steps of the documented upgrade.
+See `OPERATIONS.md`, "Package-managed upgrade and helper re-admission".
