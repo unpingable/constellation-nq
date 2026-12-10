@@ -1497,10 +1497,19 @@ Afterwards:
   written under, so whatever watermark is beside the database stops applying
   and every open validates all history. Run `nq admin validate --full` next:
   it writes a watermark bound to the new chain, and opens are incremental
-  again;
+  again. Leave the old watermark where it is until then. When it was written
+  under this binary's store validation rules, that validation still compares
+  the history it certified, reports `"prior_certification": "compared"`, and
+  refuses if a certified row changed. A watermark written by a binary with
+  other store validation rules is not compared, with or without a
+  disposition, and the report says `"none"`;
 - backup and restore receipts list the disposition and report
   `full_replay_available: false`, because the excluded artifact is refused
   for replay although its bytes are preserved;
+- `nq admin archive-verify` lists the disposition under
+  `historical_inadmissible_artifact_dispositions`, counts the artifact under
+  `historical_diagnostic_artifacts_refused_inadmissible` and leaves it out of
+  `historical_diagnostic_artifacts_reopened`;
 - `diagnostics inspect` shows the artifact with
   `"admissibility": "excluded_inadmissible_evidence"`, and `diagnostics
   export` writes its exact bytes with a notice on standard error;

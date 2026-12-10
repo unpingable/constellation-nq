@@ -414,7 +414,11 @@ power loss, broad migration and provider coverage, and live acceptance.
   disposition, watermark or not, and reports them. A validation watermark is
   bound to the exact disposition chain it was written under and applies to no
   other, so a covered artifact is never accepted on the strength of a
-  disposition that has since changed or gone. Recording plans, appends and
+  disposition that has since changed or gone. A disposition excludes no
+  history row from certification: when dispositions were only appended since
+  a watermark was written (its chain is a strict prefix of the stored one),
+  the full validation that follows still compares every history row that
+  watermark certified and refuses a rewrite. Recording plans, appends and
   re-verifies in one transaction; the preview runs the same plan.
 - **Persisted facts only.** Validation compares the artifact's recorded
   build, the admission row and the build preimages pinned in the record as the
@@ -426,8 +430,11 @@ power loss, broad migration and provider coverage, and live acceptance.
   differs from its admission; a disposition accepted when anything but the
   kernel release differs; a disposed artifact that qualifies or replays; a
   store that opens after a disposition was edited, re-pointed or removed, on
-  any open path and with any sidecar present; a validation, backup or restore
-  report that omits a stored disposition or claims full replay beside one; a
+  any open path and with any sidecar present; a rewrite of a history row
+  certified before a disposition was appended that the next open or `validate
+  --full` accepts with that sidecar still in place; a validation, backup,
+  restore or archive verification report that omits a stored disposition,
+  claims full replay beside one or counts the disposed artifact as reopened; a
   disposition that stops verifying under another kernel or evaluator; a row
   left behind by a refused record; a preview that succeeds where recording
   refuses on the same store.
@@ -437,10 +444,13 @@ power loss, broad migration and provider coverage, and live acceptance.
   same build and admission, an unrelated fault beside a disposition,
   validation under other kernels and evaluators, removal of the only or the
   latest record and of the whole extension under a watermark that certified
-  the artifact, a sidecar that predates the disposition, and a refused record
-  beside a stored disposition that no longer verifies. A unit fixture covers
-  the backup and restore receipt.
+  the artifact, a sidecar that predates the disposition, a certified status
+  row rewritten beside a first and a second appended disposition, and a
+  refused record beside a stored disposition that no longer verifies. Unit
+  fixtures cover the backup and restore receipt and the archive verification
+  report.
   [Receipt fixture](../crates/nq-app/src/cli.rs) ·
+  [Archive report fixture](../crates/nq-app/src/archive.rs) ·
   [Engine fixture](../crates/nq-core/src/engine/tests/inadmissible_disposition.rs) ·
   [Pinned predicate](../crates/nq-store/src/inadmissible.rs)
 - **Assumptions and limits.** The table is an optional schema-15 extension
@@ -448,8 +458,12 @@ power loss, broad migration and provider coverage, and live acceptance.
   binaries refuse a store that carries it. The record is not signed: an editor
   with raw write access who lifts the triggers and rewrites a row consistently
   can forge one only where the same machine predicate holds for that artifact.
-  Keep the command's receipt off the host to detect that. Archive, rollover
-  and restore of a store carrying a disposition are not yet exercised.
+  Keep the command's receipt off the host to detect that. The earlier
+  certification is compared only across an append: a watermark whose chain is
+  not a prefix of the stored one certifies nothing here, exactly as a removed
+  sidecar does. The archive report fixture builds its disposition by hand;
+  no unit fixture archives a store that carries one. Rollover and restore of
+  such a store are not yet exercised.
   [Procedure](OPERATIONS.md#set-aside-an-inadmissible-diagnostic-artifact)
 
 ## Open validation issues
