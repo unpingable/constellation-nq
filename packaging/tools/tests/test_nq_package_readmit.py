@@ -13,6 +13,10 @@ import pytest
 
 TOOL = os.path.join(os.path.dirname(__file__), "..", "nq-package-readmit")
 EVALUATOR = "sha256:" + "e" * 64
+ADMITTED_EVALUATOR = "sha256:" + "d" * 64
+CURRENT = "sha256:" + "c" * 64
+EVALUATOR_DIAGNOSTIC = (f"evaluator artifact drift: admitted {ADMITTED_EVALUATOR}, "
+                        f"running {EVALUATOR}")
 HELPER = "/usr/lib/nq/helpers/nq-host-resource-helper"
 SITE = "/etc/nq/site/thresholds.conf"
 OWNERS = {HELPER: "nq-ng", "/usr/bin/nq": "nq-ng", "/usr/bin/python3.10": "python3.10",
@@ -40,7 +44,9 @@ def load(monkeypatch, doctor_reports, rotations):
         if "doctor" in args:
             return 1, json.dumps({"instances": [doctor_reports.pop(0)]}), ""
         if "rotate" in args:
-            rotations.append(args[-1])
+            index = args.index("rotate")
+            rotations.append(args[index + 1])
+            assert args[index + 2:] == ["--expect-execution", CURRENT], args
             return 0, json.dumps({"outcome": "activated"}), ""
         raise AssertionError(f"unexpected nq {args}")
 
@@ -63,12 +69,12 @@ def instance(execution, evaluator_drift=True, **flags):
     report = {"schema": "nq.admission_drift.v1", "instance_id": "fs", "config_differs": False,
               "profile_differs": False, "protocol_differs": False,
               "capabilities_escape_ceiling": False, "conformance_differs": False,
-              "execution": execution}
+              "execution": execution, "current_execution_digest": CURRENT}
     report.update(flags)
     healthy = not execution and not any(flags.values())
     return {"instance_id": "fs", "state": "healthy" if healthy else "failed",
             "diagnostic": None if healthy else f"binary drift for {HELPER}: sha256",
-            "evaluator_binding": ({"state": "drift", "diagnostic": f"... running {EVALUATOR}"}
+            "evaluator_binding": ({"state": "drift", "diagnostic": EVALUATOR_DIAGNOSTIC}
                                   if evaluator_drift else {"state": "current"}),
             "binding_differences": report}
 
@@ -141,3 +147,43 @@ def test_byte_identical_reinstall_has_nothing_to_rotate(monkeypatch, tmp_path):
     status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
     assert status == 0 and rotations == []
     assert receipt["plan"][0]["classification"] == "unchanged"
+
+
+def test_success_receipt_keeps_the_admitted_and_running_evaluator_digests(monkeypatch, tmp_path):
+    rotations = []
+    drifted = instance([difference("root", HELPER)])
+    module = load(monkeypatch, [drifted, instance([], evaluator_drift=False)], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 0 and rotations == ["fs"]
+    (plan,) = receipt["plan"]
+    assert plan["evaluator_binding"]["diagnostic"] == EVALUATOR_DIAGNOSTIC
+    assert any(ADMITTED_EVALUATOR in r and EVALUATOR in r for r in plan["reasons"])
+    assert receipt["rotations"][0]["expected_execution"] == CURRENT
+
+
+@pytest.mark.parametrize("evaluator", [
+    {"state": "unverified", "diagnostic": "store unreadable"},
+    {"state": "drift", "diagnostic": f"admitted {ADMITTED_EVALUATOR}, running sha256:{'f' * 64}"},
+])
+def test_refusal_receipt_records_every_reported_difference(monkeypatch, tmp_path, evaluator):
+    rotations = []
+    drifted = instance([difference("root", HELPER), difference("execution_chain[1]", SITE)])
+    drifted["evaluator_binding"] = evaluator
+    module = load(monkeypatch, [drifted], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and rotations == []
+    (plan,) = receipt["plan"]
+    assert plan["classification"] == "blocked"
+    assert plan["evaluator_binding"] == evaluator
+    assert [d["path"] for d in plan["differences"]["execution"]] == [HELPER, SITE]
+    assert any(SITE in reason for reason in plan["reasons"])
+    assert any(evaluator["diagnostic"] in reason for reason in plan["reasons"])
+
+
+def test_missing_current_execution_digest_blocks(monkeypatch, tmp_path):
+    rotations = []
+    drifted = instance([difference("root", HELPER)])
+    del drifted["binding_differences"]["current_execution_digest"]
+    module = load(monkeypatch, [drifted], rotations)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and rotations == []

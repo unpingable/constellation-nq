@@ -276,7 +276,15 @@ pub enum WatcherCommand {
     /// Conformance-test, dry-collect, and atomically activate a new lock.
     Admit(InstanceArg),
     /// Re-admit changed bytes/config/profile and retain admission history.
-    Rotate(InstanceArg),
+    Rotate {
+        /// Configured instance ID.
+        instance_id: String,
+        /// Refuse, with nothing committed, unless the execution identity
+        /// resolved under the instance guard has this content digest (as
+        /// reported by `doctor` in `binding_differences`).
+        #[arg(long)]
+        expect_execution: Option<String>,
+    },
     /// Activate a previously retained and currently verifiable lock.
     Rollback {
         /// Configured instance ID.
@@ -1816,8 +1824,18 @@ async fn watcher_command(
         WatcherCommand::Admit(instance) => {
             run_watcher_action(config_path, &instance.instance_id, "admit", json_output).await
         }
-        WatcherCommand::Rotate(instance) => {
-            run_watcher_action(config_path, &instance.instance_id, "rotate", json_output).await
+        WatcherCommand::Rotate {
+            instance_id,
+            expect_execution,
+        } => {
+            run_watcher_action_expecting(
+                config_path,
+                &instance_id,
+                "rotate",
+                expect_execution,
+                json_output,
+            )
+            .await
         }
         WatcherCommand::Rollback { instance_id, lock } => {
             rollback(config_path, &instance_id, &lock, json_output).await
@@ -4014,6 +4032,16 @@ async fn run_watcher_action(
     action: &str,
     json_output: bool,
 ) -> Result<()> {
+    run_watcher_action_expecting(config_path, instance_id, action, None, json_output).await
+}
+
+async fn run_watcher_action_expecting(
+    config_path: &Path,
+    instance_id: &str,
+    action: &str,
+    expected_execution: Option<String>,
+    json_output: bool,
+) -> Result<()> {
     let config = NqConfig::load(config_path)?;
     let watcher = config
         .watcher(instance_id)
@@ -4022,7 +4050,7 @@ async fn run_watcher_action(
     let engine_action = action.to_owned();
     let result = tokio::task::spawn_blocking(move || {
         let mut engine = nq_core::CollectionEngine::open(&config)?;
-        engine.watcher_action(&watcher, &engine_action)
+        engine.watcher_action_expecting(&watcher, &engine_action, expected_execution.as_deref())
     })
     .await?;
     match result {

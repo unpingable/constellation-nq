@@ -457,6 +457,17 @@ impl ExecutionIdentity {
             .verify_content_matches(&current.content_identity().limited_to_recorded(self))
     }
 
+    /// SHA-256 over the canonical JSON of [`Self::content_identity`]: the
+    /// identity of exactly the facts an admission binds, independent of file
+    /// placement. `doctor` reports it for the resolved current execution, and
+    /// `watcher rotate --expect-execution` refuses to commit any other one.
+    #[must_use]
+    pub fn content_digest(&self) -> String {
+        let bytes = serde_json::to_vec(&self.content_identity())
+            .expect("execution identity serializes");
+        format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
+    }
+
     /// Clear metadata that `admitted` does not record (a lock written before
     /// file ownership and chain mode were bound), so such a lock compares on
     /// exactly the facts it bound and gains the rest at its next rotation.

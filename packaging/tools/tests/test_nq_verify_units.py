@@ -3,6 +3,8 @@ import importlib.machinery
 import importlib.util
 import os
 
+import pytest
+
 TOOL = os.path.join(os.path.dirname(__file__), "..", "nq-verify-units")
 
 
@@ -70,3 +72,31 @@ def test_declared_loaded_state_matches(monkeypatch, tmp_path):
     findings = []
     module.verify_unit(declaration(fragment), "nq-ng", set(), findings, static=True)
     assert findings == []
+
+
+def test_declared_wildcard_environment_file_is_refused(monkeypatch, tmp_path):
+    module, etc, fragment = load(monkeypatch, tmp_path, loaded_dropins=[])
+    drop_dir = etc / "nqd-ops.service.d"
+    drop_dir.mkdir()
+    drop_in = drop_dir / "40-env.conf"
+    drop_in.write_text("[Service]\nEnvironmentFile=-/etc/nq/x.d/*.conf\n")
+    props = module.show("nqd-ops.service")
+    props["DropInPaths"] = str(drop_in)
+    props["EnvironmentFiles"] = "/etc/nq/x.d/*.conf (ignore_errors=yes)"
+    digest = "sha256:" + __import__("hashlib").sha256(drop_in.read_bytes()).hexdigest()
+    declared = declaration(fragment, [{"path": str(drop_in), "sha256": digest}])
+    declared["environment_files"] = [{"path": "/etc/nq/x.d/*.conf", "sha256": None}]
+    findings = []
+    module.verify_unit(declared, "nq-ng", set(), findings, static=True)
+    assert [f["finding"] for f in findings] == ["unsupported_environment_file_wildcard"]
+    assert findings[0]["detail"] == "/etc/nq/x.d/*.conf"
+
+
+def test_capture_refuses_a_wildcard_environment_file(monkeypatch, tmp_path):
+    module, etc, fragment = load(monkeypatch, tmp_path, loaded_dropins=[])
+    drop_dir = etc / "nqd-ops.service.d"
+    drop_dir.mkdir()
+    (drop_dir / "40-env.conf").write_text("[Service]\nEnvironmentFile=-/etc/nq/x.d/*.conf\n")
+    monkeypatch.setattr(module, "package_owner", lambda path: None)
+    with pytest.raises(OSError, match="wildcard"):
+        module.capture(["nqd-ops.service"], "nq-ng")

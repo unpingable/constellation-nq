@@ -2853,6 +2853,27 @@ impl CollectionEngine {
         watcher: &WatcherConfig,
         action: &str,
     ) -> Result<WatcherActionOutcome, EngineError> {
+        self.watcher_action_expecting(watcher, action, None)
+    }
+
+    /// [`Self::watcher_action`] that, when `expected_execution` is given,
+    /// refuses unless the execution identity resolved under the instance
+    /// guard has that [`ExecutionIdentity::content_digest`]. The check runs
+    /// before the dry exchange and therefore before any commit; the existing
+    /// post-exchange stability check then binds the commit to the same bytes.
+    /// Package re-admission passes the digest it classified, so a file that
+    /// changes between classification and rotation is never bound.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::watcher_action`], plus an invariant refusal on mismatch.
+    #[allow(clippy::too_many_lines)]
+    pub fn watcher_action_expecting(
+        &mut self,
+        watcher: &WatcherConfig,
+        action: &str,
+        expected_execution: Option<&str>,
+    ) -> Result<WatcherActionOutcome, EngineError> {
         validate_compiled_watcher(watcher)?;
         let _guard = InstanceGuard::acquire(
             &self.config.database_path,
@@ -2870,6 +2891,16 @@ impl CollectionEngine {
         // exchange, then prove they did not change while the helper ran.
         let execution_before =
             ExecutionIdentity::resolve_command(&watcher.command).map_err(AdmissionError::from)?;
+        if let Some(expected) = expected_execution {
+            let resolved = execution_before.content_digest();
+            if resolved != expected {
+                return Err(EngineError::Invariant(format!(
+                    "resolved execution identity {resolved} for {} differs from the expected \
+                     {expected}; nothing was committed",
+                    watcher.instance_id
+                )));
+            }
+        }
         let launch = VerifiedLaunch::open_expected(&watcher.command, &execution_before)
             .map_err(AdmissionError::from)?;
         let corpus = nq_protocol::verify_embedded_conformance_corpus()

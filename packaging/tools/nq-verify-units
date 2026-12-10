@@ -26,6 +26,10 @@ declared (a drop-in, an override fragment, an environment file, an extra
 ExecStart) is reported as a finding. Nothing is changed or deleted: an
 undeclared override is for an operator to disposition.
 
+An EnvironmentFile= path containing a wildcard (*, ? or [) is refused, at
+capture and at verification, even when declared: systemd expands it at start,
+so no declaration can pin the files it will load. Name each file literally.
+
 --static checks everything except the running state and process (for a host
 whose units are loaded but deliberately not started yet).
 
@@ -114,6 +118,9 @@ def referenced_environment_files(paths):
                     if value.startswith("/"):
                         files.append(value)
     return files
+
+
+WILDCARD = re.compile(r"[*?\[]")
 
 
 def digest_or_absent(path):
@@ -244,6 +251,12 @@ def verify_unit(declared, package, modified, findings, static=False):
                    | set(referenced_environment_files(unit_files)))
     declared_files = {e["path"]: e["sha256"] for e in declared.get("environment_files", [])}
     observed["environment_files"] = files
+    for path in [p for p in files if WILDCARD.search(p)]:
+        # systemd expands these globs at start; a declaration cannot pin the
+        # files a pattern will match, so the directive itself is refused.
+        found("unsupported_environment_file_wildcard", path)
+    files = [p for p in files if not WILDCARD.search(p)]
+    declared_files = {p: d for p, d in declared_files.items() if not WILDCARD.search(p)}
     for path in files:
         if path not in declared_files:
             found("undeclared_environment_file", path)
@@ -328,6 +341,10 @@ def capture(units, package):
                 entry[key] = value
         referenced = set(environment_files(props.get("EnvironmentFiles")))
         referenced |= set(referenced_environment_files([fragment] + dropins))
+        wildcards = sorted(p for p in referenced if WILDCARD.search(p))
+        if wildcards:
+            raise OSError(f"{unit}: unsupported EnvironmentFile= wildcard {', '.join(wildcards)}; "
+                          "name each environment file literally")
         entry["environment_files"] = [{"path": p, "sha256": digest_or_absent(p)}
                                       for p in sorted(referenced)]
         entry["environment"] = (props.get("Environment") or "").split()

@@ -1814,10 +1814,20 @@ conformance differences occur only with evaluator drift to the installed
 example a changed site-owned fixed-argument file beside a package helper
 change, a mode or ownership change, a runtime library update, configuration
 drift, or an unavailable difference report. While any instance is blocked
-nothing is rotated; the receipt records every difference of every instance.
+nothing is rotated. The receipt records, for every instance and whatever its
+classification, the whole difference report, every blocker found (the
+classifier does not stop at the first) and doctor's evaluator diagnostic
+with the admitted and running evaluator digests.
 Without `--apply` it prints the plan and exits 2 when rotation is needed.
 With `--apply`, and only when no instance is blocked and the unit is
-inactive, it runs `watcher rotate` for each `package_drift` instance, runs
+inactive, it runs `watcher rotate INSTANCE --expect-execution DIGEST` for
+each `package_drift` instance, where `DIGEST` is the
+`current_execution_digest` doctor reported in `binding_differences` and the
+plan classified. `rotate` resolves the execution again under its instance
+guard and refuses, committing nothing, unless the resolved identity has that
+digest; the existing stability check across the dry exchange then binds the
+commit to the same bytes. A bound file that changes between classification
+and rotation is therefore refused, never admitted. The tool then runs
 `doctor` again and requires every instance to be `unchanged`. Exit 0 means
 nothing to do or done, 3 means refused (nothing was rotated when the refusal
 is before rotation; the receipt lists each completed rotation otherwise).
@@ -1836,7 +1846,9 @@ exact drop-in set and digests (every `*.conf` in the unit's `UNIT.d`,
 dash-prefix and `service.d` directories across every unit search directory,
 loaded or not, so a drop-in written without `daemon-reload` is a finding),
 resolved `ExecStart`/`ExecStartPre` argv, environment files (loaded, and
-every `EnvironmentFile=` those unit files name) and inline environment,
+every `EnvironmentFile=` those unit files name; a path containing `*`, `?`
+or `[` is refused at capture and verification as unsupported, because no
+declaration can pin the files systemd's glob will match) and inline environment,
 account, enablement, and for a running unit `/proc/MAINPID/exe`, which must
 be the declared package-owned path, unmodified according to `dpkg --verify`
 and identical to the installed file. `--static` omits the running state and

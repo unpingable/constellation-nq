@@ -28,7 +28,10 @@ requalifies them. This tool is that supported, scriptable step:
    The receipt records every difference of every instance.
 3. Without --apply it prints the plan. With --apply, and only when nothing is
    blocked and the store's unit is inactive, it rotates each package_drift
-   instance and runs doctor again, requiring every instance to be unchanged.
+   instance with `watcher rotate --expect-execution DIGEST`, where DIGEST is
+   the execution identity doctor reported and the plan classified; rotate
+   refuses with nothing committed if the resolved identity differs. It then
+   runs doctor again, requiring every instance to be unchanged.
 
 Exit status: 0 nothing to do or applied successfully; 2 re-admission needed
 (plan only); 3 blocked or verification failed; 1 usage or execution error.
@@ -199,26 +202,29 @@ def classify(instance, evaluator_digest):
     - profile, protocol or conformance differences only together with an
       evaluator drift to the installed /usr/bin/nq, which embeds them;
     - no configuration difference and no capability outside the ceiling.
-    Anything else blocks the instance, and the receipt records every
-    difference either way.
+    Anything else blocks the instance. Every blocker is collected (nothing
+    returns early), and the caller records the whole report either way.
     """
-    reasons = []
+    reasons, blockers = [], []
     evaluator = instance.get("evaluator_binding") or {}
     state = evaluator.get("state")
+    diagnostic = evaluator.get("diagnostic", "")
     evaluator_explained = False
     if state == "drift":
-        diagnostic = evaluator.get("diagnostic", "")
-        if f"running {evaluator_digest}" not in diagnostic:
-            return "blocked", [f"evaluator drift not explained by the package: {diagnostic}"], None
-        evaluator_explained = True
-        reasons.append("evaluator drift to the installed package /usr/bin/nq")
+        if f"running {evaluator_digest}" in diagnostic:
+            evaluator_explained = True
+            reasons.append(f"evaluator drift to the installed package /usr/bin/nq: {diagnostic}")
+        else:
+            blockers.append(f"evaluator drift not explained by the package: {diagnostic}")
     elif state != "current":
-        return "blocked", [f"evaluator binding {state}: {evaluator.get('diagnostic', '')}"], None
+        blockers.append(f"evaluator binding {state}: {diagnostic}")
     report = instance.get("binding_differences")
     if not isinstance(report, dict) or report.get("schema") != "nq.admission_drift.v1":
-        unavailable = (report or {}).get("unavailable") if isinstance(report, dict) else None
-        return "blocked", [f"the whole binding difference is unavailable: {unavailable or report}"], report
-    blockers = []
+        unavailable = report.get("unavailable") if isinstance(report, dict) else report
+        blockers.append(f"the whole binding difference is unavailable: {unavailable}")
+        return "blocked", blockers + reasons, report
+    if not report.get("current_execution_digest"):
+        blockers.append("doctor reported no current execution digest to bind the rotation to")
     if report.get("config_differs"):
         blockers.append("watcher configuration differs from the admitted configuration")
     if report.get("capabilities_escape_ceiling"):
@@ -238,10 +244,9 @@ def classify(instance, evaluator_digest):
         else:
             reasons.append(f"{difference['component']} {difference['path']} {difference['field']} "
                            f"changed and is owned by {PACKAGE}")
-    if instance.get("state") != "healthy" and not (execution or evaluator_explained or
-                                                   report.get("profile_differs") or
-                                                   report.get("protocol_differs") or
-                                                   report.get("conformance_differs")):
+    other = (execution or evaluator_explained or report.get("profile_differs")
+             or report.get("protocol_differs") or report.get("conformance_differs"))
+    if instance.get("state") != "healthy" and not other:
         blockers.append(f"admission failed with no reported difference: {instance.get('diagnostic', '')}")
     if blockers:
         return "blocked", blockers, report
@@ -287,6 +292,9 @@ def main():
             classification, reasons, differences = classify(instance, evaluator)
             plan.append({"instance_id": instance["instance_id"],
                          "classification": classification, "reasons": reasons,
+                         "admission_state": instance.get("state"),
+                         "admission_diagnostic": instance.get("diagnostic"),
+                         "evaluator_binding": instance.get("evaluator_binding"),
                          "differences": differences})
         receipt["plan"] = plan
         blocked = [p for p in plan if p["classification"] == "blocked"]
@@ -302,11 +310,16 @@ def main():
                 raise Refusal(f"{options.unit} is {props['ActiveState']}; stop it before re-admission")
             rotations = []
             for item in pending:
+                # Bind the rotation to exactly the classified execution: rotate
+                # re-resolves under its instance guard and refuses, committing
+                # nothing, if any bound file changed since doctor's report.
+                expected = item["differences"]["current_execution_digest"]
                 rc, out, err = nq_as_unit(
                     props,
-                    ["--config", options.config, "--json", "watcher", "rotate", item["instance_id"]],
+                    ["--config", options.config, "--json", "watcher", "rotate", item["instance_id"],
+                     "--expect-execution", expected],
                     workdir, f"rotate-{item['instance_id']}")
-                entry = {"instance_id": item["instance_id"], "exit": rc}
+                entry = {"instance_id": item["instance_id"], "expected_execution": expected, "exit": rc}
                 try:
                     entry["result"] = json.loads(out)
                 except json.JSONDecodeError:

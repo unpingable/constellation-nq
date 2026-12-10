@@ -321,3 +321,57 @@ fn doctor_reports_every_changed_component_of_a_drifted_binding() {
         "the site file change must be reported beside the helper change: {changed:?}"
     );
 }
+
+/// `watcher rotate --expect-execution` binds exactly the classified identity:
+/// a file that changes between doctor's report and the rotation is refused
+/// before anything is committed, and the lock stays byte-identical.
+#[test]
+fn rotate_refuses_an_execution_other_than_the_expected_one() {
+    let fixture = Fixture::with_site_file();
+    fixture.success(&["init"]);
+    let admitted = fixture.success(&["watcher", "admit", WATCHER]);
+    let lock_path = fixture
+        .config
+        .parent()
+        .unwrap()
+        .join("state/admissions")
+        .join(format!("{WATCHER}.json"));
+    let lock_before = fs::read(&lock_path).unwrap();
+
+    // A package-style helper change, classified by doctor.
+    reinstall(&fixture.helper, &helper_bytes("# package upgrade\n"));
+    let (_, instance) = fixture.doctor_instance();
+    let classified = instance["binding_differences"]["current_execution_digest"]
+        .as_str()
+        .expect("doctor reports the resolved execution digest")
+        .to_owned();
+
+    // The site file changes after classification, before rotation.
+    fs::write(&fixture.site_file, "threshold = 2\n").unwrap();
+    let refused = fixture.run(&[
+        "watcher",
+        "rotate",
+        WATCHER,
+        "--expect-execution",
+        &classified,
+    ]);
+    assert!(!refused.status.success(), "{}", transcript(&refused));
+    assert!(
+        transcript(&refused).contains("nothing was committed"),
+        "{}",
+        transcript(&refused)
+    );
+    assert_eq!(fs::read(&lock_path).unwrap(), lock_before, "lock unchanged");
+
+    // Restoring the classified bytes lets the same expectation rotate.
+    fs::write(&fixture.site_file, "threshold = 1\n").unwrap();
+    let rotated = fixture.success(&[
+        "watcher",
+        "rotate",
+        WATCHER,
+        "--expect-execution",
+        &classified,
+    ]);
+    assert_eq!(rotated["outcome"], "activated");
+    assert_ne!(rotated["admission_id"], admitted["admission_id"]);
+}

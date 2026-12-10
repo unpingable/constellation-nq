@@ -420,6 +420,7 @@ impl AdmissionManager {
                 .is_subset(&watcher.capability_ceiling),
             conformance_differs,
             execution: lock.execution.differences(&current_execution),
+            current_execution_digest: current_execution.content_digest(),
         })
     }
 
@@ -510,6 +511,9 @@ pub struct AdmissionDriftReport {
     pub conformance_differs: bool,
     /// Every differing execution fact, all components.
     pub execution: Vec<crate::identity::IdentityDifference>,
+    /// Content digest of the execution resolved now; pass it to
+    /// `watcher rotate --expect-execution` to bind exactly this identity.
+    pub current_execution_digest: String,
 }
 
 impl AdmissionLock {
