@@ -1447,6 +1447,59 @@ in `nq.db-wal` (after a refused stop checkpoint, or after any `nq` CLI write).
 If a file-level copy is unavoidable, take it while no `nq` process runs and
 copy `nq.db` and `nq.db-wal` together; `nq backup` has no such caveat.
 
+## Set aside an inadmissible diagnostic artifact
+
+One case is supported. A diagnostic artifact was committed by the admitted
+binary, configuration and watcher while the host ran a kernel release other
+than the one its admission recorded. The artifact names its producer
+truthfully, but its `producer.build` is not the admission's, so every engine
+open refuses with `substitutes its exact diagnostic semantic surface:
+producer.build`. Dispatch now refuses this before it happens; the command
+below is for an artifact that is already committed.
+
+`nq admin dispose-inadmissible-artifact` appends one record naming that one
+artifact. It changes no other row. Stop every writer first; the command takes
+the database owner lock, the exclusive custody lock and each instance guard
+without waiting.
+
+```sh
+nq --config /etc/nq/nq.toml --json admin dispose-inadmissible-artifact \
+  --artifact sha256:<artifact id> \
+  --recorded-platform-runtime-version <kernel release the producer ran on> \
+  --reason '<why>' --authorization '<decision reference>' --dry-run
+```
+
+The dry run prints the refusal the artifact causes today, each predicate check
+and the exact record, and writes nothing. It refuses unless the recorded build
+is the admission's build with only the kernel release replaced by the value
+given, and every other check of the artifact passes: bytes, origin run,
+provider intake and raw custody, admitted judging context and the rest of the
+semantic surface. Repeat without `--dry-run` to record. Keep the printed
+receipt off the host.
+
+Afterwards:
+
+- the store opens, and `nq admin validate --full` and `nq doctor` list the
+  disposition under `inadmissible_artifact_dispositions` on every run;
+- `diagnostics inspect` shows the artifact with
+  `"admissibility": "excluded_inadmissible_evidence"`, and `diagnostics
+  export` writes its exact bytes with a notice on standard error;
+- `diagnostics qualify`, `replay-local-successor`, `purpose-support` and a
+  repeated `acquire-next-local` with its acquisition id are refused. The
+  acquisition id stays spent;
+- any other artifact with the same fault still refuses the store. Each needs
+  its own disposition.
+
+The record pins the two build preimages it compared. Later validation checks
+those against the stored artifact and admission only, so it holds across
+kernel and evaluator upgrades. Editing or removing the record makes the store
+refuse again. A binary without this command refuses a store that carries a
+disposition, so a rollback of the evaluator needs a restore of the
+pre-disposition backup.
+
+Re-admit the watcher on the running kernel (`nq watcher rotate`) before the
+next acquisition.
+
 ## Raise the store byte ceiling
 
 `nq admin readmit-envelope` raises the persisted capacity ceiling of an

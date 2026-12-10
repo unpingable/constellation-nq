@@ -399,6 +399,47 @@ power loss, broad migration and provider coverage, and live acceptance.
   backup. Production store size and host sandbox policy require separate
   qualification. [Upgrade procedure](OPERATIONS.md#historical-binary-and-schema-upgrade)
 
+## Inadmissible-artifact disposition
+
+- **Property and scope.** A local v2 diagnostic artifact must carry the
+  producer build derived from its source admission, or be named by exactly one
+  verified disposition. A disposition is an append-only, digest-chained record
+  for one artifact identity. It holds only when the artifact's recorded build
+  equals the admission's build with `platform_runtime_version` alone replaced
+  and every other closure check passes unchanged. It never covers another
+  artifact, whatever its build, admission or acquisition. A disposed artifact
+  stays committed, inspectable and exportable with the exclusion disclosed, and
+  is refused for qualification, replay, purpose support and any other admitted
+  use. Its acquisition fence is unchanged. Every validation verifies every
+  disposition, watermark or not, and reports them.
+- **Persisted facts only.** Validation compares the artifact's recorded
+  build, the admission row and the build preimages pinned in the record as the
+  exact text that was hashed. It reads no kernel release, evaluator digest or
+  other runtime identity, and does not re-derive the build under current
+  rules. Record time additionally requires this evaluator's own derivation of
+  the admitted build to equal the pin.
+- **Falsifiers.** A store that opens with an undisposed artifact whose build
+  differs from its admission; a disposition accepted when anything but the
+  kernel release differs; a disposed artifact that qualifies or replays; a
+  store that opens after a disposition was edited, re-pointed or removed; a
+  validation report that omits a stored disposition; a disposition that stops
+  verifying under another kernel or evaluator.
+- **Evidence.** The engine fixture commits the incident shape, then covers
+  refusal without a disposition, the predicate, each refused use and the
+  fence, edits and removal, re-targeting, a second undisposed artifact of the
+  same build and admission, an unrelated fault beside a disposition, and
+  validation under other kernels and evaluators.
+  [Engine fixture](../crates/nq-core/src/engine/tests/inadmissible_disposition.rs) ·
+  [Pinned predicate](../crates/nq-store/src/inadmissible.rs)
+- **Assumptions and limits.** The table is an optional schema-15 extension
+  with its own schema fingerprint, installed by the first disposition; earlier
+  binaries refuse a store that carries it. The record is not signed: an editor
+  with raw write access who lifts the triggers and rewrites a row consistently
+  can forge one only where the same machine predicate holds for that artifact.
+  Keep the command's receipt off the host to detect that. Archive, rollover
+  and restore of a store carrying a disposition are not yet exercised.
+  [Procedure](OPERATIONS.md#set-aside-an-inadmissible-diagnostic-artifact)
+
 ## Open validation issues
 
 - **Notification fixture permissions.** Nine `nq-app` notification tests fail
