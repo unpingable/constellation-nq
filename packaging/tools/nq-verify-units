@@ -2,6 +2,7 @@
 """Verify the effective systemd configuration of NQ units against a site declaration.
 
 Usage: nq-verify-units DECLARATION.json
+       nq-verify-units --capture UNIT... > DECLARATION.json
 
 The declaration (schema nq.unit_declaration.v1) names every NQ unit on the
 host and what its effective configuration must be: the fragment, the exact set
@@ -20,6 +21,11 @@ disposition.
 Exit status: 0 the host matches the declaration; 1 one or more findings;
 2 usage or read error. The report (schema nq.unit_verification.v1) is JSON on
 stdout.
+
+--capture writes a declaration of the named units exactly as they are now.
+It is a starting point for review, not a declaration: an operator decides
+which of the captured drop-ins and overrides are intended before committing
+it to the site's configuration repository.
 """
 
 import hashlib
@@ -54,7 +60,13 @@ def show(unit):
     result = run(argv)
     if result.returncode != 0:
         raise OSError(f"systemctl show {unit}: {result.stderr.strip()}")
-    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    values = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            # Command properties repeat once per command; keep every one.
+            values[key] = f"{values[key]}\n{value}" if key in values else value
+    return values
 
 
 def commands(value):
@@ -66,7 +78,7 @@ def environment_files(value):
     return [entry for entry in re.findall(r"(/\S+) \(ignore_errors=\w+\)", value or "")]
 
 
-def package_owner(path):
+def _package_owner(path):
     result = run(["dpkg-query", "-S", path])
     if result.returncode != 0:
         return None
@@ -74,6 +86,19 @@ def package_owner(path):
         owner, _, owned = line.partition(": ")
         if owned == path:
             return owner.split(":")[0]
+    return None
+
+
+def package_owner(path):
+    """Owning package of path, trying the merged-/usr spelling dpkg records."""
+    candidates = [path, os.path.realpath(path)]
+    for prefix in ("/lib/", "/bin/", "/sbin/"):
+        if path.startswith(prefix):
+            candidates.append("/usr" + path)
+    for candidate in dict.fromkeys(candidates):
+        owner = _package_owner(candidate)
+        if owner:
+            return owner
     return None
 
 
@@ -99,7 +124,7 @@ def verify_unit(declared, package, modified, findings):
         owner = package_owner(fragment)
         if owner != package:
             found("fragment_not_package_owned", {"path": fragment, "owner": owner})
-        elif fragment in modified:
+        elif os.path.realpath(fragment) in modified:
             found("fragment_modified_from_package", fragment)
 
     effective_dropins = sorted((props.get("DropInPaths") or "").split())
@@ -170,7 +195,7 @@ def verify_unit(declared, package, modified, findings):
             owner = package_owner(want)
             if owner != package:
                 found("process_executable_not_package_owned", {"path": want, "owner": owner})
-            elif want in modified:
+            elif os.path.realpath(want) in modified:
                 found("process_executable_modified_from_package", want)
             elif running_digest != sha256(want):
                 found("process_executable_replaced_since_start",
@@ -180,7 +205,51 @@ def verify_unit(declared, package, modified, findings):
     return observed
 
 
+def capture(units, package):
+    declared = []
+    for unit in units:
+        props = show(unit)
+        if props.get("LoadState") != "loaded":
+            raise OSError(f"{unit} is {props.get('LoadState')}")
+        fragment = props.get("FragmentPath", "")
+        entry = {"unit": unit, "fragment": fragment}
+        if package_owner(fragment) != package:
+            entry["fragment_sha256"] = sha256(fragment)
+        entry["drop_ins"] = [{"path": p, "sha256": sha256(p)}
+                             for p in sorted((props.get("DropInPaths") or "").split())]
+        for key, prop in (("exec_start", "ExecStart"), ("exec_start_pre", "ExecStartPre"),
+                          ("exec_start_post", "ExecStartPost"), ("exec_stop", "ExecStop"),
+                          ("exec_reload", "ExecReload")):
+            value = commands(props.get(prop))
+            if value:
+                entry[key] = value
+        entry["environment_files"] = [{"path": p, "sha256": sha256(p)}
+                                      for p in environment_files(props.get("EnvironmentFiles"))
+                                      if os.path.exists(p)]
+        entry["environment"] = (props.get("Environment") or "").split()
+        for key, prop in (("user", "User"), ("group", "Group"),
+                          ("working_directory", "WorkingDirectory")):
+            if props.get(prop):
+                entry[key] = props[prop]
+        entry["enabled"] = props.get("UnitFileState") == "enabled"
+        entry["running"] = props.get("ActiveState") == "active"
+        pid = int(props.get("MainPID") or 0)
+        if entry["running"] and pid > 0:
+            entry["main_executable"] = os.readlink(f"/proc/{pid}/exe")
+            with open(f"/proc/{pid}/cmdline", "rb") as source:
+                entry["main_cmdline"] = [a.decode() for a in source.read().split(b"\0") if a]
+        declared.append(entry)
+    return {"schema": "nq.unit_declaration.v1", "package": package, "units": declared}
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--capture":
+        try:
+            print(json.dumps(capture(sys.argv[2:], "nq-ng"), indent=2, sort_keys=True))
+        except OSError as error:
+            print(f"nq-verify-units: {error}", file=sys.stderr)
+            return 2
+        return 0
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
@@ -193,7 +262,8 @@ def main():
         findings = []
         version = run(["dpkg-query", "-W", "-f=${Version}", package])
         verify = run(["dpkg", "--verify", package])
-        modified = {line.split()[-1] for line in verify.stdout.splitlines() if line.strip()}
+        modified = {os.path.realpath(line.split()[-1])
+                    for line in verify.stdout.splitlines() if line.strip()}
         if version.returncode != 0:
             findings.append({"unit": None, "finding": "package_not_installed", "detail": package})
         for path in sorted(modified):

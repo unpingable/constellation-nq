@@ -98,7 +98,7 @@ def sha256(path):
     return "sha256:" + digest.hexdigest()
 
 
-def package_owner(path):
+def _package_owner(path):
     result = run(["dpkg-query", "-S", path], check=False)
     if result.returncode != 0:
         return None
@@ -106,6 +106,19 @@ def package_owner(path):
         owner, _, owned = line.partition(": ")
         if owned == path:
             return owner.split(":")[0]
+    return None
+
+
+def package_owner(path):
+    """Owning package of path, trying the merged-/usr spelling dpkg records."""
+    candidates = [path, os.path.realpath(path)]
+    for prefix in ("/lib/", "/bin/", "/sbin/"):
+        if path.startswith(prefix):
+            candidates.append("/usr" + path)
+    for candidate in dict.fromkeys(candidates):
+        owner = _package_owner(candidate)
+        if owner:
+            return owner
     return None
 
 
