@@ -1502,8 +1502,10 @@ Afterwards:
   the history it certified, reports `"prior_certification": "compared"`, and
   refuses if a certified row changed. A watermark written by a binary with
   other store validation rules is not compared, with or without a
-  disposition, and the report says `"none"`. Only `validate --full` and
-  opens that record a watermark make this comparison. A read-only command
+  disposition, and the report says `"none"`. Among validations, only
+  `validate --full` and opens that record a watermark make this comparison
+  across an appended disposition; retention promotion compares only against
+  a watermark whose chain matches exactly. A read-only command
   such as `nq doctor` or `diagnostics qualify` validates history by its own
   rules and does not compare it with an earlier certification, as before;
 - backup and restore receipts list the disposition and report
@@ -1515,9 +1517,10 @@ Afterwards:
   `historical_diagnostic_artifacts_refused_inadmissible` and leaves it out of
   `historical_diagnostic_artifacts_reopened`. The reason and authorization
   are not in that report; read them with `diagnostics inspect`. The printed
-  receipt stays within what `observations export` reads for up to 200
-  dispositions. Past what fits, `archive-verify` fails after verifying and
-  prints no receipt;
+  receipt must fit the 65,536 bytes `observations export` reads. If it would
+  not, `archive-verify` fails after verifying and prints no receipt. Tested
+  capacity is 200 dispositions with an archive path of at most 4,096 plain
+  characters; control characters in the path or a longer path reduce it;
 - `diagnostics inspect` shows the artifact with
   `"admissibility": "excluded_inadmissible_evidence"`, and `diagnostics
   export` writes its exact bytes with a notice on standard error;

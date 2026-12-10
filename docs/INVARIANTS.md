@@ -472,10 +472,11 @@ power loss, broad migration and provider coverage, and live acceptance.
   sidecar. The earlier certification is compared only across an append: a
   watermark whose chain is not a prefix of the stored one certifies nothing
   here, exactly as a removed sidecar does. The archive verification report
-  names each disposition by sequence, identity and artifact only. Its receipt
-  is guaranteed to fit the 65,536-byte reader of `observations export` for up
-  to 200 dispositions; the store sets no limit, and beyond what fits
-  `archive-verify` refuses to print a receipt. The archive report fixture
+  names each disposition by sequence, identity and artifact only. The
+  guarantee is that `archive-verify` never prints a receipt larger than the
+  65,536-byte reader of `observations export`; past that it refuses to print
+  one. The store sets no limit. Tested capacity, not a promise, is 200
+  dispositions with an archive path of at most 4,096 unescaped characters. The archive report fixture
   builds its disposition by hand;
   no unit fixture archives a store that carries one. Rollover and restore of
   such a store are not yet exercised.

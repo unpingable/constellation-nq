@@ -178,10 +178,13 @@ pub struct ArchiveReport {
 /// rather than emitted.
 pub const VERIFY_RECEIPT_LIMIT: usize = 65_536;
 
-/// Dispositions a verification receipt is guaranteed to carry within
-/// [`VERIFY_RECEIPT_LIMIT`], whatever the archive path and retention
-/// declaration. The store sets no limit on dispositions; an archive carrying
-/// more than fit is verified but its receipt is refused.
+/// Dispositions a verification receipt is tested to carry within
+/// [`VERIFY_RECEIPT_LIMIT`] when the archive path is at most 4,096 bytes of
+/// characters JSON prints unescaped. This is tested capacity, not a promise:
+/// a path with escaped bytes, a larger retention declaration or more
+/// dispositions can exceed the limit. The store sets no limit on
+/// dispositions. Whatever exceeds the limit is verified, and its receipt is
+/// refused.
 pub const VERIFY_RECEIPT_DISPOSITIONS_SUPPORTED: usize = 200;
 
 /// One verified inadmissible-artifact disposition as an archive verification
