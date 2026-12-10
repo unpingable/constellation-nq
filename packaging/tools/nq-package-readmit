@@ -22,7 +22,7 @@ requalifies them. This tool is that supported, scriptable step:
      protocol or conformance changes must come with evaluator drift to the
      installed /usr/bin/nq;
    - blocked: anything else, for example a changed site-owned fixed-argument
-     file beside a package helper change, a mode or ownership change, a
+     file beside a package helper change, a root mode change, a
      runtime library change, configuration drift, or an unavailable report.
      Nothing is rotated while any instance is blocked.
    The receipt records every difference of every instance.

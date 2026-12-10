@@ -71,8 +71,6 @@ fn fixture_execution(suffix: &str) -> ExecutionIdentity {
         device: 1,
         inode: 1,
         mode: 0o100_755,
-        owner: None,
-        group: None,
         modified_ns: "0".to_owned(),
         fixed_argv: Vec::new(),
         working_directory: None,

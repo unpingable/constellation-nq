@@ -1758,9 +1758,10 @@ compared:
 
 - the execution account, configured executable path, canonical path and
   fixed argument vector;
-- for the root helper and every interpreter, wrapper target and
-  fixed-argument file: canonical path, role, SHA-256, size, complete mode
-  (including setuid, setgid and sticky bits), owning UID and owning GID;
+- for the root helper: canonical path, SHA-256, size and complete mode
+  (including setuid, setgid and sticky bits);
+- for every interpreter, wrapper target and fixed-argument file: canonical
+  path, role, SHA-256 and size;
 - for every startup loader and shared object: canonical path, kind, SHA-256,
   size, complete mode, owning UID and GID, plus the native linkage of each
   retained object;
@@ -1773,10 +1774,14 @@ compared, so reinstalling the same package, or rolling back to a retained
 package with the same bytes and metadata, keeps every admission, binding
 digest and checkpoint namespace. A replaced directory is still drift. Any
 other changed fact is drift (`binary drift for PATH: FIELD`) and the instance
-refuses collection until it is re-admitted. A lock written by an earlier
-release has no owner/group for the root helper and no mode/owner/group for
-chain files; it is compared on the facts it recorded and gains the rest at
-its next rotation (every evaluator upgrade rotates).
+refuses collection until it is re-admitted. Independently of the lock, every
+bound file (root, chain and runtime) is refused while it carries a setuid or
+setgid bit, the only file metadata that changes what executing it does
+without changing its bytes. Ownership and the mode of chain files are not
+recorded: the lock keeps exactly the format of the retained predecessor
+release, so that release can read, verify and roll back from every lock and
+provider record written here (the CI `upgrade` job). Who can rewrite a bound
+file is the host's file permissions; a rewrite changes its bytes and is drift.
 
 A package that changes `/usr/bin/nq` changes the evaluator that every
 admission binds, so every instance of every store needs `watcher rotate`
@@ -1812,7 +1817,7 @@ execution difference is the bytes (SHA-256, size) of a file owned by `nq-ng`
 conformance differences occur only with evaluator drift to the installed
 `/usr/bin/nq`, and nothing else differs. `blocked` is anything else — for
 example a changed site-owned fixed-argument file beside a package helper
-change, a mode or ownership change, a runtime library update, configuration
+change, a root mode change, a runtime library update, configuration
 drift, or an unavailable difference report. While any instance is blocked
 nothing is rotated. The receipt records, for every instance and whatever its
 classification, the whole difference report, every blocker found (the

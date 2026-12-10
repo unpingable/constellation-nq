@@ -77,14 +77,6 @@ pub struct ExecutionIdentity {
     pub inode: u64,
     /// Unix mode bits.
     pub mode: u32,
-    /// Owning Unix user ID. Absent only in locks written before ownership was
-    /// bound; such a lock gains it at its next rotation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<u32>,
-    /// Owning Unix group ID. Absent only in locks written before ownership
-    /// was bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<u32>,
     /// Nanosecond mtime, used only as an additional drift signal.
     pub modified_ns: String,
     /// Fixed argument vector bound to this execution identity.
@@ -135,16 +127,6 @@ pub struct ExecutionArtifact {
     pub device: u64,
     /// Filesystem inode.
     pub inode: u64,
-    /// Complete Unix mode returned by `fstat`. Absent only in locks written
-    /// before chain metadata was bound; such a lock gains it at rotation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<u32>,
-    /// Owning Unix user ID (absent only in older locks).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<u32>,
-    /// Owning Unix group ID (absent only in older locks).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<u32>,
     /// Fixed argument supplied by a shebang, if any.
     pub fixed_argument: Option<String>,
 }
@@ -222,6 +204,14 @@ pub enum IdentityError {
     /// Configured working directory is not a directory.
     #[error("working directory is not a real directory: {0}")]
     NotDirectory(PathBuf),
+    /// A bound file carries a set-user-ID or set-group-ID bit.
+    #[error("bound file {path} has set-user-ID or set-group-ID mode {mode:o}; refusing it")]
+    PrivilegeBits {
+        /// Refused file.
+        path: PathBuf,
+        /// Its complete mode.
+        mode: u32,
+    },
     /// Script header is invalid or unsafe.
     #[error("invalid script interpreter in {path}: {message}")]
     InvalidShebang {
@@ -360,8 +350,6 @@ impl ExecutionIdentity {
             device: opened.device,
             inode: opened.inode,
             mode: opened.mode,
-            owner: Some(opened.owner),
-            group: Some(opened.group),
             modified_ns: opened.modified_ns,
             fixed_argv: fixed_argv.to_vec(),
             working_directory: working_directory.map(Path::to_path_buf),
@@ -434,16 +422,17 @@ impl ExecutionIdentity {
     /// identity without consulting a pathname again.
     ///
     /// Byte artifacts are compared by content identity: account, configured
-    /// and canonical paths, fixed argv, and for the root helper and every
-    /// interpreter, wrapper target and fixed-argument file the exact bytes
-    /// (SHA-256 and size), complete mode, owner and group; and the startup
-    /// runtime closure (loader and shared objects: bytes, mode, owner, group).
-    /// A lock written before root ownership and chain mode/ownership were
-    /// recorded compares on the facts it recorded until its next rotation. The placement facts recorded for files at admission (device,
+    /// and canonical paths, fixed argv, the root helper's exact bytes (SHA-256
+    /// and size) and complete mode, the exact bytes of every interpreter,
+    /// wrapper target and fixed-argument file, and the startup runtime closure
+    /// (loader and shared objects: bytes, mode, owner, group). Opening any
+    /// bound file refuses a set-user-ID or set-group-ID bit. The lock format
+    /// stays exactly the retained predecessor's, so a rollback can read every
+    /// lock written here. The placement facts recorded for files at admission (device,
     /// inode and mtime) stay in the lock as evidence but are not compared: a
     /// package reinstall writes the same bytes to a new inode, and that must
     /// not invalidate the admission (constellation-nq#24). Any byte, size,
-    /// mode, ownership, path or chain change is still drift, and directory
+    /// root mode, path or chain change is still drift, and directory
     /// identities (working directory, ancestry, runtime directories) are
     /// compared exactly, inode included.
     ///
@@ -454,7 +443,7 @@ impl ExecutionIdentity {
         self.validate_bounds()?;
         current.validate_bounds()?;
         self.content_identity()
-            .verify_content_matches(&current.content_identity().limited_to_recorded(self))
+            .verify_content_matches(&current.content_identity())
     }
 
     /// SHA-256 over the canonical JSON of [`Self::content_identity`]: the
@@ -468,30 +457,6 @@ impl ExecutionIdentity {
         format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
     }
 
-    /// Clear metadata that `admitted` does not record (a lock written before
-    /// file ownership and chain mode were bound), so such a lock compares on
-    /// exactly the facts it bound and gains the rest at its next rotation.
-    fn limited_to_recorded(mut self, admitted: &Self) -> Self {
-        if admitted.owner.is_none() {
-            self.owner = None;
-        }
-        if admitted.group.is_none() {
-            self.group = None;
-        }
-        for (current, recorded) in self.execution_chain.iter_mut().zip(&admitted.execution_chain) {
-            if recorded.mode.is_none() {
-                current.mode = None;
-            }
-            if recorded.owner.is_none() {
-                current.owner = None;
-            }
-            if recorded.group.is_none() {
-                current.group = None;
-            }
-        }
-        self
-    }
-
     /// Every bound fact that differs between this admitted identity and
     /// `current`, compared exactly as [`Self::verify_matches`] compares them
     /// (content identity; placement facts excluded). Unlike `verify_matches`,
@@ -500,7 +465,7 @@ impl ExecutionIdentity {
     #[must_use]
     pub fn differences(&self, current: &Self) -> Vec<IdentityDifference> {
         let admitted = self.content_identity();
-        let current = current.content_identity().limited_to_recorded(self);
+        let current = current.content_identity();
         let mut out = Vec::new();
         let root = admitted.resolved_path.clone();
         macro_rules! field {
@@ -525,8 +490,6 @@ impl ExecutionIdentity {
         field!("root", &root, "sha256", admitted.sha256, current.sha256);
         field!("root", &root, "size", admitted.size, current.size);
         field!("root", &root, "mode", admitted.mode, current.mode);
-        field!("root", &root, "owner", admitted.owner, current.owner);
-        field!("root", &root, "group", admitted.group, current.group);
         field!(
             "execution_chain",
             &root,
@@ -545,10 +508,7 @@ impl ExecutionIdentity {
             field!(component.clone(), &a.path, "path", a.path, c.path);
             field!(component.clone(), &a.path, "fixed_argument", a.fixed_argument, c.fixed_argument);
             field!(component.clone(), &a.path, "sha256", a.sha256, c.sha256);
-            field!(component.clone(), &a.path, "size", a.size, c.size);
-            field!(component.clone(), &a.path, "mode", a.mode, c.mode);
-            field!(component.clone(), &a.path, "owner", a.owner, c.owner);
-            field!(component, &a.path, "group", a.group, c.group);
+            field!(component, &a.path, "size", a.size, c.size);
         }
         match (&admitted.startup_runtime, &current.startup_runtime) {
             (Some(a), Some(c)) => a.push_differences(c, &mut out),
@@ -612,8 +572,6 @@ impl ExecutionIdentity {
         compare_field(self.sha256 == current.sha256, &self.resolved_path, "sha256")?;
         compare_field(self.size == current.size, &self.resolved_path, "size")?;
         compare_field(self.mode == current.mode, &self.resolved_path, "mode")?;
-        compare_field(self.owner == current.owner, &self.resolved_path, "owner")?;
-        compare_field(self.group == current.group, &self.resolved_path, "group")?;
         compare_field(
             self.execution_chain == current.execution_chain,
             &self.resolved_path,
@@ -1533,8 +1491,6 @@ struct OpenedArtifact {
     device: u64,
     inode: u64,
     mode: u32,
-    owner: u32,
-    group: u32,
     modified_ns: String,
     prefix: Vec<u8>,
 }
@@ -1610,6 +1566,15 @@ fn open_artifact_with_mode(
     if !metadata.is_file() || (require_executable && metadata.mode() & 0o111 == 0) {
         return Err(IdentityError::NotExecutable(resolved_path));
     }
+    // A set-user-ID or set-group-ID bit changes what executing a file does
+    // without changing its bytes. Bound files never carry one, so a file that
+    // gains it after admission is refused rather than compared.
+    if metadata.mode() & 0o6000 != 0 {
+        return Err(IdentityError::PrivilegeBits {
+            path: resolved_path,
+            mode: metadata.mode(),
+        });
+    }
     // Descriptor metadata is the allocation boundary: sparse or otherwise
     // oversized files are refused before prefix allocation, hashing, or memfd
     // creation. The same shared budget accounts for the complete chain.
@@ -1641,8 +1606,6 @@ fn open_artifact_with_mode(
         device: metadata.dev(),
         inode: metadata.ino(),
         mode: metadata.mode(),
-        owner: metadata.uid(),
-        group: metadata.gid(),
         modified_ns: (i128::from(metadata.mtime()) * 1_000_000_000
             + i128::from(metadata.mtime_nsec()))
         .to_string(),
@@ -1716,9 +1679,6 @@ fn execution_artifact(
         size: opened.size,
         device: opened.device,
         inode: opened.inode,
-        mode: Some(opened.mode),
-        owner: Some(opened.owner),
-        group: Some(opened.group),
         fixed_argument,
     }
 }
@@ -2313,92 +2273,73 @@ mod tests {
             .expect("record of that role")
     }
 
+    /// The admission lock must stay readable by the retained predecessor
+    /// (CI `upgrade`: predecessor 4f0c634). It re-serializes a lock it reads
+    /// and requires the canonical bytes and every digest over them to be
+    /// reproduced, so a field it does not know makes a lock written here
+    /// unreadable after rollback. These are its exact field sets.
     #[test]
-    fn mode_owner_and_group_are_bound_on_every_record_kind() {
+    fn admission_identity_keeps_the_retained_predecessor_format() {
+        const ROOT: [&str; 14] = [
+            "configured_path", "device", "execution_account", "execution_chain", "fixed_argv",
+            "inode", "mode", "modified_ns", "resolved_path", "sha256", "size", "startup_runtime",
+            "working_directory", "working_directory_identity",
+        ];
+        const ARTIFACT: [&str; 7] =
+            ["device", "fixed_argument", "inode", "path", "role", "sha256", "size"];
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
         let dir = tempfile::tempdir().unwrap();
         let (command, _, _) = script_helper_with_site_file(dir.path());
-        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
-        assert!(admitted.owner.is_some() && admitted.group.is_some());
-        let interpreter = chain_index(&admitted, ArtifactRole::Interpreter);
-        let fixed = chain_index(&admitted, ArtifactRole::FixedArgument);
-        for artifact in &admitted.execution_chain {
-            assert!(artifact.mode.is_some() && artifact.owner.is_some() && artifact.group.is_some());
-        }
-        type Mutation = fn(&mut ExecutionIdentity, usize);
-        let cases: [(&str, Option<usize>, &str, Mutation); 9] = [
-            ("root", None, "mode", |c, _| c.mode ^= 0o020),
-            ("root", None, "owner", |c, _| c.owner = c.owner.map(|v| v + 1)),
-            ("root", None, "group", |c, _| c.group = c.group.map(|v| v + 1)),
-            ("interpreter", Some(interpreter), "mode", |c, i| {
-                c.execution_chain[i].mode = c.execution_chain[i].mode.map(|v| v ^ 0o020);
-            }),
-            ("interpreter", Some(interpreter), "owner", |c, i| {
-                c.execution_chain[i].owner = c.execution_chain[i].owner.map(|v| v + 1);
-            }),
-            ("interpreter", Some(interpreter), "group", |c, i| {
-                c.execution_chain[i].group = c.execution_chain[i].group.map(|v| v + 1);
-            }),
-            ("fixed_argument", Some(fixed), "mode", |c, i| {
-                c.execution_chain[i].mode = c.execution_chain[i].mode.map(|v| v ^ 0o020);
-            }),
-            ("fixed_argument", Some(fixed), "owner", |c, i| {
-                c.execution_chain[i].owner = c.execution_chain[i].owner.map(|v| v + 1);
-            }),
-            ("fixed_argument", Some(fixed), "group", |c, i| {
-                c.execution_chain[i].group = c.execution_chain[i].group.map(|v| v + 1);
-            }),
-        ];
-        for (kind, index, field, mutate) in cases {
-            let mut current = admitted.clone();
-            mutate(&mut current, index.unwrap_or(0));
-            assert!(
-                admitted.verify_matches(&current).is_err(),
-                "same bytes with a different {field} on the {kind} record must be drift"
-            );
-            let differences = admitted.differences(&current);
-            let component = index.map_or_else(|| "root".to_owned(), |i| format!("execution_chain[{i}]"));
-            assert_eq!(differences.len(), 1, "{kind} {field}: {differences:?}");
-            assert_eq!((differences[0].component.as_str(), differences[0].field.as_str()),
-                       (component.as_str(), field));
+        let identity = ExecutionIdentity::resolve_command(&command).unwrap();
+        let encoded = serde_json::to_value(&identity).unwrap();
+        assert_eq!(keys(&encoded), ROOT.map(str::to_owned).to_vec());
+        let chain = encoded["execution_chain"].as_array().unwrap();
+        assert!(chain.len() >= 2, "root, interpreter and fixed-argument records");
+        for artifact in chain {
+            assert_eq!(keys(artifact), ARTIFACT.map(str::to_owned).to_vec());
         }
     }
 
     #[test]
-    fn same_bytes_with_a_changed_fixed_argument_mode_is_drift() {
+    fn a_set_id_bit_on_any_bound_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let (command, _, site) = script_helper_with_site_file(dir.path());
+        let (command, helper, site) = script_helper_with_site_file(dir.path());
         let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
-        let _old = File::open(&site).unwrap();
-        reinstall(&site, b"threshold = 1\n", 0o644);
-        admitted.verify_current().expect("byte- and metadata-identical reinstall stays admitted");
-        reinstall(&site, b"threshold = 1\n", 0o600);
+        // Same bytes, a set-user-ID bit on the fixed-argument file.
+        fs::set_permissions(&site, fs::Permissions::from_mode(0o4644)).unwrap();
         assert!(matches!(
             admitted.verify_current(),
-            Err(IdentityError::Drift { field: "execution_chain", .. })
+            Err(IdentityError::PrivilegeBits { ref path, .. }) if *path == fs::canonicalize(&site).unwrap()
+        ));
+        assert!(matches!(
+            ExecutionIdentity::resolve_command(&command),
+            Err(IdentityError::PrivilegeBits { .. })
+        ));
+        fs::set_permissions(&site, fs::Permissions::from_mode(0o644)).unwrap();
+        admitted.verify_current().expect("restored mode verifies");
+        // And on the root helper.
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o4755)).unwrap();
+        assert!(matches!(
+            ExecutionIdentity::resolve_command(&command),
+            Err(IdentityError::PrivilegeBits { .. })
         ));
     }
 
     #[test]
-    fn a_lock_without_recorded_ownership_compares_on_the_facts_it_bound() {
+    fn same_bytes_with_a_changed_root_mode_is_drift() {
         let dir = tempfile::tempdir().unwrap();
-        let (command, _, _) = script_helper_with_site_file(dir.path());
+        let (command, helper, _) = script_helper_with_site_file(dir.path());
+        let admitted = ExecutionIdentity::resolve_command(&command).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o750)).unwrap();
         let current = ExecutionIdentity::resolve_command(&command).unwrap();
-        let mut legacy = current.clone();
-        legacy.owner = None;
-        legacy.group = None;
-        for artifact in &mut legacy.execution_chain {
-            artifact.mode = None;
-            artifact.owner = None;
-            artifact.group = None;
-        }
-        let encoded = serde_json::to_value(&legacy).unwrap();
-        assert!(encoded.get("owner").is_none() && encoded["execution_chain"][0].get("mode").is_none());
-        let decoded: ExecutionIdentity = serde_json::from_value(encoded).unwrap();
-        decoded.verify_matches(&current).expect("legacy lock verifies on its bound facts");
-        assert!(decoded.differences(&current).is_empty());
-        let mut changed = current.clone();
-        changed.sha256 = format!("sha256:{}", "1".repeat(64));
-        assert!(decoded.verify_matches(&changed).is_err());
+        assert!(admitted.verify_matches(&current).is_err());
+        let differences = admitted.differences(&current);
+        assert_eq!(differences.len(), 1, "{differences:?}");
+        assert_eq!((differences[0].component.as_str(), differences[0].field.as_str()), ("root", "mode"));
     }
 
     #[test]
