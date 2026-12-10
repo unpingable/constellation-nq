@@ -1493,9 +1493,11 @@ Afterwards:
 
 - the store opens, and `nq admin validate --full` and `nq doctor` list the
   disposition under `inadmissible_artifact_dispositions` on every run;
-- the first open validates all history, whatever validation watermark is
-  beside the database: a watermark applies only to the exact disposition
-  chain it was written under. That open writes a new one;
+- a validation watermark applies only to the exact disposition chain it was
+  written under, so whatever watermark is beside the database stops applying
+  and every open validates all history. Run `nq admin validate --full` next:
+  it writes a watermark bound to the new chain, and opens are incremental
+  again;
 - backup and restore receipts list the disposition and report
   `full_replay_available: false`, because the excluded artifact is refused
   for replay although its bytes are preserved;
