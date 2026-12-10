@@ -415,11 +415,17 @@ power loss, broad migration and provider coverage, and live acceptance.
   bound to the exact disposition chain it was written under and applies to no
   other, so a covered artifact is never accepted on the strength of a
   disposition that has since changed or gone. A disposition excludes no
-  history row from certification: when dispositions were only appended since
-  a watermark was written (its chain is a strict prefix of the stored one),
-  the full validation that follows still compares every history row that
-  watermark certified and refuses a rewrite. Recording plans, appends and
-  re-verifies in one transaction; the preview runs the same plan.
+  history row from certification. The comparison of stored history with what
+  a watermark certified is made where a watermark is recorded: by `nq admin
+  validate --full` and by a writable engine open that records one. When
+  dispositions were only appended since the watermark was written (its chain
+  is a strict prefix of the stored one), those paths still make the
+  comparison and refuse a rewrite. Other opens never make it, with or without
+  a disposition: under an applicable watermark they validate only the rows
+  beyond it, and after an append they validate all history by its own rules
+  without comparing. That is the store's behaviour before dispositions
+  existed. Recording plans, appends and re-verifies in one transaction; the
+  preview runs the same plan.
 - **Persisted facts only.** Validation compares the artifact's recorded
   build, the admission row and the build preimages pinned in the record as the
   exact text that was hashed. It reads no kernel release, evaluator digest or
@@ -429,12 +435,15 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Falsifiers.** A store that opens with an undisposed artifact whose build
   differs from its admission; a disposition accepted when anything but the
   kernel release differs; a disposed artifact that qualifies or replays; a
-  store that opens after a disposition was edited, re-pointed or removed, on
-  any open path and with any sidecar present; a rewrite of a history row
-  certified before a disposition was appended that the next open or `validate
-  --full` accepts with that sidecar still in place; a validation, backup,
-  restore or archive verification report that omits a stored disposition,
-  claims full replay beside one or counts the disposed artifact as reopened; a
+  store that opens after a disposition was removed, re-pointed or edited so
+  that it no longer verifies, on any open path and with any sidecar present;
+  a rewrite of a history row certified before a disposition was appended that
+  `validate --full` or a watermark-recording open accepts with that sidecar
+  still in place (a read-only open accepting it is not a falsifier); a
+  validation, backup, restore or archive verification report that omits a
+  stored disposition, claims full replay beside one or counts the disposed
+  artifact as reopened; an archive verification receipt printed for a
+  supported store that `observations export` cannot read; a
   disposition that stops verifying under another kernel or evaluator; a row
   left behind by a refused record; a preview that succeeds where recording
   refuses on the same store.
@@ -447,8 +456,8 @@ power loss, broad migration and provider coverage, and live acceptance.
   the artifact, a sidecar that predates the disposition, a certified status
   row rewritten beside a first and a second appended disposition, and a
   refused record beside a stored disposition that no longer verifies. Unit
-  fixtures cover the backup and restore receipt and the archive verification
-  report.
+  fixtures cover the backup and restore receipt, the archive verification
+  report and its worst-case receipt size.
   [Receipt fixture](../crates/nq-app/src/cli.rs) ·
   [Archive report fixture](../crates/nq-app/src/archive.rs) ·
   [Engine fixture](../crates/nq-core/src/engine/tests/inadmissible_disposition.rs) ·
@@ -458,10 +467,16 @@ power loss, broad migration and provider coverage, and live acceptance.
   binaries refuse a store that carries it. The record is not signed: an editor
   with raw write access who lifts the triggers and rewrites a row consistently
   can forge one only where the same machine predicate holds for that artifact.
-  Keep the command's receipt off the host to detect that. The earlier
-  certification is compared only across an append: a watermark whose chain is
-  not a prefix of the stored one certifies nothing here, exactly as a removed
-  sidecar does. The archive report fixture builds its disposition by hand;
+  Keep the command's receipt off the host to detect that. A record rewritten
+  that consistently still verifies; only its chain stops matching the
+  sidecar. The earlier certification is compared only across an append: a
+  watermark whose chain is not a prefix of the stored one certifies nothing
+  here, exactly as a removed sidecar does. The archive verification report
+  names each disposition by sequence, identity and artifact only. Its receipt
+  is guaranteed to fit the 65,536-byte reader of `observations export` for up
+  to 200 dispositions; the store sets no limit, and beyond what fits
+  `archive-verify` refuses to print a receipt. The archive report fixture
+  builds its disposition by hand;
   no unit fixture archives a store that carries one. Rollover and restore of
   such a store are not yet exercised.
   [Procedure](OPERATIONS.md#set-aside-an-inadmissible-diagnostic-artifact)

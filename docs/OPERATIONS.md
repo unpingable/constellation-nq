@@ -1502,14 +1502,22 @@ Afterwards:
   the history it certified, reports `"prior_certification": "compared"`, and
   refuses if a certified row changed. A watermark written by a binary with
   other store validation rules is not compared, with or without a
-  disposition, and the report says `"none"`;
+  disposition, and the report says `"none"`. Only `validate --full` and
+  opens that record a watermark make this comparison. A read-only command
+  such as `nq doctor` or `diagnostics qualify` validates history by its own
+  rules and does not compare it with an earlier certification, as before;
 - backup and restore receipts list the disposition and report
   `full_replay_available: false`, because the excluded artifact is refused
   for replay although its bytes are preserved;
 - `nq admin archive-verify` lists the disposition under
-  `historical_inadmissible_artifact_dispositions`, counts the artifact under
+  `historical_inadmissible_artifact_dispositions` by sequence, disposition id
+  and artifact id, counts the artifact under
   `historical_diagnostic_artifacts_refused_inadmissible` and leaves it out of
-  `historical_diagnostic_artifacts_reopened`;
+  `historical_diagnostic_artifacts_reopened`. The reason and authorization
+  are not in that report; read them with `diagnostics inspect`. The printed
+  receipt stays within what `observations export` reads for up to 200
+  dispositions. Past what fits, `archive-verify` fails after verifying and
+  prints no receipt;
 - `diagnostics inspect` shows the artifact with
   `"admissibility": "excluded_inadmissible_evidence"`, and `diagnostics
   export` writes its exact bytes with a notice on standard error;
@@ -1521,8 +1529,9 @@ Afterwards:
 
 The record pins the two build preimages it compared. Later validation checks
 those against the stored artifact and admission only, so it holds across
-kernel and evaluator upgrades. Editing or removing the record makes the store
-refuse again on every open, with or without a watermark. A binary without this
+kernel and evaluator upgrades. Removing the record, or editing it so that it
+no longer verifies, makes the store refuse again on every open, with or
+without a watermark. A binary without this
 command refuses a store that carries a
 disposition, so a rollback of the evaluator needs a restore of the
 pre-disposition backup.
