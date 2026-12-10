@@ -4675,6 +4675,7 @@ pub fn reopen_diagnostic_artifact(
     store: &Store,
     artifact_id: &Sha256Digest,
 ) -> Result<SupportedDiagnosticExecution, EngineError> {
+    refuse_inadmissible_use(store, artifact_id, "replay, support or any admitted conclusion")?;
     let DiagnosticArtifactLookup::Found(access) =
         store.diagnostic_artifact(artifact_id, SUPPORTED_DIAGNOSTIC_EXECUTION_SCHEMAS)?
     else {
@@ -4736,6 +4737,7 @@ pub fn qualify_diagnostic_admission(
     artifact_id: &Sha256Digest,
 ) -> Result<DiagnosticAdmissionProvenanceV1, EngineError> {
     validate_semantic_history_since_open(store)?;
+    refuse_inadmissible_use(store, artifact_id, "qualification")?;
     let DiagnosticArtifactLookup::Found(access) =
         store.diagnostic_artifact(artifact_id, SUPPORTED_DIAGNOSTIC_EXECUTION_SCHEMAS)?
     else {
@@ -4941,6 +4943,10 @@ pub struct DiagnosticArtifactHistoryVerification {
     pub unsupported_available: usize,
     /// Unsupported-schema commitments whose bytes are explicitly unavailable.
     pub unsupported_committed_unavailable: usize,
+    /// Every verified inadmissible-artifact disposition the validated store
+    /// carries. A disposed artifact is counted above as retained custody; it
+    /// supports no admitted conclusion.
+    pub inadmissible_dispositions: Vec<InadmissibleArtifactDisclosure>,
 }
 
 /// Exhaustively verify diagnostic-artifact commitments without fabricating
@@ -4960,20 +4966,22 @@ pub fn validate_diagnostic_artifact_history(
         supported_committed_unavailable: 0,
         unsupported_available: 0,
         unsupported_committed_unavailable: 0,
+        inadmissible_dispositions: Vec::new(),
     };
+    // Dispositions are verified first and in full, so an edited, removed or
+    // mis-targeted one refuses before any artifact is set aside under it.
+    let dispositions = validate_inadmissible_artifact_dispositions(store)?;
     let mut after = None;
     loop {
         let commitments = store
             .diagnostic_artifact_commitments_bounded(nq_store::MAX_PUBLIC_QUERY_ROWS, after)?;
-        if commitments.is_empty() {
-            return Ok(verification);
-        }
         let page_len = commitments.len();
         for commitment in commitments {
             after = Some(commitment.artifact_sequence);
             validate_diagnostic_artifact_commitment(store, &commitment, &mut verification)?;
         }
         if page_len < nq_store::MAX_PUBLIC_QUERY_ROWS as usize {
+            verification.inadmissible_dispositions = dispositions;
             return Ok(verification);
         }
     }
@@ -4994,7 +5002,7 @@ fn validate_diagnostic_artifact_commitment(
             commitment.artifact_id
         )));
     };
-    validate_diagnostic_artifact_access(store, &access, verification)
+    validate_diagnostic_artifact_access(store, &access, verification, None)
 }
 
 /// Count one byte-verified access and prove its supported contract and any
@@ -5004,6 +5012,7 @@ fn validate_diagnostic_artifact_access(
     store: &Store,
     access: &nq_store::DiagnosticArtifactAccess,
     verification: &mut DiagnosticArtifactHistoryVerification,
+    candidate: Option<&nq_store::InadmissibleArtifactDispositionV1>,
 ) -> Result<(), EngineError> {
     let commitment = &access.commitment;
     match (&access.schema_support, &access.byte_state) {
@@ -5054,8 +5063,14 @@ fn validate_diagnostic_artifact_access(
                         commitment.artifact_id
                     )));
                 }
-                let local_v2_context =
-                    validate_local_v2_provider_correspondence(store, &artifact, &run)?;
+                let local_v2_context = validate_local_v2_provider_correspondence(
+                    store, &artifact, &run, commitment, candidate,
+                )?;
+                if let Some(disclosure) = &local_v2_context.disposition {
+                    verification
+                        .inadmissible_dispositions
+                        .push(disclosure.clone());
+                }
                 if let Some(evaluation_id) = evaluation_id {
                     let admitted =
                                 store.admitted_collection_for_run(run_id)?.ok_or_else(|| {
@@ -5177,13 +5192,19 @@ pub fn validate_diagnostic_artifact_history_since(
         supported_committed_unavailable: 0,
         unsupported_available: 0,
         unsupported_committed_unavailable: 0,
+        inadmissible_dispositions: Vec::new(),
     };
+    // Dispositions are administration-scale and never covered by a
+    // watermark: each is re-verified, with its artifact's closure, on every
+    // open.
+    let dispositions = validate_inadmissible_artifact_dispositions(store)?;
     for artifact_id in store.diagnostic_artifact_ids_since(frontier)? {
         let artifact_id = Sha256Digest::parse(artifact_id).map_err(|error| {
             EngineError::Invariant(format!("diagnostic artifact identity: {error}"))
         })?;
         validate_diagnostic_artifact_closure(store, &artifact_id, &mut verification)?;
     }
+    verification.inadmissible_dispositions = dispositions;
     Ok(verification)
 }
 
@@ -5201,10 +5222,489 @@ fn validate_diagnostic_artifact_closure(
             "diagnostic artifact {artifact_id} is not committed"
         )));
     };
-    validate_diagnostic_artifact_access(store, &access, verification)
+    validate_diagnostic_artifact_access(store, &access, verification, None)
+}
+
+/// What one verified disposition discloses in every validation report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct InadmissibleArtifactDisclosure {
+    /// Digest of the disposition document; `None` for a dry-run candidate.
+    pub disposition_id: Option<String>,
+    /// Position in the store's disposition chain.
+    pub sequence: u64,
+    /// The one artifact set aside.
+    pub artifact_id: String,
+    /// The acquisition that owns it and stays fenced.
+    pub acquisition_id: Option<String>,
+    /// Its origin run.
+    pub run_id: String,
+    /// The admission it was emitted under.
+    pub admission_id: String,
+    /// Why it is inadmissible.
+    pub classification: String,
+    /// The machine predicate that held.
+    pub predicate: String,
+    /// Build derived from the admission as persisted.
+    pub admitted_build_digest: String,
+    /// Build the artifact recorded.
+    pub recorded_build_digest: String,
+    /// Kernel release pinned for the admitted build.
+    pub admitted_platform_runtime_version: String,
+    /// Kernel release pinned for the recorded build.
+    pub recorded_platform_runtime_version: String,
+    /// Uses the artifact is refused for.
+    pub excluded_from: Vec<String>,
+    /// Operator's reason.
+    pub reason: String,
+    /// Operator's authorization reference.
+    pub authorization: String,
+    /// When it was recorded.
+    pub recorded_at: String,
+}
+
+/// The persisted facts a disposition is judged against. Nothing here comes
+/// from the validating process.
+struct DispositionFacts<'a> {
+    artifact_id: &'a str,
+    canonical_bytes_sha256: &'a str,
+    recorded_build: &'a SemanticIdentityV1,
+    run_id: &'a str,
+    provider_intake_id: &'a str,
+    acquisition_id: Option<&'a str>,
+    admission: &'a nq_store::AdmissionRow,
+}
+
+/// The admissibility predicate, over persisted facts only: the disposition
+/// names exactly this artifact, bytes, run, intake, acquisition and
+/// admission; its pinned preimages hash to their digests and differ only in
+/// `platform_runtime_version`; the admitted preimage is the admission row as
+/// persisted; and the recorded digest is the build the artifact carries.
+fn verify_inadmissible_disposition(
+    document: &nq_store::InadmissibleArtifactDispositionV1,
+    disposition_id: Option<&str>,
+    facts: &DispositionFacts<'_>,
+) -> Result<InadmissibleArtifactDisclosure, String> {
+    if document.artifact_id != facts.artifact_id {
+        return Err(format!("it names artifact {}", document.artifact_id));
+    }
+    if document.artifact_canonical_bytes_sha256 != facts.canonical_bytes_sha256 {
+        return Err("it names other canonical artifact bytes".into());
+    }
+    if document.run_id != facts.run_id || document.provider_intake_id != facts.provider_intake_id {
+        return Err("it names another run or provider intake".into());
+    }
+    if document.acquisition_id.as_deref() != facts.acquisition_id {
+        return Err("it names another acquisition".into());
+    }
+    if document.admission_id != facts.admission.admission_id {
+        return Err("it names another admission".into());
+    }
+    let (admitted, recorded) = document.predicate.verify_pinned()?;
+    let admission = facts.admission;
+    if admitted.artifact_digest != admission.evaluator_artifact_digest
+        || admitted.artifact_identity_method != admission.artifact_identity_method
+        || admitted.evaluator_source_digest != admission.evaluator_source_digest
+        || admitted.platform_runtime_version != admission.platform_runtime_version
+        || admitted.target_triple != admission.target_triple
+    {
+        return Err(format!(
+            "its admitted build preimage is not admission {} as persisted",
+            admission.admission_id
+        ));
+    }
+    if facts.recorded_build.id != nq_store::PINNED_BUILD_ID
+        || facts.recorded_build.version != nq_store::PINNED_BUILD_VERSION
+        || facts.recorded_build.digest.as_str() != document.predicate.recorded_build_digest
+    {
+        return Err(format!(
+            "the artifact records producer.build {}, not the pinned {}",
+            facts.recorded_build.digest, document.predicate.recorded_build_digest
+        ));
+    }
+    Ok(InadmissibleArtifactDisclosure {
+        disposition_id: disposition_id.map(str::to_owned),
+        sequence: document.sequence,
+        artifact_id: document.artifact_id.clone(),
+        acquisition_id: document.acquisition_id.clone(),
+        run_id: document.run_id.clone(),
+        admission_id: document.admission_id.clone(),
+        classification: document.classification.clone(),
+        predicate: document.predicate.id.clone(),
+        admitted_build_digest: document.predicate.admitted_build_digest.clone(),
+        recorded_build_digest: document.predicate.recorded_build_digest.clone(),
+        admitted_platform_runtime_version: admitted.platform_runtime_version,
+        recorded_platform_runtime_version: recorded.platform_runtime_version,
+        excluded_from: document.excluded_from.clone(),
+        reason: document.reason.clone(),
+        authorization: document.authorization.clone(),
+        recorded_at: document.recorded_at.clone(),
+    })
+}
+
+/// Verify every disposition of the store: its row, digest and chain (store
+/// level), then its artifact's complete closure with the pinned comparison
+/// standing in for the admitted-build check and nothing else relaxed.
+///
+/// # Errors
+///
+/// Returns when a disposition was edited, removed from the chain, names an
+/// artifact it does not fit, or its artifact fails any other integrity check.
+pub fn validate_inadmissible_artifact_dispositions(
+    store: &Store,
+) -> Result<Vec<InadmissibleArtifactDisclosure>, EngineError> {
+    let mut disclosures = Vec::new();
+    for disposition in store.inadmissible_artifact_dispositions()? {
+        let artifact_id = Sha256Digest::parse(disposition.document.artifact_id.clone())
+            .map_err(|error| {
+                EngineError::Invariant(format!(
+                    "inadmissible-artifact disposition {} names an invalid artifact: {error}",
+                    disposition.disposition_id
+                ))
+            })?;
+        let mut verification = DiagnosticArtifactHistoryVerification::default();
+        validate_diagnostic_artifact_closure(store, &artifact_id, &mut verification)?;
+        let [disclosure] = &verification.inadmissible_dispositions[..] else {
+            return Err(EngineError::Invariant(format!(
+                "inadmissible-artifact disposition {} names {artifact_id}, which is not an available locally produced v2 artifact",
+                disposition.disposition_id
+            )));
+        };
+        disclosures.push(disclosure.clone());
+    }
+    Ok(disclosures)
+}
+
+/// The verified disposition of one artifact, for reads that must disclose
+/// it (inspection and export). `None` when the artifact is not disposed.
+///
+/// # Errors
+///
+/// Returns when the disposition or the artifact's closure fails to verify.
+pub fn inadmissible_artifact_disclosure(
+    store: &Store,
+    artifact_id: &Sha256Digest,
+) -> Result<Option<InadmissibleArtifactDisclosure>, EngineError> {
+    if store
+        .inadmissible_artifact_disposition(artifact_id.as_str())?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut verification = DiagnosticArtifactHistoryVerification::default();
+    validate_diagnostic_artifact_closure(store, artifact_id, &mut verification)?;
+    Ok(verification.inadmissible_dispositions.into_iter().next())
+}
+
+/// Refuse an admitted use of an artifact that a disposition set aside. The
+/// artifact stays inspectable and exportable.
+fn refuse_inadmissible_use(
+    store: &Store,
+    artifact_id: &Sha256Digest,
+    purpose: &str,
+) -> Result<(), EngineError> {
+    if let Some(disposition) = store.inadmissible_artifact_disposition(artifact_id.as_str())? {
+        return Err(EngineError::DiagnosticUnsupported(format!(
+            "diagnostic artifact {artifact_id} is excluded as inadmissible evidence by disposition {} ({}); it remains inspectable and exportable but is refused for {purpose}",
+            disposition.disposition_id, disposition.document.classification
+        )));
+    }
+    Ok(())
+}
+
+/// The local actor and evaluator recording a disposition now. Receipt
+/// material only; validation never compares it with anything.
+#[must_use]
+pub fn current_disposition_recorder() -> nq_store::DispositionRecorderV1 {
+    let evaluator = crate::evaluator_identity::resolved().ok();
+    nq_store::DispositionRecorderV1 {
+        uid: nix::unistd::Uid::effective().as_raw(),
+        gid: nix::unistd::Gid::effective().as_raw(),
+        login_hint: std::env::var("LOGNAME")
+            .ok()
+            .filter(|value| value.len() <= 128),
+        nq_version: env!("CARGO_PKG_VERSION").to_owned(),
+        evaluator_artifact_digest: evaluator
+            .as_ref()
+            .map(|evaluator| evaluator.artifact_digest().as_str().to_owned()),
+        platform_runtime_version: evaluator
+            .as_ref()
+            .map(|evaluator| evaluator.platform_runtime_version().to_owned()),
+    }
+}
+
+/// Operator inputs to one disposition.
+#[derive(Clone, Debug)]
+pub struct InadmissibleDispositionRequest {
+    /// The one artifact to set aside.
+    pub artifact_id: Sha256Digest,
+    /// The kernel release the artifact's producer ran on. With the source
+    /// admission as persisted it must reproduce the recorded build exactly.
+    pub recorded_platform_runtime_version: String,
+    /// Why the artifact is being set aside.
+    pub reason: String,
+    /// Reference to the authorization for this disposition.
+    pub authorization: String,
+    /// Who and what recorded it (receipt only).
+    pub recorder: nq_store::DispositionRecorderV1,
+    /// RFC3339 record time.
+    pub recorded_at: String,
+}
+
+/// The evaluated predicate and the exact document a disposition would append.
+#[derive(Clone, Debug, Serialize)]
+pub struct InadmissibleDispositionPlan {
+    /// How the artifact validates today, with no disposition.
+    pub refusal_without_disposition: String,
+    /// The predicate result and what validation will disclose.
+    pub disclosure: InadmissibleArtifactDisclosure,
+    /// Every check evaluated, each of which held.
+    pub predicate_checks: Vec<String>,
+    /// The document to append.
+    pub document: nq_store::InadmissibleArtifactDispositionV1,
+    /// Digest of that document.
+    pub disposition_id: String,
+}
+
+/// Evaluate the admissibility predicate for one committed artifact without
+/// writing. Record time additionally requires that this evaluator derives
+/// the admitted build to the pinned digest, so the pin is the encoding the
+/// artifact was judged under; later validation re-verifies only the pin.
+///
+/// # Errors
+///
+/// Refuses an artifact that is not an available local v2 artifact, is
+/// already disposed, validates as admitted, or differs from its admission in
+/// anything other than the kernel release of its producer build.
+pub fn plan_inadmissible_artifact_disposition(
+    store: &Store,
+    request: &InadmissibleDispositionRequest,
+) -> Result<InadmissibleDispositionPlan, EngineError> {
+    let refuse = |reason: String| EngineError::DiagnosticUnsupported(reason);
+    let artifact_id = &request.artifact_id;
+    let DiagnosticArtifactLookup::Found(access) =
+        store.diagnostic_artifact(artifact_id, SUPPORTED_DIAGNOSTIC_EXECUTION_SCHEMAS)?
+    else {
+        return Err(refuse(format!(
+            "diagnostic artifact {artifact_id} is not committed"
+        )));
+    };
+    let (
+        DiagnosticArtifactOrigin::Local { run_id, .. },
+        DiagnosticArtifactSchemaSupport::Supported,
+        DiagnosticArtifactByteState::VerifiedAvailable { canonical_bytes },
+    ) = (
+        &access.commitment.origin,
+        &access.schema_support,
+        &access.byte_state,
+    )
+    else {
+        return Err(refuse(format!(
+            "diagnostic artifact {artifact_id} is not an available locally produced artifact of a supported contract"
+        )));
+    };
+    let SupportedDiagnosticExecution::V2(artifact) =
+        decode_verified_diagnostic_artifact(artifact_id, canonical_bytes)?
+    else {
+        return Err(refuse(format!(
+            "diagnostic artifact {artifact_id} is not a v2 execution"
+        )));
+    };
+    let existing = store.inadmissible_artifact_dispositions()?;
+    if existing
+        .iter()
+        .any(|disposition| disposition.document.artifact_id == artifact_id.as_str())
+    {
+        return Err(refuse(format!(
+            "diagnostic artifact {artifact_id} already has a disposition"
+        )));
+    }
+    let refusal_without_disposition = match validate_diagnostic_artifact_access(
+        store,
+        &access,
+        &mut DiagnosticArtifactHistoryVerification::default(),
+        None,
+    ) {
+        Ok(()) => {
+            return Err(refuse(format!(
+                "diagnostic artifact {artifact_id} validates as admitted evidence; there is nothing to dispose"
+            )));
+        }
+        Err(error) => error.to_string(),
+    };
+    let run = store.watcher_run_outcome(run_id)?.ok_or_else(|| {
+        refuse(format!(
+            "diagnostic artifact {artifact_id} origin run {run_id} is missing"
+        ))
+    })?;
+    let admission_id = run.admission_id.as_deref().ok_or_else(|| {
+        refuse(format!(
+            "diagnostic artifact {artifact_id} has no source admission"
+        ))
+    })?;
+    let admission = store.admission(admission_id)?.ok_or_else(|| {
+        refuse(format!(
+            "diagnostic artifact {artifact_id} source admission {admission_id} is missing"
+        ))
+    })?;
+    let [provider_intake_id] = artifact
+        .inputs
+        .received
+        .iter()
+        .map(|input| input.provider_intake_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()[..]
+    else {
+        return Err(refuse(format!(
+            "diagnostic artifact {artifact_id} does not identify exactly one received provider intake"
+        )));
+    };
+    let preimage = |platform_runtime_version: &str| -> Result<String, EngineError> {
+        let bytes = nq_protocol::canonical_json_bytes(&json!({
+            "schema": nq_store::PINNED_BUILD_PREIMAGE_SCHEMA,
+            "artifact_digest": admission.evaluator_artifact_digest,
+            "artifact_identity_method": admission.artifact_identity_method,
+            "target_triple": admission.target_triple,
+            "platform_runtime_version": platform_runtime_version,
+            "evaluator_source_digest": admission.evaluator_source_digest,
+        }))
+        .map_err(|error| EngineError::Canonical(error.to_string()))?;
+        String::from_utf8(bytes).map_err(|error| EngineError::Canonical(error.to_string()))
+    };
+    let admitted_build_preimage = preimage(&admission.platform_runtime_version)?;
+    let recorded_build_preimage = preimage(&request.recorded_platform_runtime_version)?;
+    let admitted_build_digest =
+        nq_protocol::sha256_bytes(admitted_build_preimage.as_bytes()).into_string();
+    let recorded_build_digest =
+        nq_protocol::sha256_bytes(recorded_build_preimage.as_bytes()).into_string();
+    // Record-time only: the pinned encoding is the one this evaluator's own
+    // historical derivation uses for the admission.
+    let derived = local_v2_historical_surface(
+        &artifact.profile,
+        &artifact.question,
+        &admission.evaluator_artifact_digest,
+        &admission.evaluator_source_digest,
+        &admission.artifact_identity_method,
+        &admission.target_triple,
+        &admission.platform_runtime_version,
+        &admission.protocol_version,
+    )?
+    .build;
+    if derived.id != nq_store::PINNED_BUILD_ID
+        || derived.version != nq_store::PINNED_BUILD_VERSION
+        || derived.digest.as_str() != admitted_build_digest
+    {
+        return Err(refuse(format!(
+            "this evaluator derives admission {admission_id} to build {} {} {}, which the {} pin does not reproduce",
+            derived.id,
+            derived.version,
+            derived.digest,
+            nq_store::PINNED_BUILD_PREIMAGE_SCHEMA
+        )));
+    }
+    if artifact.producer.build.digest.as_str() != recorded_build_digest {
+        return Err(refuse(format!(
+            "diagnostic artifact {artifact_id} records producer.build {}, which is not admission {admission_id} with only platform_runtime_version replaced by {:?} ({recorded_build_digest}); refusal without a disposition: {refusal_without_disposition}",
+            artifact.producer.build.digest, request.recorded_platform_runtime_version
+        )));
+    }
+    let acquisition = store.local_successor_acquisition_for_run(run_id)?;
+    let document = nq_store::InadmissibleArtifactDispositionV1 {
+        schema: nq_store::INADMISSIBLE_DISPOSITION_SCHEMA.to_owned(),
+        sequence: existing.len() as u64 + 1,
+        previous_disposition_id: existing.last().map(|last| last.disposition_id.clone()),
+        store_genesis_id: store.sole_genesis_id()?,
+        artifact_id: artifact_id.as_str().to_owned(),
+        artifact_canonical_bytes_sha256: access.commitment.canonical_bytes_sha256.as_str().to_owned(),
+        run_id: run_id.clone(),
+        provider_intake_id: provider_intake_id.to_owned(),
+        acquisition_id: acquisition.map(|acquisition| acquisition.acquisition_id),
+        admission_id: admission_id.to_owned(),
+        classification: nq_store::INADMISSIBLE_CLASSIFICATION.to_owned(),
+        predicate: nq_store::ProducerBuildPredicateV1 {
+            id: nq_store::PRODUCER_BUILD_PREDICATE.to_owned(),
+            build_identity_id: nq_store::PINNED_BUILD_ID.to_owned(),
+            build_identity_version: nq_store::PINNED_BUILD_VERSION.to_owned(),
+            preimage_digest_method: nq_store::PREIMAGE_DIGEST_METHOD.to_owned(),
+            differing_field: nq_store::INADMISSIBLE_DIFFERING_FIELD.to_owned(),
+            admitted_build_preimage,
+            admitted_build_digest,
+            recorded_build_preimage,
+            recorded_build_digest,
+        },
+        excluded_from: nq_store::INADMISSIBLE_EXCLUDED_FROM.map(str::to_owned).to_vec(),
+        preserved: nq_store::INADMISSIBLE_PRESERVED.map(str::to_owned).to_vec(),
+        reason: request.reason.clone(),
+        authorization: request.authorization.clone(),
+        recorder: request.recorder.clone(),
+        recorded_at: request.recorded_at.clone(),
+    };
+    // Every other integrity property of the artifact, with the candidate
+    // standing exactly where the stored disposition will.
+    let mut verification = DiagnosticArtifactHistoryVerification::default();
+    validate_diagnostic_artifact_access(store, &access, &mut verification, Some(&document))
+        .map_err(|error| {
+            refuse(format!(
+                "diagnostic artifact {artifact_id} fails validation beyond its producer build, so it cannot be disposed: {error}"
+            ))
+        })?;
+    let [disclosure] = &verification.inadmissible_dispositions[..] else {
+        return Err(EngineError::Invariant(
+            "disposition candidate was not evaluated".into(),
+        ));
+    };
+    let disposition_id = canonical(&document)?.digest().to_owned();
+    Ok(InadmissibleDispositionPlan {
+        refusal_without_disposition,
+        disclosure: disclosure.clone(),
+        predicate_checks: [
+            "artifact bytes hash to their commitment and reopen under the v2 contract",
+            "disposition names exactly this artifact, its canonical bytes, run, provider intake, acquisition and admission",
+            "admitted build preimage is the source admission as persisted and hashes to the admitted build",
+            "recorded build preimage hashes to the producer.build the artifact carries",
+            "the two preimages differ in platform_runtime_version and in nothing else",
+            "this evaluator derives the admitted build to the pinned digest (record time only)",
+            "every other closure check passes: origin run, provider intake and raw custody, admitted judging context, node, cohort, question, scope, vantage, state model, evaluator, threshold policy, projection, clock, limitations, nonclaims, selection, capture and admission rules, timing, and evaluation or run-only correspondence",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        document,
+        disposition_id,
+    })
+}
+
+/// Evaluate the predicate and append the disposition, then re-verify the
+/// whole disposition chain from the stored rows.
+///
+/// # Errors
+///
+/// As [`plan_inadmissible_artifact_disposition`], or when the append or the
+/// read-back verification fails.
+pub fn record_inadmissible_artifact_disposition(
+    store: &mut Store,
+    request: &InadmissibleDispositionRequest,
+) -> Result<InadmissibleDispositionPlan, EngineError> {
+    let mut plan = plan_inadmissible_artifact_disposition(store, request)?;
+    let recorded = store.record_inadmissible_artifact_disposition(&plan.document)?;
+    if recorded.disposition_id != plan.disposition_id {
+        return Err(EngineError::Invariant(
+            "recorded disposition differs from its plan".into(),
+        ));
+    }
+    let disclosures = validate_inadmissible_artifact_dispositions(store)?;
+    plan.disclosure = disclosures
+        .into_iter()
+        .find(|disclosure| disclosure.disposition_id.as_deref() == Some(&plan.disposition_id))
+        .ok_or_else(|| {
+            EngineError::Invariant("recorded disposition did not read back".into())
+        })?;
+    Ok(plan)
 }
 
 struct LocalV2HistoryContext {
+    /// Set when the artifact's `producer.build` was verified against a
+    /// disposition's pinned comparison instead of the admitted build.
+    disposition: Option<InadmissibleArtifactDisclosure>,
     provider_intake: ProviderIntakeRecordV1,
     capture_policy: SemanticIdentityV1,
     admission_rule: SemanticIdentityV1,
@@ -5218,6 +5718,8 @@ fn validate_local_v2_provider_correspondence(
     store: &Store,
     artifact: &SupportedDiagnosticExecution,
     run: &nq_store::WatcherRunOutcomeRow,
+    commitment: &nq_store::DiagnosticArtifactCommitment,
+    candidate: Option<&nq_store::InadmissibleArtifactDispositionV1>,
 ) -> Result<LocalV2HistoryContext, EngineError> {
     let SupportedDiagnosticExecution::V2(artifact) = artifact else {
         return Err(EngineError::DiagnosticUnsupported(
@@ -5514,9 +6016,49 @@ fn validate_local_v2_provider_correspondence(
     if artifact.producer.node_id != node_id {
         substitutions.push("producer.node_id");
     }
-    if artifact.producer.build != historical_surface.build {
-        substitutions.push("producer.build");
-    }
+    // The one check a disposition replaces: an undisposed artifact must
+    // carry the admission-derived build; a disposed one must carry exactly
+    // the build its disposition pinned. Every other comparison is unchanged.
+    let stored_disposition = match candidate {
+        Some(_) => None,
+        None => store.inadmissible_artifact_disposition(commitment.artifact_id.as_str())?,
+    };
+    let disposition = match candidate.or(stored_disposition.as_ref().map(|stored| &stored.document)) {
+        None => {
+            if artifact.producer.build != historical_surface.build {
+                substitutions.push("producer.build");
+            }
+            None
+        }
+        Some(document) => {
+            let acquisition = store.local_successor_acquisition_for_run(run_id)?;
+            Some(
+                verify_inadmissible_disposition(
+                    document,
+                    stored_disposition
+                        .as_ref()
+                        .map(|stored| stored.disposition_id.as_str()),
+                    &DispositionFacts {
+                        artifact_id: commitment.artifact_id.as_str(),
+                        canonical_bytes_sha256: commitment.canonical_bytes_sha256.as_str(),
+                        recorded_build: &artifact.producer.build,
+                        run_id,
+                        provider_intake_id,
+                        acquisition_id: acquisition
+                            .as_ref()
+                            .map(|acquisition| acquisition.acquisition_id.as_str()),
+                        admission: &admission,
+                    },
+                )
+                .map_err(|reason| {
+                    EngineError::Invariant(format!(
+                        "inadmissible-artifact disposition of {} does not verify: {reason}",
+                        commitment.artifact_id
+                    ))
+                })?,
+            )
+        }
+    };
     if artifact.producer.cohort != historical_surface.cohort {
         substitutions.push("producer.cohort");
     }
@@ -5651,6 +6193,7 @@ fn validate_local_v2_provider_correspondence(
         }
     }
     Ok(LocalV2HistoryContext {
+        disposition,
         provider_intake,
         capture_policy,
         admission_rule,
@@ -14412,6 +14955,7 @@ fn parse_severity(value: &str) -> Result<Severity, EngineError> {
 
 #[cfg(test)]
 mod tests {
+    mod inadmissible_disposition;
     mod mixed_replay;
 
     include!("current_report_preparation_tests.rs");

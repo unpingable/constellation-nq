@@ -41,6 +41,14 @@ pub use settlement::{
     NotificationDisposition, SettlementProvenance, SettlementReceipt, SettlementRequest,
     SettlementTargets,
 };
+mod inadmissible;
+pub use inadmissible::{
+    DIFFERING_FIELD as INADMISSIBLE_DIFFERING_FIELD, DispositionRecorderV1, EXCLUDED_FROM as INADMISSIBLE_EXCLUDED_FROM,
+    INADMISSIBLE_CLASSIFICATION, INADMISSIBLE_DISPOSITION_SCHEMA, InadmissibleArtifactDisposition,
+    InadmissibleArtifactDispositionV1, PINNED_BUILD_ID, PINNED_BUILD_PREIMAGE_SCHEMA, PINNED_BUILD_VERSION,
+    PREIMAGE_DIGEST_METHOD, PRESERVED as INADMISSIBLE_PRESERVED, PRODUCER_BUILD_PREDICATE, PinnedBuildFields,
+    ProducerBuildPredicateV1,
+};
 mod replay_index;
 pub use replay_index::{ReplayActivation, ReplayIndexBuilder, ReplayProjectionCommitment, RolloverFence, REPLAY_PROJECTION_SCHEMA, index_path as replay_index_path};
 pub use retention::{
@@ -219,6 +227,20 @@ static EXPECTED_REPLAY_SCHEMA_FINGERPRINT: LazyLock<Result<String, String>> = La
     connection.execute_batch(SCHEMA).map_err(|error| error.to_string())?;
     connection.execute_batch(replay_index::ACTIVATION_SCHEMA).map_err(|error| error.to_string())?;
     schema_fingerprint(&connection).map_err(|error| error.to_string())
+});
+/// The base and replay fingerprints of a store that also carries the
+/// inadmissible-artifact disposition extension.
+static EXPECTED_DISPOSITION_SCHEMA_FINGERPRINTS: LazyLock<Result<(String, String), String>> = LazyLock::new(|| {
+    let fingerprint = |replay: bool| {
+        let connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        connection.execute_batch(SCHEMA).map_err(|error| error.to_string())?;
+        if replay {
+            connection.execute_batch(replay_index::ACTIVATION_SCHEMA).map_err(|error| error.to_string())?;
+        }
+        connection.execute_batch(inadmissible::SCHEMA).map_err(|error| error.to_string())?;
+        schema_fingerprint(&connection).map_err(|error| error.to_string())
+    };
+    Ok((fingerprint(false)?, fingerprint(true)?))
 });
 static EXPECTED_SCHEMA_V3_FINGERPRINT: LazyLock<Result<String, String>> = LazyLock::new(|| {
     let connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
@@ -3227,14 +3249,18 @@ impl Store {
         {
             return Err(StoreError::Integrity("invalid rollover fence".into()));
         }
-        let fingerprint = if replay_index::has_schema(&self.connection)? {
-            &*EXPECTED_REPLAY_SCHEMA_FINGERPRINT
-        } else {
-            &*EXPECTED_SCHEMA_FINGERPRINT
-        };
-        let expected = fingerprint.as_ref().map_err(|error| {
+        let replay = replay_index::has_schema(&self.connection)?;
+        let uncompiled = |error: &String| {
             StoreError::Integrity(format!("compiled schema cannot be fingerprinted: {error}"))
-        })?;
+        };
+        let expected = if inadmissible::has_schema(&self.connection)? {
+            let (base, with_replay) = EXPECTED_DISPOSITION_SCHEMA_FINGERPRINTS.as_ref().map_err(uncompiled)?;
+            if replay { with_replay } else { base }
+        } else if replay {
+            EXPECTED_REPLAY_SCHEMA_FINGERPRINT.as_ref().map_err(uncompiled)?
+        } else {
+            EXPECTED_SCHEMA_FINGERPRINT.as_ref().map_err(uncompiled)?
+        };
         let actual = schema_fingerprint(&self.connection)?;
         if &actual != expected {
             return Err(StoreError::Integrity(format!(
@@ -3260,6 +3286,7 @@ impl Store {
         settlement::for_notification_settlements(&self.connection, scope, |_, _| {})?;
         settlement::validate_saved_check_settlements(&self.connection, scope)?;
         validate_upgrade_receipts(&self.connection)?;
+        inadmissible::validate(self)?;
         validate_all_admission_context_digests(&self.connection)?;
         validate_local_provider_admissions(&self.connection)?;
         validate_provider_intake_invariants(&self.connection, scope)?;

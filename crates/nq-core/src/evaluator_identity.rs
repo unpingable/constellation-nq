@@ -91,6 +91,12 @@ impl EvaluatorRuntimeIdentity {
         self.platform_runtime_version = release.to_owned();
         self
     }
+
+    /// Test-only fixture identity on a named kernel release.
+    #[cfg(test)]
+    pub(crate) fn for_test_on_platform(artifact_digest: Sha256Digest, release: &str) -> Self {
+        Self::for_test(artifact_digest).with_test_platform_runtime(release)
+    }
 }
 
 /// A structured refusal to establish evaluator identity. There is no fabricated

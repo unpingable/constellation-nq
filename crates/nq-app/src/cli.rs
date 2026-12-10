@@ -468,6 +468,31 @@ pub enum AdminCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Set one authentic diagnostic artifact aside as inadmissible evidence,
+    /// on a stopped store. The only supported case is an artifact whose
+    /// recorded producer build is its source admission's build with nothing
+    /// but the kernel release changed; every other integrity check must
+    /// pass. Appends one record and changes no other row. The artifact stays
+    /// inspectable and exportable, is refused for support, qualification and
+    /// replay, and every validation reports the disposition.
+    DisposeInadmissibleArtifact {
+        /// Exact `sha256:` identity of the one artifact.
+        #[arg(long)]
+        artifact: String,
+        /// Kernel release the artifact's producer ran on. With the source
+        /// admission it must reproduce the recorded build exactly.
+        #[arg(long)]
+        recorded_platform_runtime_version: String,
+        /// Why the artifact is set aside.
+        #[arg(long)]
+        reason: String,
+        /// Reference to the authorization for this disposition.
+        #[arg(long)]
+        authorization: String,
+        /// Evaluate and print the predicate and the exact record; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Read one immutable sealed-snapshot database for rollover eligibility.
     /// Archive verification remains a separate embedded-binary procedure.
     RolloverInspect {
@@ -2027,6 +2052,17 @@ fn diagnostic_export(config_path: &Path, artifact_id: &str) -> Result<()> {
                     );
                 }
             }
+            // Standard output stays the exact artifact bytes; the exclusion
+            // is disclosed beside them.
+            if let Some(disposition) =
+                nq_core::engine::inadmissible_artifact_disclosure(&store, &artifact_id)?
+            {
+                eprintln!(
+                    "nq: notice: diagnostic artifact {artifact_id} is excluded as inadmissible evidence by disposition {} ({}); the exported bytes are historical custody and support no admitted conclusion",
+                    disposition.disposition_id.as_deref().unwrap_or("unrecorded"),
+                    disposition.classification
+                );
+            }
             std::io::stdout()
                 .lock()
                 .write_all(canonical_bytes.as_bytes())?;
@@ -2251,10 +2287,18 @@ fn diagnostic_artifact_access_value(
             (json!({"state": "corrupt", "reason": reason}), None)
         }
     };
+    // A disposed artifact is still readable here; the read says so.
+    let disposition = nq_core::engine::inadmissible_artifact_disclosure(store, artifact_id)?;
     Ok(json!({
         "schema": "nq.diagnostic_artifact_access.v1",
         "artifact_id": artifact_id,
         "lookup_state": "found",
+        "admissibility": if disposition.is_some() {
+            "excluded_inadmissible_evidence"
+        } else {
+            "not_disposed"
+        },
+        "inadmissible_disposition": disposition,
         "commitment": {
             "artifact_sequence": access.commitment.artifact_sequence,
             "artifact_id": access.commitment.artifact_id,
@@ -2344,7 +2388,13 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
                 diagnostic_artifacts = DiagnosticArtifactCustodySummary::from(verified);
                 None
             }
-            Err(error) => Some(error),
+            Err(error) => {
+                // Still disclose the dispositions that verify on their own.
+                diagnostic_artifacts.inadmissible_dispositions =
+                    nq_core::engine::validate_inadmissible_artifact_dispositions(&store)
+                        .unwrap_or_default();
+                Some(error)
+            }
         }
     } else {
         None
@@ -2444,6 +2494,15 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
                 "unsupported_available": diagnostic_artifacts.unsupported_available,
                 "unsupported_committed_unavailable":
                     diagnostic_artifacts.unsupported_committed_unavailable,
+            },
+            "inadmissible_artifact_dispositions": {
+                "count": diagnostic_artifacts.inadmissible_dispositions.len(),
+                "state": if diagnostic_artifacts.inadmissible_dispositions.is_empty() {
+                    "none"
+                } else {
+                    "disclosed_exclusions"
+                },
+                "dispositions": diagnostic_artifacts.inadmissible_dispositions,
             },
             "profiles": all_profiles().len(),
             "instances": diagnostics,
@@ -2671,6 +2730,7 @@ fn diagnostic_artifact_preservation_value(
 
 #[derive(Debug, Default)]
 struct DiagnosticArtifactCustodySummary {
+    inadmissible_dispositions: Vec<nq_core::engine::InadmissibleArtifactDisclosure>,
     commitments: usize,
     supported_available: usize,
     supported_committed_unavailable: usize,
@@ -2682,6 +2742,7 @@ struct DiagnosticArtifactCustodySummary {
 impl From<nq_core::DiagnosticArtifactHistoryVerification> for DiagnosticArtifactCustodySummary {
     fn from(value: nq_core::DiagnosticArtifactHistoryVerification) -> Self {
         Self {
+            inadmissible_dispositions: value.inadmissible_dispositions,
             commitments: value.commitments,
             supported_available: value.supported_available,
             supported_committed_unavailable: value.supported_committed_unavailable,
@@ -2966,6 +3027,24 @@ fn finalize_upgrade_backup(
 
 /// Validate every history row of the configured store, ignoring any
 /// watermark, and record a watermark certifying the complete history.
+/// The dispositions of a store that refused validation, verified on their
+/// own; or why they could not be read.
+fn inadmissible_dispositions_value(database_path: &Path) -> serde_json::Value {
+    let verified = Store::open_read_only(database_path)
+        .map_err(anyhow::Error::from)
+        .and_then(|store| {
+            Ok(nq_core::engine::validate_inadmissible_artifact_dispositions(&store)?)
+        });
+    match verified {
+        Ok(dispositions) => json!({
+            "count": dispositions.len(),
+            "state": if dispositions.is_empty() { "none" } else { "disclosed_exclusions" },
+            "dispositions": dispositions,
+        }),
+        Err(error) => json!({"state": "unverified", "refusal": error.to_string()}),
+    }
+}
+
 fn record_full_validation(
     database_path: &Path,
 ) -> Result<(
@@ -3014,7 +3093,25 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
             let config = NqConfig::load(config_path)?;
             let started = std::time::Instant::now();
             let (verification, watermark, prior_certification, retention) =
-                record_full_validation(&config.database_path)?;
+                match record_full_validation(&config.database_path) {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        // A refusal still discloses every disposition that
+                        // verifies, so an unrelated fault is never mistaken
+                        // for, or hidden behind, a recorded exclusion.
+                        print_value(
+                            &json!({
+                                "validated": "refused",
+                                "database": config.database_path,
+                                "refusal": error.to_string(),
+                                "inadmissible_artifact_dispositions":
+                                    inadmissible_dispositions_value(&config.database_path),
+                            }),
+                            json_output,
+                        )?;
+                        return Err(error);
+                    }
+                };
             print_value(
                 &json!({
                     "validated": "full",
@@ -3038,6 +3135,17 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
                     // when it holds under the same retention boundary.
                     "prior_certification": prior_certification,
                     "diagnostic_artifacts": verification.commitments,
+                    // Never omitted: a store that carries a disposition is
+                    // distinguishable from one that never held the artifact.
+                    "inadmissible_artifact_dispositions": {
+                        "count": verification.inadmissible_dispositions.len(),
+                        "state": if verification.inadmissible_dispositions.is_empty() {
+                            "none"
+                        } else {
+                            "disclosed_exclusions"
+                        },
+                        "dispositions": verification.inadmissible_dispositions,
+                    },
                     "elapsed_ms": started.elapsed().as_millis(),
                 }),
                 json_output,
@@ -3120,6 +3228,61 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
                 dry_run,
             )?;
             print_value(&receipt, json_output)
+        }
+        AdminCommand::DisposeInadmissibleArtifact {
+            artifact,
+            recorded_platform_runtime_version,
+            reason,
+            authorization,
+            dry_run,
+        } => {
+            let config = NqConfig::load(config_path)?;
+            let operation = "admin-dispose-inadmissible-artifact";
+            // Every writer is excluded: the daemon and schema maintenance,
+            // multi-phase custody writers, and each instance's collection.
+            let _ownership = crate::ownership::acquire(&config.database_path, operation)?;
+            let _custody = crate::ownership::custody_settlement(&config.database_path)?;
+            let _instances = config
+                .watchers
+                .iter()
+                .map(|watcher| {
+                    nq_core::coordination::InstanceGuard::try_acquire(
+                        &config.database_path,
+                        &watcher.instance_id,
+                        operation,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let request = nq_core::engine::InadmissibleDispositionRequest {
+                artifact_id: nq_protocol::Sha256Digest::parse(artifact)?,
+                recorded_platform_runtime_version,
+                reason,
+                authorization,
+                recorder: nq_core::engine::current_disposition_recorder(),
+                recorded_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            };
+            // The store-level open validates everything below the engine's
+            // semantic history, which is what refuses this store today.
+            let mut store = open_configured_store(&config)?;
+            let plan = if dry_run {
+                nq_core::engine::plan_inadmissible_artifact_disposition(&store, &request)?
+            } else {
+                nq_core::engine::record_inadmissible_artifact_disposition(&mut store, &request)?
+            };
+            print_value(
+                &json!({
+                    "schema": "nq.inadmissible_artifact_disposition_receipt.v1",
+                    "database": config.database_path,
+                    "result": if dry_run { "preview" } else { "recorded" },
+                    "disposition_id": plan.disposition_id,
+                    "refusal_without_disposition": plan.refusal_without_disposition,
+                    "predicate_checks": plan.predicate_checks,
+                    "disclosure": plan.disclosure,
+                    "document": plan.document,
+                }),
+                json_output,
+            )
         }
         AdminCommand::RolloverInspect {
             database,
