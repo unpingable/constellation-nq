@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Verify the effective systemd configuration of NQ units against a site declaration.
 
-Usage: nq-verify-units DECLARATION.json
+Usage: nq-verify-units [--static] DECLARATION.json
        nq-verify-units --capture UNIT... > DECLARATION.json
 
 The declaration (schema nq.unit_declaration.v1) names every NQ unit on the
@@ -12,13 +12,22 @@ units, the executable that /proc/<MainPID>/exe must be: package-owned and
 unmodified, or, for an executable outside the package such as a pinned
 directory, the declared digest (main_executable_sha256).
 
-Everything is read from the running system: `systemctl show` for the
-effective unit (fragment plus every drop-in), the files themselves for digests,
-`dpkg --verify` and `dpkg-query -S` for package ownership, and /proc for the
-running process. Anything present but not declared (a drop-in, an override
-fragment, an environment file, an extra ExecStart) is reported as a finding.
-Nothing is changed or deleted: an undeclared override is for an operator to
-disposition.
+Both what systemd has loaded and what it would load are checked. `systemctl
+show` gives the loaded unit (fragment plus every drop-in) and NeedDaemonReload.
+The disk inventory reads every unit search directory (/etc, /run, /usr/local/lib,
+/usr/lib and /lib, including control, transient, attached and generator
+directories) for the fragment that would load and for every `*.conf` in the
+unit's drop-in directories (`UNIT.d`, dash-prefix `PREFIX-.service.d`, and
+`service.d`), and every EnvironmentFile= those files name. A drop-in staged
+since the last daemon-reload is therefore a finding before anything reloads
+it. The files themselves give digests, `dpkg --verify` and `dpkg-query -S`
+package ownership, and /proc the running process. Anything present but not
+declared (a drop-in, an override fragment, an environment file, an extra
+ExecStart) is reported as a finding. Nothing is changed or deleted: an
+undeclared override is for an operator to disposition.
+
+--static checks everything except the running state and process (for a host
+whose units are loaded but deliberately not started yet).
 
 Exit status: 0 the host matches the declaration; 1 one or more findings;
 2 usage or read error. The report (schema nq.unit_verification.v1) is JSON on
@@ -41,7 +50,74 @@ PROPERTIES = [
     "LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath", "DropInPaths",
     "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecReload",
     "EnvironmentFiles", "Environment", "User", "Group", "MainPID", "WorkingDirectory",
+    "NeedDaemonReload",
 ]
+# systemd's system unit search path, highest priority first (systemd.unit(5)).
+SEARCH_PATH = [
+    "/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient",
+    "/run/systemd/generator.early", "/etc/systemd/system", "/etc/systemd/system.attached",
+    "/run/systemd/system", "/run/systemd/system.attached", "/run/systemd/generator",
+    "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+    "/run/systemd/generator.late",
+]
+
+
+def dropin_dir_names(unit):
+    """Drop-in directory names systemd reads for unit, most general first."""
+    name, _, kind = unit.rpartition(".")
+    names = [f"{kind}.d"]
+    parts = name.split("-")
+    for count in range(1, len(parts)):
+        names.append("-".join(parts[:count]) + f"-.{kind}.d")
+    if "@" in name:
+        names.append(name.split("@", 1)[0] + f"@.{kind}.d")
+    names.append(f"{unit}.d")
+    return names
+
+
+def disk_dropins(unit):
+    """Every *.conf drop-in for unit present on disk, loaded or not."""
+    found = set()
+    for root in SEARCH_PATH:
+        for directory in dropin_dir_names(unit):
+            path = os.path.join(root, directory)
+            if os.path.isdir(path):
+                for entry in os.listdir(path):
+                    if entry.endswith(".conf"):
+                        found.add(os.path.join(path, entry))
+    return sorted(found)
+
+
+def disk_fragment(unit):
+    """The fragment path systemd would load for unit after a reload, or None."""
+    for root in SEARCH_PATH:
+        path = os.path.join(root, unit)
+        if os.path.lexists(path):
+            return path
+    return None
+
+
+def referenced_environment_files(paths):
+    """EnvironmentFile= targets named in the given unit files (leading '-' dropped)."""
+    files = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as source:
+                text = source.read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("EnvironmentFile="):
+                for value in line.split("=", 1)[1].split():
+                    value = value.lstrip("-")
+                    if value.startswith("/"):
+                        files.append(value)
+    return files
+
+
+def digest_or_absent(path):
+    return sha256(path) if os.path.isfile(path) else None
 ARGV = re.compile(r"argv\[\]=(.*?) ; ignore_errors=")
 
 
@@ -104,7 +180,7 @@ def package_owner(path):
     return None
 
 
-def verify_unit(declared, package, modified, findings):
+def verify_unit(declared, package, modified, findings, static=False):
     unit = declared["unit"]
     found = lambda kind, detail: findings.append({"unit": unit, "finding": kind, "detail": detail})
     props = show(unit)
@@ -114,8 +190,14 @@ def verify_unit(declared, package, modified, findings):
         found("not_loaded", props.get("LoadState"))
         return observed
 
+    if props.get("NeedDaemonReload") == "yes":
+        found("unit_needs_daemon_reload", "unit files on disk differ from the loaded unit")
     fragment = props.get("FragmentPath", "")
     observed["fragment"] = fragment
+    on_disk = disk_fragment(unit)
+    observed["fragment_on_disk"] = on_disk
+    if on_disk is None or os.path.realpath(on_disk) != os.path.realpath(declared["fragment"]):
+        found("fragment_on_disk_differs", {"declared": declared["fragment"], "on_disk": on_disk})
     if fragment != declared["fragment"]:
         found("fragment_differs", {"declared": declared["fragment"], "effective": fragment})
     elif "fragment_sha256" in declared:
@@ -129,17 +211,24 @@ def verify_unit(declared, package, modified, findings):
         elif os.path.realpath(fragment) in modified:
             found("fragment_modified_from_package", fragment)
 
-    effective_dropins = sorted((props.get("DropInPaths") or "").split())
+    loaded_dropins = sorted((props.get("DropInPaths") or "").split())
+    present_dropins = sorted(set(disk_dropins(unit)) | set(loaded_dropins))
     declared_dropins = {d["path"]: d["sha256"] for d in declared.get("drop_ins", [])}
-    observed["drop_ins"] = {path: sha256(path) for path in effective_dropins}
-    for path in effective_dropins:
+    observed["drop_ins"] = {path: digest_or_absent(path) for path in present_dropins}
+    observed["drop_ins_loaded"] = loaded_dropins
+    for path in present_dropins:
         if path not in declared_dropins:
-            found("undeclared_drop_in", {"path": path, "sha256": observed["drop_ins"][path]})
+            found("undeclared_drop_in", {"path": path, "sha256": observed["drop_ins"][path],
+                                         "loaded": path in loaded_dropins})
         elif observed["drop_ins"][path] != declared_dropins[path]:
             found("drop_in_digest_differs", {"path": path, "effective": observed["drop_ins"][path],
                                              "declared": declared_dropins[path]})
+        if path not in loaded_dropins:
+            found("drop_in_not_loaded", path)
+        elif not os.path.exists(path):
+            found("loaded_drop_in_absent_on_disk", path)
     for path in declared_dropins:
-        if path not in effective_dropins:
+        if path not in present_dropins:
             found("declared_drop_in_missing", path)
 
     for key, prop in (("exec_start", "ExecStart"), ("exec_start_pre", "ExecStartPre"),
@@ -150,14 +239,17 @@ def verify_unit(declared, package, modified, findings):
         if effective != declared.get(key, []):
             found(f"{key}_differs", {"declared": declared.get(key, []), "effective": effective})
 
-    files = environment_files(props.get("EnvironmentFiles"))
+    unit_files = [p for p in [on_disk, fragment] if p] + present_dropins
+    files = sorted(set(environment_files(props.get("EnvironmentFiles")))
+                   | set(referenced_environment_files(unit_files)))
     declared_files = {e["path"]: e["sha256"] for e in declared.get("environment_files", [])}
     observed["environment_files"] = files
     for path in files:
         if path not in declared_files:
             found("undeclared_environment_file", path)
-        elif not os.path.exists(path) or sha256(path) != declared_files[path]:
-            found("environment_file_differs", path)
+        elif digest_or_absent(path) != declared_files[path]:
+            found("environment_file_differs", {"path": path, "declared": declared_files[path],
+                                               "effective": digest_or_absent(path)})
     for path in declared_files:
         if path not in files:
             found("declared_environment_file_missing", path)
@@ -174,6 +266,8 @@ def verify_unit(declared, package, modified, findings):
         found("enablement_differs", {"declared": declared["enabled"],
                                      "effective": props.get("UnitFileState")})
 
+    if static:
+        return observed
     expect_running = declared.get("running")
     active = props.get("ActiveState") == "active"
     if expect_running is not None and active != expect_running:
@@ -224,17 +318,18 @@ def capture(units, package):
         entry = {"unit": unit, "fragment": fragment}
         if package_owner(fragment) != package:
             entry["fragment_sha256"] = sha256(fragment)
-        entry["drop_ins"] = [{"path": p, "sha256": sha256(p)}
-                             for p in sorted((props.get("DropInPaths") or "").split())]
+        dropins = sorted(set(disk_dropins(unit)) | set((props.get("DropInPaths") or "").split()))
+        entry["drop_ins"] = [{"path": p, "sha256": digest_or_absent(p)} for p in dropins]
         for key, prop in (("exec_start", "ExecStart"), ("exec_start_pre", "ExecStartPre"),
                           ("exec_start_post", "ExecStartPost"), ("exec_stop", "ExecStop"),
                           ("exec_reload", "ExecReload")):
             value = commands(props.get(prop))
             if value:
                 entry[key] = value
-        entry["environment_files"] = [{"path": p, "sha256": sha256(p)}
-                                      for p in environment_files(props.get("EnvironmentFiles"))
-                                      if os.path.exists(p)]
+        referenced = set(environment_files(props.get("EnvironmentFiles")))
+        referenced |= set(referenced_environment_files([fragment] + dropins))
+        entry["environment_files"] = [{"path": p, "sha256": digest_or_absent(p)}
+                                      for p in sorted(referenced)]
         entry["environment"] = (props.get("Environment") or "").split()
         for key, prop in (("user", "User"), ("group", "Group"),
                           ("working_directory", "WorkingDirectory")):
@@ -259,11 +354,15 @@ def main():
             print(f"nq-verify-units: {error}", file=sys.stderr)
             return 2
         return 0
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    static = "--static" in args
+    args = [a for a in args if a != "--static"]
+    if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
+    declaration_path = args[0]
     try:
-        with open(sys.argv[1], encoding="utf-8") as source:
+        with open(declaration_path, encoding="utf-8") as source:
             declaration = json.load(source)
         if declaration.get("schema") != "nq.unit_declaration.v1":
             raise ValueError("declaration schema must be nq.unit_declaration.v1")
@@ -282,7 +381,8 @@ def main():
                              else "package_installed", "detail": package})
         for path in sorted(modified):
             findings.append({"unit": None, "finding": "package_file_modified", "detail": path})
-        units = [verify_unit(unit, package, modified, findings) for unit in declaration["units"]]
+        units = [verify_unit(unit, package, modified, findings, static)
+                 for unit in declaration["units"]]
         for pattern in declaration.get("undeclared_unit_patterns", []):
             listed = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", pattern])
             names = {line.split()[0] for line in listed.stdout.splitlines() if line.strip()}
@@ -297,8 +397,9 @@ def main():
         return 2
     report = {
         "schema": "nq.unit_verification.v1",
-        "declaration": os.path.abspath(sys.argv[1]),
-        "declaration_sha256": sha256(sys.argv[1]),
+        "declaration": os.path.abspath(declaration_path),
+        "declaration_sha256": sha256(declaration_path),
+        "mode": "static" if static else "full",
         "package": {"name": package, "version": version.stdout.strip()},
         "units": units,
         "findings": findings,
