@@ -1454,10 +1454,10 @@ binary, configuration and watcher while the host ran a kernel release other
 than the one its admission recorded. The artifact names its producer
 truthfully, but its `producer.build` is not the admission's, so every engine
 open refuses with `substitutes its exact diagnostic semantic surface:
-producer.build`. The command below is for an artifact that is already
-committed. Preventing the dispatch is a separate change; a binary without it
-can commit another such artifact after the next kernel change, and that
-artifact needs its own disposition.
+producer.build`. This binary refuses that dispatch before anything is fenced
+(`running producer build … differs from the producer build recorded by
+admission`), so the command below is for an artifact an earlier binary already
+committed.
 
 `nq admin dispose-inadmissible-artifact` appends one record naming that one
 artifact. It changes no other row.

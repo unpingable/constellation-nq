@@ -2743,7 +2743,7 @@ impl CollectionEngine {
                 lock.admission_id
             )));
         }
-        if emit_diagnostic {
+        if emit_diagnostic && !unadmitted_producer_dispatch_fixture() {
             // Replay reconstructs the producer from this admission, even when
             // the current process runs under a different kernel release.
             let evaluator = self.require_evaluator_identity()?;
@@ -5223,6 +5223,28 @@ fn validate_diagnostic_artifact_closure(
         )));
     };
     validate_diagnostic_artifact_access(store, &access, verification, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set only by fixtures that must commit the artifact an earlier binary
+    /// committed under an unadmitted producer build.
+    static UNADMITTED_PRODUCER_DISPATCH_FIXTURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test fixture on this thread has asked to reproduce a dispatch
+/// under an unadmitted producer build. Always false outside tests: the
+/// shipped binary has no way to skip the dispatch check.
+fn unadmitted_producer_dispatch_fixture() -> bool {
+    #[cfg(test)]
+    {
+        UNADMITTED_PRODUCER_DISPATCH_FIXTURE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// What one verified disposition discloses in every validation report.

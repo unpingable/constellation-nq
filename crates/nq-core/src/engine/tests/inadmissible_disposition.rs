@@ -60,8 +60,20 @@ fn fixture(genesis: &str) -> Option<Fixture> {
 /// admission.
 fn poison(fixture: &Fixture, acquisition_id: &str) -> Sha256Digest {
     let mut engine = open(fixture, new_kernel_identity()).expect("engine on the new kernel");
-    engine
-        .diagnostic_acquire_successor_local(&fixture.watcher, acquisition_id)
+    // The current engine refuses this dispatch; the binary that committed
+    // the incident artifact did not.
+    let refused = engine
+        .diagnostic_acquire_successor_local(&fixture.watcher, "refused-by-the-dispatch-check")
+        .expect_err("dispatch under an unadmitted build is refused")
+        .to_string();
+    assert!(
+        refused.contains("differs from the producer build recorded by admission"),
+        "{refused}"
+    );
+    UNADMITTED_PRODUCER_DISPATCH_FIXTURE.with(|fixture| fixture.set(true));
+    let committed = engine.diagnostic_acquire_successor_local(&fixture.watcher, acquisition_id);
+    UNADMITTED_PRODUCER_DISPATCH_FIXTURE.with(|fixture| fixture.set(false));
+    committed
         .expect("the unadmitted producer commits its artifact")
         .artifact_id()
         .as_digest()
