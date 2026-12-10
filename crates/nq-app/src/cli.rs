@@ -3167,6 +3167,8 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
         }
         AdminCommand::ArchiveVerify { archive } => {
             let report = crate::archive::verify_archive(&archive)?;
+            // The printed report is the receipt later reads reuse.
+            report.ensure_receipt_consumable()?;
             print_value(&serde_json::to_value(&report)?, json_output)
         }
         AdminCommand::ArchiveReplayCommitment { archive, archive_seal } => {

@@ -5248,7 +5248,7 @@ fn unadmitted_producer_dispatch_fixture() -> bool {
 }
 
 /// What one verified disposition discloses in every validation report.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct InadmissibleArtifactDisclosure {
     /// Digest of the disposition document; `None` for a dry-run candidate.
     pub disposition_id: Option<String>,

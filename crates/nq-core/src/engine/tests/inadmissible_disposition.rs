@@ -1259,6 +1259,14 @@ fn certified_history_is_still_compared_after_a_disposition_is_appended() {
             "the sidecar that certified the rewritten row is still in place"
         );
 
+        // A read-only open makes no comparison with an earlier certification,
+        // here as under an applicable watermark before dispositions existed:
+        // it validates all history by its own rules, which this rewrite
+        // passes. The comparison belongs to the paths that record one.
+        drop(
+            Store::open_read_only(&fixture.config.database_path)
+                .expect("a read-only open does not compare certified content"),
+        );
         let error = validate_full(&fixture).expect_err("validate --full refuses the rewrite");
         assert!(error.contains(CERTIFIED_REFUSAL), "validate --full: {error}");
         let error = history_error(&fixture);

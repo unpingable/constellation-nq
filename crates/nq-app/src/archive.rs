@@ -173,6 +173,53 @@ pub struct ArchiveReport {
     pub seal: String,
 }
 
+/// Largest verification receipt its consumers read
+/// ([`reopen_verified_history`]). A report that would print larger is refused
+/// rather than emitted.
+pub const VERIFY_RECEIPT_LIMIT: usize = 65_536;
+
+/// Dispositions a verification receipt is guaranteed to carry within
+/// [`VERIFY_RECEIPT_LIMIT`], whatever the archive path and retention
+/// declaration. The store sets no limit on dispositions; an archive carrying
+/// more than fit is verified but its receipt is refused.
+pub const VERIFY_RECEIPT_DISPOSITIONS_SUPPORTED: usize = 200;
+
+/// One verified inadmissible-artifact disposition as an archive verification
+/// report names it: fixed-size identity, no operator text. The reason,
+/// authorization and pinned predicate are read with `nq diagnostics inspect`
+/// or `nq admin validate --full` against the archived database.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivedDisposition {
+    /// Position in the store's disposition chain.
+    pub sequence: u64,
+    /// The disposition's identity: the sha256 of its canonical record.
+    pub disposition_id: String,
+    /// The one artifact it sets aside.
+    pub artifact_id: String,
+}
+
+impl VerifyReport {
+    /// Refuse a report whose printed receipt its consumers could not read.
+    /// The pretty form is the larger of the two the command prints.
+    ///
+    /// # Errors
+    ///
+    /// Returns when the receipt would exceed [`VERIFY_RECEIPT_LIMIT`].
+    pub fn ensure_receipt_consumable(&self) -> Result<()> {
+        let bytes = serde_json::to_string_pretty(self)?.len() + 1;
+        if bytes > VERIFY_RECEIPT_LIMIT {
+            bail!(
+                "archive verified, but its verification receipt would be {bytes} bytes with {}                  inadmissible-artifact dispositions; consumers read at most                  {VERIFY_RECEIPT_LIMIT}. No receipt is emitted. Use the archive without a                  receipt (`observations export --archive … --archive-seal …` verifies it again)",
+                self.historical_inadmissible_artifact_dispositions
+                    .as_ref()
+                    .map_or(0, Vec::len),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Outcome of archive verification. Carries integrity facts only; never standing.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,10 +293,10 @@ pub struct VerifyReport {
     #[serde(default)]
     pub historical_diagnostic_artifacts_refused_inadmissible: Option<usize>,
     /// Every verified inadmissible-artifact disposition the archived store
-    /// carries, in chain order. `None` when history is un-openable.
+    /// carries, in chain order, by identity only. `None` when history is
+    /// un-openable.
     #[serde(default)]
-    pub historical_inadmissible_artifact_dispositions:
-        Option<Vec<nq_core::engine::InadmissibleArtifactDisclosure>>,
+    pub historical_inadmissible_artifact_dispositions: Option<Vec<ArchivedDisposition>>,
     /// Exact number of current-schema commitments with explicitly unavailable
     /// bytes. These were not reconstructed.
     pub historical_diagnostic_artifacts_committed_unavailable: Option<usize>,
@@ -313,6 +360,25 @@ fn diagnostic_artifacts_reopened(
         .supported_available
         .checked_sub(verification.inadmissible_dispositions.len())
         .context("more inadmissible-artifact dispositions than available current artifacts")
+}
+
+fn archived_dispositions(
+    verification: &nq_core::DiagnosticArtifactHistoryVerification,
+) -> Result<Vec<ArchivedDisposition>> {
+    verification
+        .inadmissible_dispositions
+        .iter()
+        .map(|disclosure| {
+            Ok(ArchivedDisposition {
+                sequence: disclosure.sequence,
+                disposition_id: disclosure
+                    .disposition_id
+                    .clone()
+                    .context("a stored disposition has an identity")?,
+                artifact_id: disclosure.artifact_id.clone(),
+            })
+        })
+        .collect()
 }
 
 fn validate_historical_semantics(store: &Store) -> Result<HistoricalSemanticCounts> {
@@ -1262,7 +1328,7 @@ pub(crate) fn reopen_verified_history(
     receipt_path: &Path,
     expected_receipt_digest: &str,
 ) -> Result<VerifiedHistory> {
-    let bytes = crate::bounded_input::read(receipt_path, 65_536)
+    let bytes = crate::bounded_input::read(receipt_path, VERIFY_RECEIPT_LIMIT)
         .context("read archive verification receipt")?;
     if sha256_bytes(&bytes) != expected_receipt_digest {
         bail!("verification receipt digest does not match the expected digest");
@@ -1581,7 +1647,8 @@ fn verify_archive_with_store(
             .map(|counts| counts.diagnostic_artifacts.inadmissible_dispositions.len()),
         historical_inadmissible_artifact_dispositions: historical_counts
             .as_ref()
-            .map(|counts| counts.diagnostic_artifacts.inadmissible_dispositions.clone()),
+            .map(|counts| archived_dispositions(&counts.diagnostic_artifacts))
+            .transpose()?,
         historical_diagnostic_artifacts_committed_unavailable: historical_counts
             .as_ref()
             .map(|counts| counts.diagnostic_artifacts.supported_committed_unavailable),
@@ -3333,19 +3400,24 @@ mod tests {
         report.historical_diagnostic_artifacts_refused_inadmissible =
             Some(verification.inadmissible_dispositions.len());
         report.historical_inadmissible_artifact_dispositions =
-            Some(verification.inadmissible_dispositions.clone());
+            Some(archived_dispositions(&verification).expect("identities"));
         let mut receipt = serde_json::to_value(&report).expect("serialize report");
         assert_eq!(receipt["historical_diagnostic_artifacts_reopened"], 2);
         assert_eq!(receipt["historical_diagnostic_artifacts_refused_inadmissible"], 1);
         assert_eq!(
-            receipt["historical_inadmissible_artifact_dispositions"][0]["artifact_id"],
-            "sha256:artifact"
+            receipt["historical_inadmissible_artifact_dispositions"],
+            serde_json::json!([{
+                "sequence": 1,
+                "disposition_id": "sha256:disposition",
+                "artifact_id": "sha256:artifact",
+            }]),
+            "identity only: no operator text enters the receipt"
         );
         let parsed: VerifyReport =
             serde_json::from_value(receipt.clone()).expect("a disclosing receipt parses");
         assert_eq!(
             parsed.historical_inadmissible_artifact_dispositions,
-            Some(vec![disclosure])
+            report.historical_inadmissible_artifact_dispositions
         );
 
         let fields = receipt.as_object_mut().expect("report object");
@@ -3355,6 +3427,110 @@ mod tests {
             serde_json::from_value(receipt).expect("an earlier receipt still parses");
         assert_eq!(earlier.historical_inadmissible_artifact_dispositions, None);
         assert_eq!(earlier.historical_diagnostic_artifacts_refused_inadmissible, None);
+    }
+
+    /// Review round 3, finding 2. A receipt carrying the supported number of
+    /// dispositions fits its consumer's input bound in the worst case (the
+    /// longest path, the widest numbers, maximum-length operator text in the
+    /// store), is read back by that consumer's bounded reader and parser, and
+    /// a receipt that would not fit is refused instead of emitted.
+    #[test]
+    fn verification_receipt_with_dispositions_fits_its_consumer_or_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let archive = diagnostic_artifact_archive(dir.path());
+        let mut report = verify_archive(&archive).expect("verify diagnostic artifact archive");
+        // Worst case for everything else the report carries.
+        report.archive = PathBuf::from(format!("/{}", "p".repeat(4095)));
+        for count in [
+            &mut report.historical_admitted_reports_verified,
+            &mut report.historical_status_events_verified,
+            &mut report.historical_rejected_custody_records_verified,
+            &mut report.historical_evaluation_records_verified,
+            &mut report.historical_provider_intake_records_verified,
+            &mut report.historical_provider_intake_acknowledgments_verified,
+            &mut report.historical_legacy_provider_intake_gaps_verified,
+            &mut report.historical_diagnostic_artifact_commitments_verified,
+            &mut report.historical_diagnostic_artifacts_reopened,
+            &mut report.historical_diagnostic_artifacts_refused_inadmissible,
+            &mut report.historical_diagnostic_artifacts_committed_unavailable,
+            &mut report.historical_unsupported_diagnostic_artifacts_available,
+            &mut report.historical_unsupported_diagnostic_artifacts_committed_unavailable,
+            &mut report.historical_saved_check_definitions_verified,
+            &mut report.historical_saved_check_events_verified,
+            &mut report.historical_maintenance_declarations_verified,
+            &mut report.historical_notification_delivery_intents_verified,
+            &mut report.historical_notification_delivery_events_verified,
+        ] {
+            *count = Some(usize::MAX);
+        }
+        let verification = |records: usize| nq_core::DiagnosticArtifactHistoryVerification {
+            inadmissible_dispositions: (0..records)
+                .map(|index| nq_core::engine::InadmissibleArtifactDisclosure {
+                    disposition_id: Some(format!("sha256:{}", "d".repeat(64))),
+                    sequence: u64::MAX - index as u64,
+                    artifact_id: format!("sha256:{}", "a".repeat(64)),
+                    acquisition_id: Some("x".repeat(2048)),
+                    run_id: "run".to_owned(),
+                    admission_id: "admission".to_owned(),
+                    classification: "classification".to_owned(),
+                    predicate: "predicate".to_owned(),
+                    admitted_build_digest: "sha256:admitted".to_owned(),
+                    recorded_build_digest: "sha256:recorded".to_owned(),
+                    admitted_platform_runtime_version: "194".to_owned(),
+                    recorded_platform_runtime_version: "208".to_owned(),
+                    excluded_from: vec!["replay_as_admitted".to_owned()],
+                    reason: "r".repeat(2048),
+                    authorization: "a".repeat(2048),
+                    recorded_at: "2026-12-10T00:00:00.000Z".to_owned(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let printed = |report: &VerifyReport| {
+            let mut bytes = serde_json::to_vec_pretty(report).expect("print receipt");
+            bytes.push(b'\n');
+            bytes
+        };
+
+        report.historical_inadmissible_artifact_dispositions = Some(
+            archived_dispositions(&verification(VERIFY_RECEIPT_DISPOSITIONS_SUPPORTED))
+                .expect("identities"),
+        );
+        report
+            .ensure_receipt_consumable()
+            .expect("the supported number of dispositions fits");
+        let receipt = printed(&report);
+        assert!(receipt.len() <= VERIFY_RECEIPT_LIMIT, "{} bytes", receipt.len());
+        eprintln!(
+            "worst-case receipt with {VERIFY_RECEIPT_DISPOSITIONS_SUPPORTED} dispositions: {} of \
+             {VERIFY_RECEIPT_LIMIT} bytes",
+            receipt.len()
+        );
+        // The consumer's own bounded reader and parser accept it.
+        let path = dir.path().join("verified.json");
+        fs::write(&path, &receipt).expect("write receipt");
+        let bytes = crate::bounded_input::read(&path, VERIFY_RECEIPT_LIMIT)
+            .expect("the consumer's bounded read accepts the receipt");
+        let parsed: VerifyReport = serde_json::from_slice(&bytes).expect("the consumer parses it");
+        assert_eq!(
+            parsed
+                .historical_inadmissible_artifact_dispositions
+                .map(|dispositions| dispositions.len()),
+            Some(VERIFY_RECEIPT_DISPOSITIONS_SUPPORTED)
+        );
+
+        // Beyond what fits: refused, never truncated.
+        report.historical_inadmissible_artifact_dispositions =
+            Some(archived_dispositions(&verification(1000)).expect("identities"));
+        assert!(printed(&report).len() > VERIFY_RECEIPT_LIMIT);
+        let refusal = report
+            .ensure_receipt_consumable()
+            .expect_err("an unconsumable receipt is refused")
+            .to_string();
+        assert!(refusal.contains("No receipt is emitted"), "{refusal}");
+        fs::write(&path, printed(&report)).expect("write oversized receipt");
+        crate::bounded_input::read(&path, VERIFY_RECEIPT_LIMIT)
+            .expect_err("the consumer would have refused it");
     }
 
     #[test]
