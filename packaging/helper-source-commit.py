@@ -90,9 +90,9 @@ def closure(src_root, build_root, depinfos):
 
 def unchanged(repo, older, newer, files, directories):
     """True if files are identical and no file was added or removed under directories."""
-    if files and git(repo, "diff", "--quiet", older, newer, "--", *files, check=False).returncode != 0:
+    if files and git(repo, "diff", "--quiet", "--no-renames", older, newer, "--", *files, check=False).returncode != 0:
         return False
-    if directories and git(repo, "diff", "--quiet", "--diff-filter=AD", older, newer, "--",
+    if directories and git(repo, "diff", "--quiet", "--no-renames", "--diff-filter=AD", older, newer, "--",
                            *directories, check=False).returncode != 0:
         return False
     return True

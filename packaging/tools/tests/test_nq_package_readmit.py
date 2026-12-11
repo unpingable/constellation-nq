@@ -259,3 +259,26 @@ def test_a_doctor_report_without_the_admission_scope_schema_refuses(monkeypatch)
     monkeypatch.setattr(module, "nq_as_unit", lambda *a: (1, json.dumps({"instances": []}), ""))
     with pytest.raises(module.Refusal):
         module.doctor("/etc/nq/nq.toml", {"User": "nq"}, "/nonexistent", "doctor-before")
+
+
+@pytest.mark.parametrize("omit", ["config_differs", "capabilities_escape_ceiling", "profile_differs",
+                                  "protocol_differs", "conformance_differs", "execution"])
+def test_an_omitted_difference_fact_blocks_instead_of_meaning_no_difference(monkeypatch, omit):
+    # Codex 2026-12-11: an omitted flag or execution list used to read as "no difference".
+    module = load(monkeypatch, [], [])
+    drifted = instance([difference("root", HELPER)])
+    del drifted["binding_differences"][omit]
+    classification, reasons, _ = module.classify(drifted, EVALUATOR)
+    assert classification == "blocked"
+    assert any("omits" in reason and omit in reason for reason in reasons)
+
+
+@pytest.mark.parametrize("report", [{"schema": "nq.admission_doctor.v1"},
+                                    {"schema": "nq.admission_doctor.v1", "instances": []},
+                                    {"schema": "nq.admission_doctor.v1", "instances": [{"state": "healthy"}]}])
+def test_a_report_without_instances_refuses_before_rotation(monkeypatch, tmp_path, report):
+    module = load(monkeypatch, [], [])
+    monkeypatch.setattr(module, "doctor", lambda *a: report)
+    status, receipt = run_tool(module, monkeypatch, tmp_path, "--apply")
+    assert status == 3 and receipt["outcome"] == "refused"
+    assert "rotations" not in receipt

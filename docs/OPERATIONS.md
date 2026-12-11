@@ -1822,12 +1822,20 @@ owned by `nq-ng`. It runs `doctor --admissions-only` through a transient
 unit with the store unit's account and paths, the capability set above and
 the store unit's own `LimitFSIZE` (soft and hard; a unit that reports neither
 is refused rather than given a substitute). That scope reports exactly the
-per-instance admission facts of a full `doctor` but skips the store-wide
-validations (store structure, provider intake, diagnostic artifacts,
-retention, capacity), so on a multi-gigabyte store it takes seconds instead
-of a full scan while the unit is stopped. It claims nothing about store
-health: validate the store with `admin validate --full` before or after the
-window. `doctor` reports, per
+per-instance admission facts of a full `doctor`, and is `healthy` (exit 0)
+only when every instance's helper binding is healthy *and* its evaluator
+binding is `current`; full `doctor`'s aggregate is helper-only. It skips the
+validations full `doctor` runs after opening the store (store structure,
+provider intake, diagnostic artifacts, retention, capacity). Opening the
+store still runs its usual open-time validation, which is cheap when the
+store's validation watermark applies and can include history validation
+when it does not; each rotation also opens the store. How long a stopped
+store takes is therefore a property of that store, measured in rehearsal,
+not a guarantee of this scope. It claims nothing about store health:
+validate the store with `admin validate --full` before or after the window.
+The tool refuses a report without instances, an instance whose difference
+report omits any of the facts it classifies on, and a post-rotation report
+that does not cover exactly the planned instances. `doctor` reports, per
 instance, `binding_differences` (`nq.admission_drift.v1`): every difference
 between the admitted lock and the host, not only the first drift — each
 changed execution fact by component (`root`, `execution_chain[N]`,

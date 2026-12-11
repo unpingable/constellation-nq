@@ -2481,11 +2481,15 @@ fn doctor_admissions(config_path: &Path, json_output: bool) -> Result<()> {
     validate_compiled_profiles(&config)?;
     let store = Store::open_read_only(&config.database_path)?;
     let diagnostics = admission_diagnostics(&config, &store)?;
-    let healthy = diagnostics.iter().all(|value| value["state"] == "healthy");
+    // Ready means every binding an evaluation needs holds: the helper and site files (state) and the
+    // evaluator this nq would run as (evaluator_binding). Full doctor's aggregate is helper-only.
+    let healthy = diagnostics
+        .iter()
+        .all(|value| value["state"] == "healthy" && value["evaluator_binding"]["state"] == "current");
     print_value(
         &json!({
             "schema": "nq.admission_doctor.v1",
-            "scope": "admission bindings only; no store, provider-intake, diagnostic-artifact, retention or capacity validation",
+            "scope": "admission and evaluator bindings only; the store is opened (with its usual open-time validation) but no full store, provider-intake, diagnostic-artifact, retention or capacity validation",
             "healthy": healthy,
             "instances": diagnostics,
         }),
@@ -2494,7 +2498,7 @@ fn doctor_admissions(config_path: &Path, json_output: bool) -> Result<()> {
     if healthy {
         Ok(())
     } else {
-        bail!("doctor found one or more failed admission bindings")
+        bail!("doctor found one or more failed or drifted admission bindings")
     }
 }
 

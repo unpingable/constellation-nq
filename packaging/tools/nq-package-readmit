@@ -14,9 +14,11 @@ requalifies them. This tool is that supported, scriptable step:
 2. It runs `nq doctor --admissions-only` for the store, through the same
    transient capability wrapper the operator procedure uses, and classifies
    every instance. That scope reports exactly doctor's admission facts without
-   the store-wide validations, so it takes seconds rather than a full scan of
-   a multi-gigabyte store while the store is stopped; validate the store
-   (`admin validate --full`) separately, before or after the window:
+   the validations full doctor runs after opening the store (opening still
+   validates as usual), so the stopped-store time is mostly the open and the
+   rotations; validate the store (`admin validate --full`) separately, before
+   or after the window. A report without instances, or an instance whose
+   difference report omits a fact classified on, refuses:
    - unchanged: helper binding healthy and evaluator binding current;
    - package_drift: the package explains the whole difference between the
      admitted binding and the host. doctor's binding_differences lists every
@@ -199,6 +201,21 @@ def doctor(config, unit_props, workdir, name):
     return report
 
 
+DIFFERENCE_FLAGS = ("config_differs", "capabilities_escape_ceiling", "profile_differs", "protocol_differs",
+                    "conformance_differs")
+
+
+def instances_of(report, label):
+    """The report's instances: a non-empty list of objects with distinct instance ids."""
+    instances = report.get("instances")
+    if not isinstance(instances, list) or not instances:
+        raise Refusal(f"{label} reported no instances")
+    ids = [i.get("instance_id") if isinstance(i, dict) else None for i in instances]
+    if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        raise Refusal(f"{label} reported malformed or duplicate instance ids")
+    return instances
+
+
 # Execution facts a package transaction may change on a file it owns: the
 # bytes. Mode, owner and group come from the package too, but dpkg --verify
 # does not check them, so a change there is never taken as package-explained.
@@ -253,6 +270,16 @@ def classify(instance, evaluator_digest):
         return "blocked", blockers + reasons, report
     if not report.get("current_execution_digest"):
         blockers.append("doctor reported no current execution digest to bind the rotation to")
+    # Every fact that establishes the whole difference must be present: an omitted field is missing
+    # evidence, never "no difference".
+    missing = [key for key in DIFFERENCE_FLAGS if not isinstance(report.get(key), bool)]
+    if not isinstance(report.get("execution"), list):
+        missing.append("execution")
+    if not isinstance(instance.get("state"), str) or not isinstance(evaluator.get("state"), str):
+        missing.append("state")
+    if missing:
+        blockers.append(f"doctor's report omits {', '.join(missing)}")
+        return "blocked", blockers + reasons, report
     if report.get("config_differs"):
         blockers.append("watcher configuration differs from the admitted configuration")
     if report.get("capabilities_escape_ceiling"):
@@ -327,7 +354,7 @@ def main():
         receipt["unit_active_state"] = props["ActiveState"]
         before = doctor(options.config, props, workdir, "doctor-before")
         plan = []
-        for instance in before.get("instances", []):
+        for instance in instances_of(before, "doctor before re-admission"):
             plan.append(receipt_entry(instance, evaluator))
         receipt["plan"] = plan
         blocked = [p for p in plan if p["classification"] == "blocked"]
@@ -364,7 +391,10 @@ def main():
             receipt["rotations"] = rotations
             after = doctor(options.config, props, workdir, "doctor-after")
             residual = []
-            for instance in after.get("instances", []):
+            covered = instances_of(after, "doctor after re-admission")
+            if {i["instance_id"] for i in covered} != {p["instance_id"] for p in plan}:
+                raise Refusal("doctor after re-admission does not cover exactly the planned instances")
+            for instance in covered:
                 entry = receipt_entry(instance, evaluator)
                 if entry["classification"] != "unchanged":
                     residual.append(entry)

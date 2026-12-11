@@ -145,6 +145,17 @@ version = 1
             .unwrap()
     }
 
+    fn run_as(&self, program: &Path, args: &[&str]) -> Output {
+        Command::new(program)
+            .arg("--config")
+            .arg(&self.config)
+            .arg("--json")
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    }
+
     fn success(&self, args: &[&str]) -> Value {
         let output = self.run(args);
         assert!(output.status.success(), "{args:?}: {}", transcript(&output));
@@ -400,10 +411,39 @@ fn admissions_only_doctor_reports_the_same_instance_facts_as_doctor() {
     let output = fixture.run(&["doctor", "--admissions-only"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["schema"], "nq.admission_doctor.v1");
-    assert!(report["scope"].as_str().unwrap().contains("no store"));
+    assert!(report["scope"].as_str().unwrap().contains("no full store"));
     assert!(report.get("database").is_none() && report.get("retention").is_none());
 
     reinstall(&fixture.helper, &helper_bytes("# package upgrade\n"));
     fs::write(&fixture.site_file, "threshold = 2\n").unwrap();
     compare(false);
+}
+
+/// An evaluator-only change (the common package upgrade once helpers keep
+/// their bytes) leaves the helper binding healthy but the evaluator binding in
+/// drift. `doctor --admissions-only` must not report that as ready.
+#[test]
+fn admissions_only_doctor_is_not_healthy_on_evaluator_only_drift() {
+    let fixture = Fixture::new();
+    fixture.success(&["init"]);
+    fixture.success(&["watcher", "admit", WATCHER]);
+    let other = fixture._root.path().join("nq-other-build");
+    let mut bytes = fs::read(env!("CARGO_BIN_EXE_nq")).unwrap();
+    bytes.extend_from_slice(b"\0another build\0");
+    fs::write(&other, bytes).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = fixture.run_as(&other, &["doctor", "--admissions-only"]);
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("doctor JSON: {}", transcript(&output)));
+    let instance = report["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|value| value["instance_id"] == WATCHER)
+        .cloned()
+        .unwrap();
+    assert_eq!(instance["state"], "healthy", "{report}");
+    assert_eq!(instance["evaluator_binding"]["state"], "drift", "{report}");
+    assert_eq!(report["healthy"], false, "{report}");
+    assert!(!output.status.success(), "{}", transcript(&output));
 }
