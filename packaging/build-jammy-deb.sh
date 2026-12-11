@@ -23,7 +23,9 @@
 # Dependencies are fetched once with network access (`cargo fetch --locked`);
 # the compile and package steps then run with --network=none and --offline.
 # The output directory receives the .deb, the tarball, SHA256SUMS and
-# BUILD-RECORD.json naming the commit, image id, toolchain and member digests.
+# BUILD-RECORD.json naming the commit, image id, toolchain and member digests,
+# plus HELPER-SOURCE-CLOSURE.json: the helpers' source closure and the helper
+# source commit they embed (see "Helpers" below and docs/OPERATIONS.md).
 set -euo pipefail
 umask 0022
 export LC_ALL=C TZ=UTC
@@ -54,30 +56,73 @@ case "$package_version" in
 esac
 image_id=$("$engine" image inspect --format '{{.Id}}' "$image")
 
+# run NETWORK SOURCE_TREE SOURCE_COMMIT TARGET_SUBDIR COMMAND: one container step
+# with SOURCE_TREE at /src, NQ_SOURCE_COMMIT=SOURCE_COMMIT and the cargo
+# target directory /build/TARGET_SUBDIR (empty: /build).
 run() {
-    local network=$1; shift
+    local network=$1 tree=$2 source_commit=$3 subdir=$4; shift 4
     "$engine" run --rm --network="$network" --memory="$memory" --memory-swap="$memory" \
         --userns=keep-id -u "$(id -u):$(id -g)" \
-        -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/build \
+        -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR="/build${subdir:+/$subdir}" \
         -e RUSTUP_TOOLCHAIN=1.94.0-x86_64-unknown-linux-gnu \
-        -e NQ_SOURCE_COMMIT="$commit" -e NQ_PACKAGE_VERSION="$package_version" \
+        -e NQ_SOURCE_COMMIT="$source_commit" -e NQ_PACKAGE_VERSION="$package_version" \
+        -e NQ_HELPER_SOURCE_COMMIT="${helper_commit:-}" \
         -e RUSTFLAGS="--remap-path-prefix=/src=." -e SOURCE_DATE_EPOCH=0 \
-        -v "$src:/src:ro" -v "$work/cargo:/cargo" -v "$target:/build" -v "$out:/output" \
+        -v "$tree:/src:ro" -v "$work/cargo:/cargo" -v "$target:/build" -v "$out:/output" \
         -w /src "$image" bash -c "$*"
 }
 
-run "${NQ_FETCH_NETWORK:-host}" 'cargo fetch --locked'
-run none "cargo --version && rustc --version && cargo build --workspace --release --locked --offline -j$jobs"
-run none "scripts/build-release-bundle.sh $version amd64 /build/release /src/profiles /output"
+helpers=(nq-host-helper nq-host-resource-helper nq-operator-beta-helper nq-synthetic-cache-result-helper)
+helper_packages=$(printf -- ' -p %s' "${helpers[@]}")
+helper_commit=
+
+run "${NQ_FETCH_NETWORK:-host}" "$src" "$commit" "" 'cargo fetch --locked'
+run none "$src" "$commit" "" "cargo --version && rustc --version && cargo build --workspace --release --locked --offline -j$jobs"
+
+# Helpers: built on their own (-p, so their features do not depend on the
+# rest of the workspace) and stamped with the helper source commit, the newest
+# commit whose helper source closure equals the release's. An unchanged
+# helper then keeps its bytes across releases, and admissions that bind it do
+# not drift (packaging/helper-source-commit.py). The closure comes from the
+# dep-info of a first build from the release tree.
+rm -rf -- "$target/helpers-release" "$target/helpers-selected" "$target/helpers-check"
+run none "$src" "$commit" helpers-release "cargo build --release --locked --offline -j$jobs$helper_packages"
+depinfos=()
+for helper in "${helpers[@]}"; do depinfos+=("$target/helpers-release/release/$helper.d"); done
+python3 "$repo/packaging/helper-source-commit.py" "$repo" "$commit" "$src" /src "${depinfos[@]}" \
+    > "$out/HELPER-SOURCE-CLOSURE.json"
+helper_commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$out/HELPER-SOURCE-CLOSURE.json")
+[[ $helper_commit =~ ^[0-9a-f]{40}$ ]] || { echo "no helper source commit" >&2; exit 1; }
+# Build the stamped helpers twice: from the release tree, and from the
+# selected commit's own tree. They must be byte-identical, which checks that
+# the closure is complete; the release-tree build is packaged.
+helper_src=$work/src-helper-$helper_commit
+rm -rf -- "$helper_src"; mkdir -p -- "$helper_src"
+git -C "$repo" archive --format=tar "$helper_commit" | tar -x -C "$helper_src"
+run none "$src" "$helper_commit" helpers-selected "cargo build --release --locked --offline -j$jobs$helper_packages"
+run none "$helper_src" "$helper_commit" helpers-check "cargo build --release --locked --offline -j$jobs$helper_packages"
+for helper in "${helpers[@]}"; do
+    cmp -s -- "$target/helpers-selected/release/$helper" "$target/helpers-check/release/$helper" || {
+        echo "$helper built from $helper_commit differs from its release-tree build; the closure is incomplete" >&2
+        exit 1
+    }
+done
+rm -rf -- "$helper_src"
+bin=$target/package-bin
+rm -rf -- "$bin"; mkdir -p -- "$bin"
+cp -p -- "$target/release/nq" "$target/release/nqd" "$bin/"
+for helper in "${helpers[@]}"; do cp -p -- "$target/helpers-selected/release/$helper" "$bin/"; done
+run none "$src" "$commit" "" "scripts/build-release-bundle.sh $version amd64 /build/package-bin /src/profiles /output"
 
 deb=$out/nq-ng_${package_version}_amd64.deb
 tmp=$(mktemp -d "$work/members.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 dpkg-deb -x "$deb" "$tmp"
-python3 - "$deb" "$tmp" "$commit" "$package_version" "$image" "$image_id" \
+python3 - "$deb" "$tmp" "$commit" "$package_version" "$image" "$image_id" "$out/HELPER-SOURCE-CLOSURE.json" \
     > "$out/BUILD-RECORD.json" <<'PY'
 import hashlib, json, pathlib, sys
-deb, root, commit, version, image, image_id = sys.argv[1:]
+deb, root, commit, version, image, image_id, closure_path = sys.argv[1:]
+closure = json.load(open(closure_path))
 def digest(path):
     return "sha256:" + hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 root = pathlib.Path(root)
@@ -98,6 +143,9 @@ print(json.dumps({
     "rustflags": "--remap-path-prefix=/src=.",
     "source_date_epoch": 0,
     "executables": members,
+    "helper_source_commit": closure["commit"],
+    "helper_source_closure_digest": closure["closure_digest"],
+    "helper_rebuild_from_helper_commit": "byte-identical",
 }, indent=2, sort_keys=True))
 PY
 cat "$out/BUILD-RECORD.json"
