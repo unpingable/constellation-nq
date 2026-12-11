@@ -173,7 +173,11 @@ version = 1
     }
 
     fn doctor_instance(&self) -> (bool, Value) {
-        let output = self.run(&["doctor"]);
+        self.doctor_instance_with(&["doctor"])
+    }
+
+    fn doctor_instance_with(&self, arguments: &[&str]) -> (bool, Value) {
+        let output = self.run(arguments);
         let report: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("doctor JSON: {}", transcript(&output)));
         let instance = report["instances"]
@@ -374,4 +378,32 @@ fn rotate_refuses_an_execution_other_than_the_expected_one() {
     ]);
     assert_eq!(rotated["outcome"], "activated");
     assert_ne!(rotated["admission_id"], admitted["admission_id"]);
+}
+
+/// `doctor --admissions-only` reports, per instance, exactly the admission
+/// facts the full `doctor` reports (state, diagnostic, evaluator binding and
+/// the whole binding difference), healthy or drifted, and says that it makes
+/// no store-health claim. Package re-admission classifies on it.
+#[test]
+fn admissions_only_doctor_reports_the_same_instance_facts_as_doctor() {
+    let fixture = Fixture::with_site_file();
+    fixture.success(&["init"]);
+    fixture.success(&["watcher", "admit", WATCHER]);
+    let compare = |expect_healthy: bool| {
+        let (full_ok, full) = fixture.doctor_instance();
+        let (scoped_ok, scoped) = fixture.doctor_instance_with(&["doctor", "--admissions-only"]);
+        assert_eq!(full_ok, expect_healthy, "{full}");
+        assert_eq!(scoped_ok, expect_healthy, "{scoped}");
+        assert_eq!(scoped, full, "scoped and full doctor must agree per instance");
+    };
+    compare(true);
+    let output = fixture.run(&["doctor", "--admissions-only"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "nq.admission_doctor.v1");
+    assert!(report["scope"].as_str().unwrap().contains("no store"));
+    assert!(report.get("database").is_none() && report.get("retention").is_none());
+
+    reinstall(&fixture.helper, &helper_bytes("# package upgrade\n"));
+    fs::write(&fixture.site_file, "threshold = 2\n").unwrap();
+    compare(false);
 }

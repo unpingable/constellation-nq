@@ -11,8 +11,12 @@ requalifies them. This tool is that supported, scriptable step:
 
 1. It verifies the installed package with `dpkg --verify` and refuses if any
    package-owned file differs from the package database.
-2. It runs `nq doctor` for the store, through the same transient capability
-   wrapper the operator procedure uses, and classifies every instance:
+2. It runs `nq doctor --admissions-only` for the store, through the same
+   transient capability wrapper the operator procedure uses, and classifies
+   every instance. That scope reports exactly doctor's admission facts without
+   the store-wide validations, so it takes seconds rather than a full scan of
+   a multi-gigabyte store while the store is stopped; validate the store
+   (`admin validate --full`) separately, before or after the window:
    - unchanged: helper binding healthy and evaluator binding current;
    - package_drift: the package explains the whole difference between the
      admitted binding and the host. doctor's binding_differences lists every
@@ -130,7 +134,8 @@ def package_owner(path):
 
 
 def unit_properties(unit):
-    names = ["User", "Group", "ReadWritePaths", "ReadOnlyPaths", "ActiveState", "LoadState", "LimitFSIZE"]
+    names = ["User", "Group", "ReadWritePaths", "ReadOnlyPaths", "ActiveState", "LoadState",
+             "LimitFSIZE", "LimitFSIZESoft"]
     out = run(["systemctl", "show", unit, "--no-pager"] + [f"--property={n}" for n in names]).stdout
     values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     if values.get("LoadState") != "loaded":
@@ -146,8 +151,8 @@ def nq_as_unit(unit_props, args, workdir, name):
     props += HARDENING
     # The store opens under its unit's per-file limit, and nq refuses to work
     # on a store whose capacity envelope exceeds the current limit; run with
-    # exactly the store unit's limit, falling back to 1G only if it has none.
-    props.append(f"LimitFSIZE={unit_props.get('LimitFSIZE') or '1G'}")
+    # exactly the store unit's soft and hard limits.
+    props.append(file_size_limit(unit_props))
     if unit_props.get("ReadOnlyPaths"):
         props.append(f"ReadOnlyPaths={unit_props['ReadOnlyPaths']}")
     if unit_props.get("ReadWritePaths"):
@@ -165,12 +170,32 @@ def nq_as_unit(unit_props, args, workdir, name):
     return result.returncode, out, err
 
 
+LIMIT_VALUE = re.compile(r"^(infinity|[0-9]+)$")
+
+
+def file_size_limit(unit_props):
+    """The store unit's LimitFSIZE as a transient-unit property, soft:hard.
+
+    systemctl reports the hard limit as LimitFSIZE and the soft one as
+    LimitFSIZESoft (each a byte count or "infinity"). Both are required: a
+    missing or malformed value refuses rather than substituting one.
+    """
+    hard, soft = unit_props.get("LimitFSIZE"), unit_props.get("LimitFSIZESoft")
+    for label, value in (("LimitFSIZE", hard), ("LimitFSIZESoft", soft)):
+        if not value or not LIMIT_VALUE.match(value):
+            raise Refusal(f"store unit reports no usable {label} ({value!r}); refusing to guess a file size limit")
+    return f"LimitFSIZE={soft}:{hard}"
+
+
 def doctor(config, unit_props, workdir, name):
-    _, out, err = nq_as_unit(unit_props, ["--config", config, "--json", "doctor"], workdir, name)
+    _, out, err = nq_as_unit(unit_props, ["--config", config, "--json", "doctor", "--admissions-only"],
+                             workdir, name)
     try:
         report = json.loads(out)
     except json.JSONDecodeError as error:
         raise Refusal(f"doctor produced no JSON report ({error}): {err.strip()[-2000:]}")
+    if not isinstance(report, dict) or report.get("schema") != "nq.admission_doctor.v1":
+        raise Refusal(f"doctor --admissions-only returned an unexpected report: {str(report)[:300]}")
     return report
 
 

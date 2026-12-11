@@ -151,7 +151,7 @@ pub enum Command {
         command: DiagnosticsCommand,
     },
     /// Diagnose configuration, storage, profiles, and admission drift.
-    Doctor,
+    Doctor(DoctorArgs),
     /// Create a verified backup while the daemon is stopped.
     Backup(BackupArgs),
     /// Restore a verified nq-ng backup to an absent destination.
@@ -355,6 +355,19 @@ pub enum DiagnosticsCommand {
         #[arg(long)]
         import_id: Option<String>,
     },
+}
+
+/// Doctor scope.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Report only the admission bindings (helper binding, evaluator binding
+    /// and the whole binding difference per instance). Skips the store,
+    /// provider-intake, diagnostic-artifact, retention and capacity checks, so
+    /// it claims nothing about store health; run `admin validate --full` or a
+    /// full `doctor` for that. Package re-admission uses this scope to
+    /// classify drift without a full store validation.
+    #[arg(long)]
+    pub admissions_only: bool,
 }
 
 /// Backup workflow.
@@ -805,7 +818,10 @@ pub async fn run(options: Nq) -> Result<()> {
         Command::Diagnostics { command } => {
             diagnostics_command(&options.config, command, options.json).await
         }
-        Command::Doctor => doctor(&options.config, options.json),
+        Command::Doctor(args) if args.admissions_only => {
+            doctor_admissions(&options.config, options.json)
+        }
+        Command::Doctor(_) => doctor(&options.config, options.json),
         Command::Backup(arguments) => backup(&options.config, &arguments.destination, options.json),
         Command::Restore(arguments) => {
             restore(
@@ -2392,31 +2408,9 @@ fn validation_watermark_value(store: &Store) -> Result<Value> {
     }))
 }
 
-fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
-    let config = NqConfig::load(config_path)?;
-    validate_compiled_profiles(&config)?;
-    let store = Store::open_read_only(&config.database_path)?;
-    let validation_watermark = validation_watermark_value(&store)?;
-    store.validate()?;
-    nq_core::engine::validate_provider_intake_history(&store)?;
-    let mut diagnostic_artifacts = diagnostic_artifact_custody_summary(&store)?;
-    let semantic_artifact_error = if diagnostic_artifacts.first_corruption.is_none() {
-        match nq_core::engine::validate_diagnostic_artifact_history(&store) {
-            Ok(verified) => {
-                diagnostic_artifacts = DiagnosticArtifactCustodySummary::from(verified);
-                None
-            }
-            Err(error) => {
-                // Still disclose the dispositions that verify on their own.
-                diagnostic_artifacts.inadmissible_dispositions =
-                    nq_core::engine::validate_inadmissible_artifact_dispositions(&store)
-                        .unwrap_or_default();
-                Some(error)
-            }
-        }
-    } else {
-        None
-    };
+/// Per-instance admission diagnosis: the helper binding, the evaluator
+/// binding and the whole binding difference, as `doctor` reports them.
+fn admission_diagnostics(config: &NqConfig, store: &Store) -> Result<Vec<Value>> {
     let mut diagnostics = Vec::new();
     for watcher in &config.watchers {
         let lock_path = config
@@ -2438,7 +2432,7 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
         // different evaluator artifact until `watcher rotate`. Package upgrade
         // tooling reads this field to select instances for re-admission.
         let evaluator_binding =
-            match nq_core::engine::check_collection_binding(&store, &config, watcher) {
+            match nq_core::engine::check_collection_binding(store, config, watcher) {
                 Ok(()) => json!({"state": "current"}),
                 Err(error @ nq_core::engine::EngineError::EvaluatorArtifactDrift { .. }) => {
                     json!({"state": "drift", "diagnostic": error.to_string()})
@@ -2476,6 +2470,60 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
             }),
         });
     }
+    Ok(diagnostics)
+}
+
+/// `doctor --admissions-only`: the admission section of `doctor` without the
+/// store-wide validations. Exits non-zero when any instance is not healthy,
+/// after printing the report.
+fn doctor_admissions(config_path: &Path, json_output: bool) -> Result<()> {
+    let config = NqConfig::load(config_path)?;
+    validate_compiled_profiles(&config)?;
+    let store = Store::open_read_only(&config.database_path)?;
+    let diagnostics = admission_diagnostics(&config, &store)?;
+    let healthy = diagnostics.iter().all(|value| value["state"] == "healthy");
+    print_value(
+        &json!({
+            "schema": "nq.admission_doctor.v1",
+            "scope": "admission bindings only; no store, provider-intake, diagnostic-artifact, retention or capacity validation",
+            "healthy": healthy,
+            "instances": diagnostics,
+        }),
+        json_output,
+    )?;
+    if healthy {
+        Ok(())
+    } else {
+        bail!("doctor found one or more failed admission bindings")
+    }
+}
+
+fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
+    let config = NqConfig::load(config_path)?;
+    validate_compiled_profiles(&config)?;
+    let store = Store::open_read_only(&config.database_path)?;
+    let validation_watermark = validation_watermark_value(&store)?;
+    store.validate()?;
+    nq_core::engine::validate_provider_intake_history(&store)?;
+    let mut diagnostic_artifacts = diagnostic_artifact_custody_summary(&store)?;
+    let semantic_artifact_error = if diagnostic_artifacts.first_corruption.is_none() {
+        match nq_core::engine::validate_diagnostic_artifact_history(&store) {
+            Ok(verified) => {
+                diagnostic_artifacts = DiagnosticArtifactCustodySummary::from(verified);
+                None
+            }
+            Err(error) => {
+                // Still disclose the dispositions that verify on their own.
+                diagnostic_artifacts.inadmissible_dispositions =
+                    nq_core::engine::validate_inadmissible_artifact_dispositions(&store)
+                        .unwrap_or_default();
+                Some(error)
+            }
+        }
+    } else {
+        None
+    };
+    let diagnostics = admission_diagnostics(&config, &store)?;
     let instances_healthy = diagnostics.iter().all(|value| value["state"] == "healthy");
     let unsupported_artifacts = diagnostic_artifacts
         .unsupported_available

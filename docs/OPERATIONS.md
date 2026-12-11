@@ -1787,9 +1787,23 @@ file is the host's file permissions; a rewrite changes its bytes and is drift.
 A package that changes `/usr/bin/nq` changes the evaluator that every
 admission binds, so every instance of every store needs `watcher rotate`
 after the upgrade. A package that changes only a helper needs it for the
-instances that run that helper. Helper bytes record the source commit, so a
-helper built from a different commit has a different digest even when its
-source is unchanged. `doctor` reports both bindings per instance: `state`
+instances that run that helper. Helper bytes record a source commit
+(`--build-info`). The package recipe (`packaging/build-jammy-deb.sh`) stamps
+the helpers with the *helper source commit*: the newest commit at which the
+helpers' own source closure is identical to the release's. The closure is
+every repository path the helpers' Cargo dep-info lists (crate sources,
+`include_bytes!` inputs such as `protocol/fixtures`, build-script inputs such
+as every workspace manifest), plus `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml` and the recipe; no file may differ and no file may be
+added or removed under a listed directory. The recipe builds the stamped
+helpers from the release tree and again from the helper commit's own tree and
+refuses unless they are byte-identical, so a helper's embedded commit always
+names a source revision that rebuilds it exactly. A release that does not
+touch the helper closure therefore ships byte-identical helpers, and only the
+evaluator change needs rotation. `nq` and `nqd` still record the release
+commit; the build record names both commits
+(`source_commit`, `helper_source_commit`) and the closure digest.
+`doctor` reports both bindings per instance: `state`
 for the helper binding and `evaluator_binding.state` (`current`, `drift` or
 `unverified`) for the evaluator.
 
@@ -1804,8 +1818,16 @@ sudo systemctl stop nqd.service
 ```
 
 It first requires `dpkg --verify nq-ng` to be clean and `/usr/bin/nq` to be
-owned by `nq-ng`. It runs `doctor` through a transient unit with the store
-unit's account and paths and the capability set above. `doctor` reports, per
+owned by `nq-ng`. It runs `doctor --admissions-only` through a transient
+unit with the store unit's account and paths, the capability set above and
+the store unit's own `LimitFSIZE` (soft and hard; a unit that reports neither
+is refused rather than given a substitute). That scope reports exactly the
+per-instance admission facts of a full `doctor` but skips the store-wide
+validations (store structure, provider intake, diagnostic artifacts,
+retention, capacity), so on a multi-gigabyte store it takes seconds instead
+of a full scan while the unit is stopped. It claims nothing about store
+health: validate the store with `admin validate --full` before or after the
+window. `doctor` reports, per
 instance, `binding_differences` (`nq.admission_drift.v1`): every difference
 between the admitted lock and the host, not only the first drift — each
 changed execution fact by component (`root`, `execution_chain[N]`,

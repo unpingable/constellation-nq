@@ -42,7 +42,9 @@ def load(monkeypatch, doctor_reports, rotations):
 
     def nq_as_unit(props, args, workdir, name):
         if "doctor" in args:
-            return 1, json.dumps({"instances": [doctor_reports.pop(0)]}), ""
+            assert args[-2:] == ["doctor", "--admissions-only"], args
+            return 1, json.dumps({"schema": "nq.admission_doctor.v1",
+                                  "instances": [doctor_reports.pop(0)]}), ""
         if "rotate" in args:
             index = args.index("rotate")
             rotations.append(args[index + 1])
@@ -206,13 +208,8 @@ def test_post_rotation_drift_receipt_records_every_reported_difference(monkeypat
     assert residual["evaluator_binding"] == {"state": "current"}
 
 
-@pytest.mark.parametrize("unit_limit,expected", [("8589934592", "8589934592"), ("infinity", "infinity"),
-                                                 (None, "1G")])
-def test_nq_runs_under_the_store_units_file_size_limit(tmp_path, unit_limit, expected):
-    # nq refuses a store whose capacity envelope exceeds the current per-file
-    # limit (Labelwatch Ops runs under LimitFSIZE=8G), so the transient unit
-    # must carry the store unit's limit rather than a fixed one.
-    loader = importlib.machinery.SourceFileLoader("nq_package_readmit_limit", TOOL)
+def _limit_module(tmp_path, name):
+    loader = importlib.machinery.SourceFileLoader(name, TOOL)
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
@@ -223,15 +220,42 @@ def test_nq_runs_under_the_store_units_file_size_limit(tmp_path, unit_limit, exp
 
     def run(argv, check=True):
         seen.append(argv)
-        for name in ("out", "err"):
-            (tmp_path / f"probe.{name}").write_text("")
+        for stream in ("out", "err"):
+            (tmp_path / f"probe.{stream}").write_text("")
         return Result()
 
     module.run = run
-    props = {"User": "nq"}
-    if unit_limit is not None:
-        props["LimitFSIZE"] = unit_limit
-    module.nq_as_unit(props, ["--json", "doctor"], str(tmp_path), "probe")
+    return module, seen
+
+
+@pytest.mark.parametrize("hard,soft,expected", [
+    ("8589934592", "8589934592", "8589934592:8589934592"),
+    ("infinity", "infinity", "infinity:infinity"),
+    ("8589934592", "1073741824", "1073741824:8589934592"),
+])
+def test_nq_runs_under_the_store_units_soft_and_hard_file_size_limits(tmp_path, hard, soft, expected):
+    # nq refuses a store whose capacity envelope exceeds the current per-file
+    # limit (Labelwatch Ops runs under LimitFSIZE=8G), so the transient unit
+    # carries the store unit's limits, soft and hard, rather than a fixed one.
+    module, seen = _limit_module(tmp_path, "nq_package_readmit_limit")
+    module.nq_as_unit({"User": "nq", "LimitFSIZE": hard, "LimitFSIZESoft": soft},
+                      ["--json", "doctor"], str(tmp_path), "probe")
     (argv,) = seen
     limits = [argv[i + 1] for i, a in enumerate(argv) if a == "--property" and argv[i + 1].startswith("LimitFSIZE=")]
     assert limits == [f"LimitFSIZE={expected}"]
+
+
+@pytest.mark.parametrize("props", [{}, {"LimitFSIZE": "8589934592"}, {"LimitFSIZESoft": "8589934592"},
+                                   {"LimitFSIZE": "8G", "LimitFSIZESoft": "8G"}, {"LimitFSIZE": "", "LimitFSIZESoft": ""}])
+def test_a_missing_or_unparsed_file_size_limit_refuses_instead_of_substituting(tmp_path, props):
+    module, seen = _limit_module(tmp_path, "nq_package_readmit_nolimit")
+    with pytest.raises(module.Refusal):
+        module.nq_as_unit({"User": "nq", **props}, ["--json", "doctor"], str(tmp_path), "probe")
+    assert seen == []
+
+
+def test_a_doctor_report_without_the_admission_scope_schema_refuses(monkeypatch):
+    module = load(monkeypatch, [], [])
+    monkeypatch.setattr(module, "nq_as_unit", lambda *a: (1, json.dumps({"instances": []}), ""))
+    with pytest.raises(module.Refusal):
+        module.doctor("/etc/nq/nq.toml", {"User": "nq"}, "/nonexistent", "doctor-before")
