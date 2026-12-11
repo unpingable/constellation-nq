@@ -77,7 +77,6 @@ HARDENING = [
     "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
     "AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
     "LimitNOFILE=4096",
-    "LimitFSIZE=1G",
     "LimitCORE=0",
     "TasksMax=256",
     "MemoryMax=4G",
@@ -131,7 +130,7 @@ def package_owner(path):
 
 
 def unit_properties(unit):
-    names = ["User", "Group", "ReadWritePaths", "ReadOnlyPaths", "ActiveState", "LoadState"]
+    names = ["User", "Group", "ReadWritePaths", "ReadOnlyPaths", "ActiveState", "LoadState", "LimitFSIZE"]
     out = run(["systemctl", "show", unit, "--no-pager"] + [f"--property={n}" for n in names]).stdout
     values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     if values.get("LoadState") != "loaded":
@@ -145,6 +144,10 @@ def nq_as_unit(unit_props, args, workdir, name):
     stderr = os.path.join(workdir, f"{name}.err")
     props = [f"User={unit_props['User']}", f"Group={unit_props.get('Group') or unit_props['User']}"]
     props += HARDENING
+    # The store opens under its unit's per-file limit, and nq refuses to work
+    # on a store whose capacity envelope exceeds the current limit; run with
+    # exactly the store unit's limit, falling back to 1G only if it has none.
+    props.append(f"LimitFSIZE={unit_props.get('LimitFSIZE') or '1G'}")
     if unit_props.get("ReadOnlyPaths"):
         props.append(f"ReadOnlyPaths={unit_props['ReadOnlyPaths']}")
     if unit_props.get("ReadWritePaths"):
