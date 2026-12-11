@@ -155,6 +155,16 @@ pub(crate) fn validate_boundary_scoped(
     connection: &Connection,
     scope: crate::Scope<'_>,
 ) -> Result<(), StoreError> {
+    // The boundary and the coverage above each floor are read by separate
+    // statements. Outside a transaction (a read-only doctor beside a running
+    // daemon) an expiry committed between them advances the floors and
+    // deletes the rows below them, which reads as a gap above the old floor.
+    // One read snapshot; it reads only, so dropping it rolls nothing back.
+    let _snapshot = if connection.is_autocommit() {
+        Some(connection.unchecked_transaction()?)
+    } else {
+        None
+    };
     let b = validate_boundary_header(connection)?;
     // Before any expiry, the certified append-only frontier already proves
     // old rows. Check only newly appended intake rows for an impossible retired
@@ -247,6 +257,8 @@ fn validate_boundary_with(
     retired_now: Option<&[String]>,
 ) -> Result<(), StoreError> {
     let b = validate_boundary_header(connection)?;
+    #[cfg(test)]
+    expiry_test_hook(connection, "boundary_header_read")?;
     if retired_now.is_some() {
         // Inside an expiry that relies on a certification under the previous
         // boundary: rows above the new floors were contiguous above the old

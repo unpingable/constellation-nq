@@ -17014,6 +17014,29 @@ mod tests {
     }
 
     #[test]
+    fn full_validation_reads_boundary_and_coverage_in_one_snapshot() {
+        // doctor: a read-only full validation while the daemon's expiry
+        // advances the report floor and deletes the rows below it between
+        // the boundary read and the coverage read.
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("concurrent-expiry.db");
+        let before=retention_window_fixture(&path,12).retention_boundary().unwrap();
+        let reader=Store::open_read_only(&path).unwrap();
+        let writer_path=path.clone();let floor=before.report_floor;
+        retention::EXPIRY_TEST_HOOK.with(|slot| *slot.borrow_mut()=Some(("boundary_header_read",Box::new(move |_| {
+            let after=std::thread::spawn(move || {
+                Store::open(writer_path)?.expire_ordinary_before("2100-01-01T00:00:00Z")
+            }).join().unwrap()?.boundary;
+            assert!(after.report_floor>floor,"expiry must advance the report floor past {floor}: {after:?}");
+            Ok(())
+        }))));
+        let result=reader.validate();
+        assert!(retention::EXPIRY_TEST_HOOK.with(|slot| slot.borrow().is_none()),"the expiry ran between the reads");
+        result.expect("a concurrent expiry is not a retained coverage gap");
+        assert!(reader.retention_boundary().unwrap().report_floor>before.report_floor);
+        reader.validate().unwrap();
+    }
+
+    #[test]
     fn retention_foreign_generation_during_snapshot_refuses_second_retirement() {
         let root=tempfile::tempdir().unwrap();let path=root.path().join("foreign-retirement.db");
         let mut store=retention_window_fixture(&path,12);let other=path.clone();
