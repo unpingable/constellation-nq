@@ -4,15 +4,16 @@ This maps each rule anchor of the candidate beta alert registry
 (`constellation-beta.rules.yml` and `RUNBOOKS.md` in the Cartography
 `architecture/beta-observability/` design, recorded 2026-10-02) to the
 `condition.component`, `condition.rule` and `severity` of an
-`nq.notification_delivery_intent.v2`. The `rule` values below are the closed
-set NQ accepts. The retired `docket-not-ready` anchor is excluded.
+`nq.notification_delivery_intent.v2`. The `rule` values below are the unloaded,
+packaged escalation-policy example. An approved, digest-pinned
+[escalation document](ESCALATION-POLICY.md) can change permissions without an
+adapter release. The retired `docket-not-ready` anchor is excluded from the example.
 
-**No component evaluates or emits any of these conditions today.** The
-registry's rules reference proposed metrics that no component exports yet, and
-no rule evaluator (vmalert, Prometheus or Alertmanager) runs anywhere in the
-estate. NQ's PagerDuty route only delivers an intent that an operator or a
-site script has written and submitted. The "evaluated by" column records that
-gap and the issue where each owner was asked for the telemetry.
+The table reflects the historical registry and adds Monitor's remediation
+journal page. The [Monitor vector](../fixtures/notifications/nq-page-anchors.json)
+records the seven page-eligible tuples, including disabled rules. Verify the
+selected route and actual producer export before enrollment. No row attests
+to a deployed evaluator or successful dispatch.
 
 "Page?" is the registry's `severity: page` label. It is the evaluator's
 response-class decision, and the evaluator must state it in the intent as
@@ -21,13 +22,13 @@ is an interruption channel and refuses non-page intents: a "yes" condition is
 sent with `response_class: page`, for both trigger and resolve. A "no"
 condition is `attention`; send it as a v1 intent to a Slack, Discord or
 local-inbox route, because a PagerDuty route retains it as the refusal
-`response_class_not_page`. The rule anchors stay in the closed set so an
-evaluator can still decide to page on one. The severity column is only
+`response_class_not_page`. An installed policy must permit the rule and
+component before an evaluator can submit a page. The severity column is only
 PagerDuty's payload `severity` (registry `page` maps to `critical`, `warn` to
 `warning`); a site may choose another mapping, but the rule and component
-values are fixed.
+values must be permitted by the effective escalation policy.
 
-| Rule anchor | component | severity | Page? | Suggested `target_class` | Operator response | Evaluated by (today / future owner) |
+| Rule anchor | component | severity | Page? | Suggested `target_class` | Operator response | Original evaluation plan |
 |---|---|---|---|---|---|---|
 | `nq-no-fresh-acquisition` | `nq` | `critical` | yes | watcher instance class, e.g. `host-posture` | RUNBOOKS.md#nq-no-fresh-acquisition | nobody / NQ metrics (constellation-nq#15) |
 | `nq-latency-near-bound` | `nq` | `warning` | no | command class, e.g. `acquire` | RUNBOOKS.md#nq-latency-near-bound | nobody / NQ metrics (constellation-nq#15) |
@@ -43,15 +44,16 @@ values are fixed.
 | `docket-reconciliation-lag` | `docket` | `warning` | no | — | RUNBOOKS.md#docket-reconciliation-lag | nobody / Docket (constellation-docket#6) |
 | `ag-executor-unavailable` | `ag` | `critical` | yes | — | RUNBOOKS.md#ag-executor-unavailable | nobody / AG (constellation-ag#14) |
 | `ag-repeated-refusals` | `ag` | `warning` | no | bounded refusal reason class | RUNBOOKS.md#ag-repeated-refusals | nobody / AG (constellation-ag#14) |
+| `remediation-journal-critical` | `service` | `critical` | yes | — | Take sealed segments into custody oldest first | Monitor Attention |
 | `service-down` | `service` | `critical` | yes | unit name, e.g. `nqd.service` | RUNBOOKS.md#service-down | nobody / a host service-state exporter (not yet owned) |
 | `host-disk` | `host_posture` | `warning` | no | mount class, e.g. `root` | RUNBOOKS.md#host-disk | nobody / a host filesystem exporter (not yet owned) |
 | `build-identity` | `service` | `warning` | no | component name, e.g. `nq` | RUNBOOKS.md#build-identity | nobody / a build-info textfile check (not yet owned) |
 
 Notes:
 
-- The closed component set has no host-level value, so `host-disk` uses
-  `host_posture`, the existing host observation owner. Changing that needs a
-  new closed value, not a free-form string.
+- The example component set has no host-level value, so `host-disk` uses
+  `host_posture`, the existing host observation owner. Changing that needs an
+  explicitly permitted value in the installed policy.
 - `docket-unsettled` serves two registry rules with different severities. They
   share a dedup key unless they use different `target_class` values, so a site
   that sends both should give them distinct classes (for example `oldest` and

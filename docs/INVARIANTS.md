@@ -493,3 +493,20 @@ power loss, broad migration and provider coverage, and live acceptance.
 - **Existing stop remediation.** The queued writable-reopen progress defect has
   its own owner and recovery evidence. The exact live hang attribution remains
   with that work.
+
+## Notification page authority
+
+For a new submission, each transport checks the installed policy's pinned
+bytes, route and class, and the rule and component for a condition intent.
+No compiled example grants permission. Without a binding, a well-formed page
+must end in a retained refusal before replay, credentials or dispatch.
+Notice delivery and observation remain available. An invalid pin fails
+notification admission. Historical inspection requires no current grant.
+
+[Policy checks](../crates/nq-app/tests/escalation_policy.rs) exercise the
+Monitor page vector against the example PagerDuty route.
+[Condition delivery](../crates/nq-app/tests/condition_page_delivery.rs) and
+[transport tests](../crates/nq-app/src/notification.rs) check refusal before
+effects and the network gate. A new producer tuple outside the example, or
+dispatch after revocation, falsifies this coverage. Operators must separately
+verify the installed document, routes and provider response.

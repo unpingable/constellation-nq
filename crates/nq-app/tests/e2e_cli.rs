@@ -45,15 +45,21 @@ fn observation_check_reports_scope_without_opening_the_store() {
     )
     .expect("write observation configuration");
 
-    let normal = success(run(nq, &config, &["--json", "config", "check"]));
+    let normal = run(nq, &config, &["--json", "config", "check"]);
     let flags = &["--json", "config", "check", "--observation-only"];
     let observation = success(run(nq, &config, flags));
-    assert_eq!(normal["valid"], true);
+    assert!(!normal.status.success());
+    assert!(String::from_utf8_lossy(&normal.stderr).contains("missing escalation policy"));
     assert_eq!(observation["scope"], "observation");
     assert_eq!(observation["observation_valid"], true);
     assert_eq!(observation["notification_policy_checked"], false);
     assert!(observation.get("valid").is_none());
-    assert_eq!(observation["config_digest"], normal["config_digest"]);
+    assert!(
+        observation["config_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
     assert!(!database.exists());
 
     fs::write(&config, "schema = \"nq.config.v1\"\n").expect("write incomplete configuration");

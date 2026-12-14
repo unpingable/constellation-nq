@@ -19259,6 +19259,7 @@ sys.stdout.write("\n")
         validate_compiled_watcher(&watcher).expect("owner-valid watcher");
         let config = NqConfig {
             replay_predecessor: None,
+            escalation_policy: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -19459,6 +19460,7 @@ sys.stdout.write("\n")
         };
         let config = NqConfig {
             replay_predecessor: None,
+            escalation_policy: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -19540,6 +19542,7 @@ sys.stdout.write("\n")
         };
         let config = NqConfig {
             replay_predecessor: None,
+            escalation_policy: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),

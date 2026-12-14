@@ -23,6 +23,11 @@ at read time, so its output changes for any store that has delivery records,
 Slack-only stores included. A PagerDuty record left `unknown` (for example
 after a timeout) blocks rollover for the life of the store.
 
+Operator-installed escalation authorization, exact digest pins, effective-policy
+inspection, notification admission refusal, observation diagnostics and rollback are described in
+[`ESCALATION-POLICY.md`](ESCALATION-POLICY.md). No document is installed or
+activated by package installation.
+
 The remainder of this runbook preserves the earlier NQ-ng developer-preview
 service procedures. It remains useful for its named daemon, package and
 diagnostic surfaces, but its schema-v5 and “not implemented yet” statements are
@@ -167,7 +172,7 @@ recorded build environment. A development build without `NQ_SOURCE_COMMIT`
 prints `nq 0.2.4` and `"source_commit":null`, and is not packageable.
 
 At every service start under the intact packaged unit, systemd runs the
-installed inner-manifest check from `/usr` before `config check`. Missing or
+installed inner-manifest check from `/usr` before `config check --observation-only`. Missing or
 changed packaged bytes fail startup:
 
 ```sh
@@ -182,6 +187,19 @@ the unit through the package or inner manifest when that threat is in scope.
 Restore drift by reinstalling the exact verified package, never by
 recalculating the shipped manifest in place.
 
+The explicit observation-only check validates normal configuration shape and
+compiled observation profiles, without loading the installed notification policy.
+Its JSON identifies `scope: observation`, `observation_valid: true` and
+`notification_policy_checked: false`; it does not print `valid: true` or establish
+delivery readiness. A missing or broken policy therefore does not prevent the
+packaged service from observing. The daemon still reports that problem. An absent
+policy binding leaves existing informational/attention notices available through
+configured routes; Page admission requires an installed document. An invalid
+configured policy, including a missing pinned file, refuses notification admission.
+These delivery checks remain separate from observation startup. Malformed configuration and uncompiled
+profiles still refuse. Default `config check`, `config diff` and `config apply`
+remain strict; run the owning policy checks before relying on Page delivery.
+
 ## Configure and initialize
 
 The package installs its sample outside `/etc`. Install it only when no active
@@ -191,7 +209,7 @@ configuration exists:
 sudo test ! -e /etc/nq/nq.toml
 sudo install -o root -g nq -m 0640 \
   /usr/share/doc/nq-ng/examples/nq.toml /etc/nq/nq.toml
-sudo -u nq nq --config /etc/nq/nq.toml config check
+sudo -u nq nq --config /etc/nq/nq.toml config check --observation-only
 ```
 
 Review and replace the sample nonce before admission. The sample's helper path
