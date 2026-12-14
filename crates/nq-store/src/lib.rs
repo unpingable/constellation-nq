@@ -6413,6 +6413,8 @@ impl NotificationDeliverySummary {
 pub struct NotificationRouteDeliverySummary {
     /// Retained without a claim.
     pub pending: u64,
+    /// Subset of pending intents past the claim deadline or without a reliable time.
+    pub unclaimed_overdue: u64,
     /// Claimed without a terminal outcome: in flight, or interrupted.
     pub claimed_without_outcome: u64,
     pub refused: u64,
@@ -6423,7 +6425,7 @@ pub struct NotificationRouteDeliverySummary {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settlements: BTreeMap<NotificationDisposition, u64>,
     pub newest_accepted_at: Option<String>,
-    /// For each condition (the route, plus the v2 condition when present)
+    /// Every overdue intent and unsettled unknown, plus for each condition
     /// whose newest terminal outcome is a failure, that failure, oldest
     /// first. A refusal counts, except the deliberate network-disabled
     /// refusal and the saved-check input refusals.
@@ -8858,6 +8860,25 @@ impl Store {
                 ));
             }
             let status = notification_delivery_status_row(&transaction, &notification_id)?;
+            if status.event_count == 0 {
+                let binds: bool = transaction.query_row(
+                    "SELECT destination_kind=?2 AND payload_json=?3 AND idempotency_key=?4
+                     AND NOT EXISTS (SELECT 1 FROM notification_attempts WHERE notification_id=?1)
+                     FROM notification_outbox WHERE notification_id=?1",
+                    params![
+                        notification_id,
+                        notification.destination_kind,
+                        notification.payload.as_bytes(),
+                        notification.idempotency_key
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !binds {
+                    return Err(StoreError::Invariant(
+                        "pending notification has changed delivery binding".into(),
+                    ));
+                }
+            }
             transaction.commit()?;
             return Ok(NotificationDeliveryRetention::Existing(status));
         }
@@ -8874,6 +8895,15 @@ impl Store {
     ) -> Result<(), StoreError> {
         settlement::refuse_reserved_detail(&event.detail, true)?;
         let transaction = self.immediate_transaction()?;
+        // Recheck inside the event-1 transaction. A newer trigger or resolve
+        // can arrive while an interrupted submission is being re-admitted.
+        if event.outcome == "claimed"
+            && newer_same_condition(&transaction, &event.notification_id)?.is_some()
+        {
+            return Err(StoreError::Invariant(
+                "a newer notification exists for this condition".into(),
+            ));
+        }
         transaction.execute("INSERT INTO notification_delivery_events (notification_id, event_number, occurred_at, outcome, detail_json) VALUES (?1, ?2, ?3, ?4, ?5)", params![event.notification_id, event.event_number, event.occurred_at, event.outcome, event.detail.as_bytes()])?;
         transaction.commit()?;
         Ok(())
@@ -8945,12 +8975,26 @@ impl Store {
     /// grows with retained deliveries) and records nothing. A claim without an
     /// outcome made before `stale_before` is reported as an `unknown` failure
     /// with reason `claim_stale`; a later one is in flight.
+    pub fn notification_delivery_summary(
+        &self,
+        stale_before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<NotificationDeliverySummary, StoreError> {
+        self.notification_delivery_summary_at(chrono::Utc::now(), stale_before, stale_before)
+    }
+
+    /// Project custody with independent deadlines for unclaimed and claimed work.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error for invalid retained custody or a failed read.
     #[allow(
         clippy::too_many_lines,
         reason = "Counts, newest-per-condition and stale-claim folding share one read"
     )]
-    pub fn notification_delivery_summary(
+    pub fn notification_delivery_summary_at(
         &self,
+        now: chrono::DateTime<chrono::Utc>,
+        unclaimed_before: chrono::DateTime<chrono::Utc>,
         stale_before: chrono::DateTime<chrono::Utc>,
     ) -> Result<NotificationDeliverySummary, StoreError> {
         let mut summary = NotificationDeliverySummary::default();
@@ -9010,12 +9054,12 @@ impl Store {
                 SELECT *, CASE WHEN json_extract(CAST(intent_json AS TEXT), '$.schema') = 'nq.local-inbox-delivery-intent/v1' \
                   THEN json_extract(CAST(intent_json AS TEXT), '$.intent') ELSE CAST(intent_json AS TEXT) END AS submitted \
                 FROM notification_delivery_intents) \
-             SELECT i.route_reference, i.notification_id, e.outcome, e.occurred_at, e.detail_json, \
+             SELECT i.route_reference, i.notification_id, COALESCE(e.outcome, 'pending'), COALESCE(e.occurred_at, i.created_at), COALESCE(e.detail_json, CAST('{}' AS BLOB)), \
                 CASE WHEN json_extract(i.submitted, '$.schema') = 'nq.notification_delivery_intent.v2' \
                   THEN json_extract(i.submitted, '$.condition.site') || ':' || json_extract(i.submitted, '$.condition.component') || ':' || json_extract(i.submitted, '$.condition.rule') || COALESCE(':' || json_extract(i.submitted, '$.condition.target_class'), '') END \
-             FROM notification_delivery_events AS e JOIN submitted_intents AS i ON i.notification_id = e.notification_id \
+             FROM submitted_intents AS i LEFT JOIN notification_delivery_events AS e ON i.notification_id = e.notification_id \
              WHERE COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.schema'), '') <> 'nq.notification_settlement.v1' \
-               AND (e.outcome IN ('failed', 'unknown', 'accepted') \
+               AND (e.outcome IS NULL OR e.outcome IN ('failed', 'unknown', 'accepted') \
                 OR (e.outcome = 'refused' AND COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.reason'), '') NOT IN ('network_dispatch_not_explicitly_enabled', 'saved_check_attention_event_not_current', 'saved_check_attention_event_time_invalid')) \
                 OR (e.outcome = 'claimed' AND NOT EXISTS (SELECT 1 FROM notification_delivery_events AS t WHERE t.notification_id = e.notification_id AND t.event_number > e.event_number))) \
              ORDER BY e.occurred_at, e.rowid",
@@ -9036,17 +9080,41 @@ impl Store {
             BTreeMap::new();
         for row in rows {
             let (route, mut event) = row?;
-            if event.outcome == "claimed" {
-                let stale = chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
-                    .map_or(true, |claimed| claimed < stale_before);
-                if !stale {
+            if matches!(event.outcome.as_str(), "pending" | "claimed") {
+                let pending = event.outcome == "pending";
+                let cutoff = if pending {
+                    unclaimed_before
+                } else {
+                    stale_before
+                };
+                if chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
+                    .is_ok_and(|at| at >= cutoff && at <= now)
+                {
                     continue;
                 }
-                let counts = summary.routes.entry(route.clone()).or_default();
-                counts.claimed_without_outcome = counts.claimed_without_outcome.saturating_sub(1);
-                counts.unknown += 1;
-                event.outcome = "unknown".into();
-                event.detail_json = br#"{"reason":"claim_stale"}"#.to_vec();
+                let counts = summary.routes.entry(route).or_default();
+                if pending {
+                    counts.unclaimed_overdue += 1;
+                    event.detail_json = br#"{"reason":"intent_unclaimed"}"#.to_vec();
+                } else {
+                    counts.claimed_without_outcome =
+                        counts.claimed_without_outcome.saturating_sub(1);
+                    counts.unknown += 1;
+                    event.outcome = "unknown".into();
+                    event.detail_json = br#"{"reason":"claim_stale"}"#.to_vec();
+                }
+                counts.unresolved.push(event);
+                continue;
+            }
+            // Acceptance of another attempt cannot settle an uncertain dispatch.
+            if event.outcome == "unknown" {
+                summary
+                    .routes
+                    .entry(route)
+                    .or_default()
+                    .unresolved
+                    .push(event);
+                continue;
             }
             if event.outcome == "accepted" {
                 summary
@@ -9081,23 +9149,7 @@ impl Store {
         &self,
         notification_id: &str,
     ) -> Result<Option<String>, StoreError> {
-        self.connection
-            .query_row(
-                "SELECT n.notification_id FROM notification_delivery_intents AS o \
-                 JOIN notification_delivery_intents AS n ON n.route_reference = o.route_reference AND n.notification_id != o.notification_id \
-                   AND (n.created_at > o.created_at OR (n.created_at = o.created_at AND n.rowid > o.rowid)) \
-                 WHERE o.notification_id = ?1 \
-                   AND json_extract(CAST(n.intent_json AS TEXT), '$.schema') = 'nq.notification_delivery_intent.v2' \
-                   AND json_extract(CAST(n.intent_json AS TEXT), '$.condition.site') = json_extract(CAST(o.intent_json AS TEXT), '$.condition.site') \
-                   AND json_extract(CAST(n.intent_json AS TEXT), '$.condition.component') = json_extract(CAST(o.intent_json AS TEXT), '$.condition.component') \
-                   AND json_extract(CAST(n.intent_json AS TEXT), '$.condition.rule') = json_extract(CAST(o.intent_json AS TEXT), '$.condition.rule') \
-                   AND json_extract(CAST(n.intent_json AS TEXT), '$.condition.target_class') IS json_extract(CAST(o.intent_json AS TEXT), '$.condition.target_class') \
-                 ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1",
-                [notification_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from)
+        newer_same_condition(&self.connection, notification_id)
     }
 
     /// Page every legacy/general outbox status without unbounded materialization.
@@ -9656,6 +9708,31 @@ impl Store {
         transaction.commit()?;
         Ok(())
     }
+}
+
+fn newer_same_condition(
+    connection: &Connection,
+    notification_id: &str,
+) -> Result<Option<String>, StoreError> {
+    connection
+            .query_row(
+                "WITH submitted AS NOT MATERIALIZED (SELECT notification_id, route_reference, rowid AS seq, \
+                  COALESCE(json_extract(CAST(intent_json AS TEXT), '$.intent'), CAST(intent_json AS TEXT)) AS body FROM notification_delivery_intents) \
+                 SELECT n.notification_id FROM submitted AS o \
+                 JOIN submitted AS n ON n.route_reference = o.route_reference AND n.notification_id != o.notification_id \
+                   AND n.seq > o.seq \
+                 WHERE o.notification_id = ?1 \
+                   AND json_extract(n.body, '$.schema') = 'nq.notification_delivery_intent.v2' \
+                   AND json_extract(n.body, '$.condition.site') = json_extract(o.body, '$.condition.site') \
+                   AND json_extract(n.body, '$.condition.component') = json_extract(o.body, '$.condition.component') \
+                   AND json_extract(n.body, '$.condition.rule') = json_extract(o.body, '$.condition.rule') \
+                   AND json_extract(n.body, '$.condition.target_class') IS json_extract(o.body, '$.condition.target_class') \
+                 ORDER BY n.seq DESC LIMIT 1",
+                [notification_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
 }
 
 fn notification_delivery_status_from_row(

@@ -52,7 +52,7 @@ struct EvaluationHistoryQuery {
 /// Returns when the socket cannot be prepared or listener I/O fails.
 pub async fn serve_unix(socket_path: PathBuf, database_path: PathBuf) -> Result<()> {
     let listener = bind_unix(&socket_path)?;
-    serve_unix_listener(listener, database_path).await
+    serve_unix_listener(listener, database_path, None).await
 }
 
 /// Prepare and bind the daemon's permission-restricted Unix listener before
@@ -69,6 +69,7 @@ pub(crate) fn bind_unix(socket_path: &Path) -> Result<UnixListener> {
 pub(crate) async fn serve_unix_listener(
     listener: UnixListener,
     database_path: PathBuf,
+    timeout: Option<std::num::NonZeroU16>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let semaphore = std::sync::Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -78,7 +79,7 @@ pub(crate) async fn serve_unix_listener(
         let database_path = database_path.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_connection(stream, database_path).await {
+            if let Err(error) = handle_connection(stream, database_path, timeout).await {
                 tracing::debug!(%error, "local API request failed");
             }
         });
@@ -93,7 +94,7 @@ pub(crate) async fn serve_unix_listener(
 /// Returns when the address is not loopback or listener I/O fails.
 pub async fn serve_loopback(address: SocketAddr, database_path: PathBuf) -> Result<()> {
     let listener = bind_loopback(address).await?;
-    serve_loopback_listener(listener, database_path).await
+    serve_loopback_listener(listener, database_path, None).await
 }
 
 /// Bind a literal loopback address before service health is announced.
@@ -109,6 +110,7 @@ pub(crate) async fn bind_loopback(address: SocketAddr) -> Result<TcpListener> {
 pub(crate) async fn serve_loopback_listener(
     listener: TcpListener,
     database_path: PathBuf,
+    timeout: Option<std::num::NonZeroU16>,
 ) -> Result<()> {
     let mut tasks = JoinSet::new();
     let semaphore = std::sync::Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -122,7 +124,7 @@ pub(crate) async fn serve_loopback_listener(
         let database_path = database_path.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_connection(stream, database_path).await {
+            if let Err(error) = handle_connection(stream, database_path, timeout).await {
                 tracing::debug!(%error, "loopback API request failed");
             }
         });
@@ -131,7 +133,11 @@ pub(crate) async fn serve_loopback_listener(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_connection<S>(mut stream: S, database_path: PathBuf) -> Result<()>
+async fn handle_connection<S>(
+    mut stream: S,
+    database_path: PathBuf,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -217,7 +223,7 @@ where
                 )
                 .await;
             }
-            let body = read_status_v3(database_path).await?;
+            let body = read_status_v3(database_path, timeout).await?;
             write_response(&mut stream, 200, "application/json", &body).await
         }
         "/v2/findings" => {
@@ -306,7 +312,7 @@ where
             write_response(&mut stream, 200, "application/json", &body).await
         }
         "/console" | "/" => {
-            let status = read_status_v3(database_path.clone()).await?;
+            let status = read_status_v3(database_path.clone(), timeout).await?;
             let findings = read_all_findings(database_path).await?;
             let body = render_console(&status, &findings);
             write_response(
@@ -364,10 +370,13 @@ fn is_v2_status_representation_error(error: &anyhow::Error) -> bool {
     )
 }
 
-async fn read_status_v3(database_path: PathBuf) -> Result<Vec<u8>> {
+async fn read_status_v3(
+    database_path: PathBuf,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let store = Store::open_read_only(database_path)?;
-        let snapshot = nq_core::engine::status_snapshot_v3(&store)?;
+        let snapshot = nq_core::engine::status_snapshot_v3_with_claim_timeout(&store, timeout)?;
         serde_json::to_vec(&snapshot).map_err(anyhow::Error::from)
     })
     .await?
@@ -1602,7 +1611,7 @@ mod tests {
 
     async fn get_response(path: &str, database_path: PathBuf) -> (u16, Value) {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(handle_connection(server, database_path));
+        let task = tokio::spawn(handle_connection(server, database_path, None));
         client
             .write_all(format!("GET {path} HTTP/1.1\r\nHost: local\r\n\r\n").as_bytes())
             .await
@@ -1742,7 +1751,7 @@ mod tests {
             let database = database.clone();
             async move {
                 let (mut client, server) = tokio::io::duplex(64 * 1024);
-                let task = tokio::spawn(handle_connection(server, database));
+                let task = tokio::spawn(handle_connection(server, database, None));
                 client
                     .write_all(format!("GET {path} HTTP/1.1\r\nHost: local\r\n\r\n").as_bytes())
                     .await

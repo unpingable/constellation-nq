@@ -640,10 +640,8 @@ pub enum NotificationCommand {
         notification_id: Option<String>,
     },
     /// Submit a new record for the same condition as a retained pagerduty (v2)
-    /// record that was not accepted, under a new event identity. The original
-    /// record keeps its outcome; the shared dedup key makes the send
-    /// idempotent at the destination. Only the newest record for a condition
-    /// may be resubmitted.
+    /// record with a definite failure or refusal. Only the newest unsettled
+    /// record for a condition can be resubmitted. Its outcome is preserved.
     Resubmit {
         /// Retained record to re-derive the intent from.
         #[arg(long)]
@@ -3780,7 +3778,13 @@ fn status_command(config_path: &Path, command: &StatusCommand) -> Result<()> {
     let config = NqConfig::load(config_path)?;
     let store = Store::open_read_only(&config.database_path)?;
     match command {
-        StatusCommand::Export => print_value(&status_snapshot_if_supported(&store)?, true),
+        StatusCommand::Export => print_value(
+            &nq_core::engine::status_snapshot_v3_with_claim_timeout(
+                &store,
+                config.notification_claim_timeout_seconds,
+            )?,
+            true,
+        ),
     }
 }
 
@@ -4075,10 +4079,6 @@ fn validate_v3_upgrade_source_semantics(path: &Path) -> Result<()> {
 
 fn list_findings_if_supported(store: &Store) -> Result<Vec<nq_core::FindingSnapshotV3>> {
     Ok(nq_core::engine::list_findings(store)?)
-}
-
-fn status_snapshot_if_supported(store: &Store) -> Result<nq_core::public::StatusSnapshotV3> {
-    Ok(nq_core::engine::status_snapshot_v3(store)?)
 }
 
 fn evaluation_history_if_supported(

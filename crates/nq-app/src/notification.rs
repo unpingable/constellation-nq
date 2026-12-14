@@ -688,7 +688,8 @@ fn refuse_expired_saved_check(store: &mut Store, id: &str, owner: Option<&Value>
     Ok(true)
 }
 
-/// A duplicate is a read of old custody, not a second replay or delivery. The
+/// A claimed or terminal duplicate reads old custody. Only unclaimed work
+/// may resume after repeating admission, replay and payload binding. The
 /// exact submitted bytes must match; for local inboxes the configured pathname
 /// must still name the same enrolled route. Its current existence/contents and
 /// the replay executable's availability cannot establish the past outcome.
@@ -741,6 +742,9 @@ fn retained_duplicate(
     let status = store
         .notification_delivery_by_identity(&intent.stable_event_id, &intent.destination_identity)?
         .context("retained notification custody is incomplete")?;
+    if status.event_count == 0 && status.delivery_state == "pending" {
+        return Ok(None);
+    }
     Ok(Some(
         json!({"notification_id":status.notification_id,"delivery_state":status.delivery_state}),
     ))
@@ -936,13 +940,13 @@ async fn pagerduty_post(
         Err(error) if error.is_timeout() => {
             return Ok(reported(
                 "unknown",
-                json!({"reason":"timeout_after_dispatch","retry_class":"resubmit_safe"}),
+                json!({"reason":"timeout_after_dispatch","retry_class":"reconcile_required"}),
             ));
         }
         Err(_) => {
             return Ok(reported(
                 "unknown",
-                json!({"reason":"transport_error_or_response_loss","retry_class":"resubmit_safe"}),
+                json!({"reason":"transport_error_or_response_loss","retry_class":"reconcile_required"}),
             ));
         }
     };
@@ -986,7 +990,7 @@ async fn pagerduty_post(
         200..=299 => (
             "unknown",
             Some("success_not_confirmed"),
-            Some("resubmit_safe"),
+            Some("reconcile_required"),
         ),
         429 => ("failed", Some("rate_limited"), Some("retryable")),
         500..=599 => ("failed", Some("server_error"), Some("retryable")),
@@ -1190,7 +1194,7 @@ fn deliver_local_with<O: LocalInboxWriteOperation>(
     }))?;
     let _custody = crate::ownership::custody_writer(&config.database_path)?;
     let mut store = Store::open(&config.database_path)?;
-    let notification_id = uuid::Uuid::new_v4().to_string();
+    let mut notification_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     let notification = NotificationInput {
         notification_id: notification_id.clone(),
@@ -1218,6 +1222,11 @@ fn deliver_local_with<O: LocalInboxWriteOperation>(
     };
     match store.retain_notification_delivery(&notification, &delivery_intent)? {
         NotificationDeliveryRetention::Inserted => {}
+        NotificationDeliveryRetention::Existing(existing)
+            if existing.event_count == 0 && existing.delivery_state == "pending" =>
+        {
+            notification_id = existing.notification_id;
+        }
         NotificationDeliveryRetention::Existing(existing) => {
             return Ok(
                 json!({"notification_id":existing.notification_id,"delivery_state":existing.delivery_state}),
@@ -1465,7 +1474,7 @@ where
     };
     let _custody = crate::ownership::custody_writer(&config.database_path)?;
     let mut store = Store::open(&config.database_path)?;
-    let notification_id = uuid::Uuid::new_v4().to_string();
+    let mut notification_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     let notification = NotificationInput {
         notification_id: notification_id.clone(),
@@ -1500,6 +1509,11 @@ where
     };
     match store.retain_notification_delivery(&notification, &delivery_intent)? {
         NotificationDeliveryRetention::Inserted => {}
+        NotificationDeliveryRetention::Existing(existing)
+            if existing.event_count == 0 && existing.delivery_state == "pending" =>
+        {
+            notification_id = existing.notification_id;
+        }
         NotificationDeliveryRetention::Existing(existing) => {
             return Ok(json!({
                 "notification_id": existing.notification_id,
@@ -1715,6 +1729,11 @@ fn prepare_resubmission(
             "notification {newer} is a later record for the same condition on this route; only the newest record for a condition may be resubmitted"
         );
     }
+    if !matches!(status.delivery_state.as_str(), "failed" | "refused") {
+        bail!(
+            "resubmit requires a definite failure or refusal; reconcile pending or unknown custody first"
+        );
+    }
     if value.get("stable_event_id").and_then(Value::as_str) == Some(stable_event_id) {
         bail!("resubmit requires a new stable_event_id");
     }
@@ -1886,6 +1905,7 @@ mod tests {
         let config = NqConfig {
             replay_predecessor: None,
             escalation_policy: None,
+            notification_claim_timeout_seconds: None,
             retention: Default::default(),
             schema: CONFIG_SCHEMA.into(),
             database_path: root.path().join("notification.db"),
@@ -1906,6 +1926,7 @@ mod tests {
         let config = NqConfig {
             replay_predecessor: None,
             escalation_policy: None,
+            notification_claim_timeout_seconds: None,
             retention: Default::default(),
             schema: CONFIG_SCHEMA.into(),
             database_path: root.path().join("notification.db"),
@@ -3235,7 +3256,7 @@ mod tests {
                 json!({"status":"queued"}),
                 "unknown",
                 Some("success_not_confirmed"),
-                Some("resubmit_safe"),
+                Some("reconcile_required"),
             ),
             (
                 "429 Too Many Requests",
@@ -3522,7 +3543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claimed_without_terminal_stays_unknown_and_resubmit_sends_the_same_condition() {
+    async fn claimed_without_terminal_stays_unknown_and_only_definite_failure_resubmits() {
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);
         let path = write_intent(&root, pagerduty_intent("trigger", "event-1", "inspect"));
@@ -3549,8 +3570,21 @@ mod tests {
         assert_eq!(duplicate["delivery_state"], "unknown");
 
         assert!(prepare_resubmission(&config, &original_id, "event-1").is_err());
-        let (resubmission, pager, document) =
-            prepare_resubmission(&config, &original_id, "event-1-resubmit-1").unwrap();
+        assert!(prepare_resubmission(&config, &original_id, "event-1-resubmit-1").is_err());
+        let failed = submit_pd(
+            &config,
+            &root,
+            pagerduty_intent("trigger", "event-2", "inspect"),
+            true,
+            rate_limited(),
+        )
+        .await;
+        let (resubmission, pager, document) = prepare_resubmission(
+            &config,
+            failed["notification_id"].as_str().unwrap(),
+            "event-1-resubmit-1",
+        )
+        .unwrap();
         let sent = Arc::new(std::sync::Mutex::new(None::<Value>));
         let captured = Arc::clone(&sent);
         let resubmitted = submit_parsed_with_dispatch(
@@ -3613,15 +3647,18 @@ mod tests {
 
     fn notification_component(config: &NqConfig) -> nq_core::public::ComponentStatusV3 {
         let store = Store::open_read_only(&config.database_path).unwrap();
-        nq_core::engine::status_snapshot_v3(&store)
-            .unwrap()
-            .components
-            .into_iter()
-            .find(|component| {
-                component.kind == nq_core::public::ComponentKind::Notification
-                    && component.id == "outbox"
-            })
-            .unwrap()
+        nq_core::engine::status_snapshot_v3_with_claim_timeout(
+            &store,
+            config.notification_claim_timeout_seconds,
+        )
+        .unwrap()
+        .components
+        .into_iter()
+        .find(|component| {
+            component.kind == nq_core::public::ComponentKind::Notification
+                && component.id == "outbox"
+        })
+        .unwrap()
     }
 
     fn notification_detail(config: &NqConfig) -> (nq_core::public::ComponentStatusV3, Value) {
@@ -3664,6 +3701,164 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn interrupted_preclaim_reopens_once_under_the_original_identity() {
+        let root = TempDir::new().unwrap();
+        let mut config = config(&root);
+        config.notification_claim_timeout_seconds = std::num::NonZeroU16::new(1);
+        let value = intent("check storage", "operator_assertion", None);
+        let path = write_intent(&root, value.clone());
+        let interrupted = config.clone();
+        // The endpoint resolver runs after durable retention but before event 1.
+        let crash = tokio::spawn(async move {
+            submit_with_dispatch(
+                &interrupted,
+                &path,
+                "ops.primary",
+                true,
+                |_| panic!("stop after intent custody"),
+                |_| Ok(|_, _, _| async { panic!("no dispatch") }),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(crash.is_panic());
+        let original = inspect(&config, None).unwrap()[0].clone();
+        assert_eq!(original["delivery_state"], "pending");
+        assert_eq!(original["event_count"], 0);
+        assert_eq!(notification_component(&config).code, "delivery_in_flight");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (component, detail) = notification_detail(&config);
+        assert_eq!(component.code, "delivery_failure_unresolved");
+        assert_eq!(component.state, nq_core::public::HealthState::Degraded);
+        assert_eq!(detail["unresolved_failure_count"], 1);
+        let route = &detail["routes"]["ops.primary"];
+        assert_eq!(route["unclaimed_overdue"], 1);
+        assert_eq!(
+            route["unresolved_failures"][0]["reason"],
+            "intent_unclaimed"
+        );
+        let path = write_intent(&root, intent("changed", "operator_assertion", None));
+        assert!(submit(&config, &path, "ops.primary", false).await.is_err());
+        let path = write_intent(&root, value);
+        let result = submit_with_dispatch(&config, &path, "ops.primary", true, endpoint, |_| {
+            Ok(|_, _, _| async { Ok(TransportResult::Accepted(200)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["notification_id"], original["notification_id"]);
+        assert_eq!(result["delivery_state"], "accepted");
+        assert_eq!(
+            submit_with_dispatch(
+                &config,
+                &path,
+                "ops.primary",
+                true,
+                |_| panic!("already claimed"),
+                |_| { Ok(|_, _, _| async { panic!("no second send") }) }
+            )
+            .await
+            .unwrap(),
+            result
+        );
+        assert_eq!(inspect(&config, None).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            notification_component(&config).code,
+            "delivery_custody_current"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit multi-hour retry growth measurement"]
+    async fn failed_page_resubmission_custody_growth() {
+        fn measure(config: &NqConfig) -> (i64, i64, i64, i64, i64) {
+            let db = rusqlite::Connection::open_with_flags(
+                &config.database_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM notification_outbox),
+                        (SELECT COUNT(*) FROM notification_delivery_intents),
+                        (SELECT COUNT(*) FROM notification_delivery_events),
+                        (SELECT SUM(length(payload_json)) FROM notification_outbox) +
+                        (SELECT SUM(length(intent_json)) FROM notification_delivery_intents) +
+                        (SELECT SUM(length(detail_json)) FROM notification_delivery_events),
+                        (SELECT page_count * page_size FROM pragma_page_count, pragma_page_size)",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+        }
+        let root = TempDir::new().unwrap();
+        let config = pagerduty_config(&root);
+        let policy = Policy::load(&config).unwrap();
+        let mut result = submit_pd(
+            &config,
+            &root,
+            pagerduty_intent("trigger", "event-000", "inspect"),
+            true,
+            rate_limited(),
+        )
+        .await;
+        let before = measure(&config);
+        const COUNT: i64 = 90;
+        for n in 1..=COUNT {
+            let (intent, pager, doc) = prepare_resubmission(
+                &config,
+                result["notification_id"].as_str().unwrap(),
+                &format!("event-{n:03}"),
+            )
+            .unwrap();
+            result = submit_parsed_with_dispatch(
+                &config,
+                &policy,
+                intent,
+                pager,
+                doc,
+                "pd.ops",
+                true,
+                routing_key,
+                |_| Ok(|_, _, _| async { Ok(rate_limited()) }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["delivery_state"], "failed");
+        }
+        let after = measure(&config);
+        eprintln!(
+            "HTTP 429 count={COUNT} (outbox,intents,events,json bytes,SQLite pages in bytes) {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+            (COUNT, COUNT, 2 * COUNT)
+        );
+        assert_eq!(after.3 - before.3, COUNT * before.3);
+        assert_eq!(
+            notification_detail(&config).1["unresolved_failure_count"],
+            1
+        );
+        let store = Store::open(&config.database_path).unwrap();
+        store.checkpoint_wal().unwrap();
+        drop(store);
+        assert!(
+            crate::rollover::inspect_rollover(
+                &config.database_path,
+                &chrono::Utc::now().to_rfc3339()
+            )
+            .unwrap()
+            .permits_activation()
+        );
+    }
     fn rate_limited() -> TransportResult {
         reported(
             "failed",
@@ -3820,6 +4015,14 @@ mod tests {
             reported("unknown", json!({"reason":"timeout_after_dispatch"})),
         )
         .await;
+        assert!(
+            prepare_resubmission(
+                &config,
+                trigger["notification_id"].as_str().unwrap(),
+                "retry"
+            )
+            .is_err()
+        );
         let resolve = submit_pd(
             &config,
             &root,
@@ -3828,6 +4031,12 @@ mod tests {
             accepted(),
         )
         .await;
+        let (component, detail) = notification_detail(&config);
+        assert_eq!(component.code, "delivery_failure_unresolved");
+        assert_eq!(
+            detail["routes"]["pd.ops"]["unresolved_failures"][0]["notification_id"],
+            trigger["notification_id"]
+        );
         let error = prepare_resubmission(
             &config,
             trigger["notification_id"].as_str().unwrap(),
@@ -4638,7 +4847,7 @@ mod tests {
     }
 
     #[test]
-    fn condition_v2_local_failure_is_not_cleared_by_another_condition() {
+    fn condition_v2_local_unknown_survives_other_acceptance_and_matching_resolve() {
         let root = TempDir::new().unwrap();
         let mut config = local_config(&root);
         let policy = Policy::example(&config.notification_routes)
@@ -4681,9 +4890,11 @@ mod tests {
             deliver_local(&config, &path, "local.ops").unwrap()["delivery_state"],
             "accepted"
         );
+        let (status, detail) = notification_detail(&config);
+        assert_eq!(status.state, nq_core::public::HealthState::Degraded);
         assert_eq!(
-            notification_detail(&config).0.state,
-            nq_core::public::HealthState::Healthy
+            detail["routes"]["local.ops"]["unresolved_failures"][0]["notification_id"],
+            first["notification_id"]
         );
     }
 }

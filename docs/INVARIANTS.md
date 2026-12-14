@@ -510,3 +510,19 @@ Monitor page vector against the example PagerDuty route.
 effects and the network gate. A new producer tuple outside the example, or
 dispatch after revocation, falsifies this coverage. Operators must separately
 verify the installed document, routes and provider response.
+
+## Interrupted delivery
+
+The v3 snapshot ages unclaimed intents using their creation times in the
+same read transaction as delivery events. Each overdue intent, stale claim
+and unresolved terminal unknown independently degrades delivery. A later
+acceptance for the same condition cannot explain a missing outcome.
+An exact repeat may reclaim only an intent with zero events, under current
+authorization and the retained payload and destination binding. Dispatch
+requires committing event 1. Concurrent contenders cannot both win that key.
+The owner must still serialize condition changes across dispatch.
+
+[Notification tests](../crates/nq-app/src/notification.rs) interrupt a
+submission before claim, resume it once, and exercise dispatch loss,
+matching resolves and local writes. [Rollover tests](../crates/nq-app/src/rollover.rs)
+cover the age boundary. None of these establish provider or human receipt.

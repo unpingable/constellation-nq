@@ -1080,6 +1080,36 @@ mod tests {
         assert_eq!(status.delivery_state, "refused");
     }
 
+    #[test]
+    fn unclaimed_intent_degrades_v3_after_bounded_age() {
+        let (_root, mut store) = store();
+        notification(&mut store, "pending");
+        let status =
+            serde_json::to_value(nq_core::engine::status_snapshot_v3(&store).unwrap()).unwrap();
+        let outbox = status["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "outbox")
+            .unwrap();
+        assert_eq!(outbox["state"], "degraded");
+        assert_eq!(outbox["code"], "delivery_failure_unresolved");
+        assert_eq!(outbox["detail"]["value"]["unresolved_failure_count"], 1);
+        assert_eq!(outbox["detail"]["value"]["claim_timeout_seconds"], 120);
+        let created = parse_time("2026-09-14T11:00:00Z", "created").unwrap();
+        for (elapsed, expected) in [(119, 0), (120, 0), (121, 1)] {
+            let now = created + chrono::Duration::seconds(elapsed);
+            let cutoff = now - chrono::Duration::seconds(120);
+            let summary = store
+                .notification_delivery_summary_at(now, cutoff, cutoff)
+                .unwrap();
+            let route = &summary.routes["route-fixture"];
+            assert_eq!(route.unclaimed_overdue, expected);
+            assert_eq!(route.pending, 1);
+            assert_eq!(summary.total(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn settlement_claimed_notifications_are_distinct_from_observed_outcomes() {
         let (root, mut store) = store();

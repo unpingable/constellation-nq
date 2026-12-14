@@ -82,6 +82,9 @@ pub struct NqConfig {
     /// Optional operator-approved escalation document. Absence grants no paging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_policy: Option<EscalationPolicyConfig>,
+    /// Maximum age of an unclaimed intent before delivery degrades (default 120 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_claim_timeout_seconds: Option<std::num::NonZeroU16>,
 }
 
 /// Exact bytes approved separately from notification-provider credentials.

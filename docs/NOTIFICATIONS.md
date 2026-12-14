@@ -186,7 +186,7 @@ current conditions, upstream evidence legitimacy or successful underlying work.
 |pending|No delivery attempt has been claimed. The record remains pending; inspect the owner and inputs before taking another action.|
 |accepted|For HTTPS, an HTTP 2xx response was received. For `local_file`, exclusive file creation, file sync, and parent-directory sync completed. Neither establishes human receipt.|
 |failed|For HTTPS, a non-success HTTP status was received. For `local_file`, exclusive creation failed before a file was created. Neither result proves the destination made no record outside the retained custody boundary.|
-|unknown|Transport/result uncertainty, including a claimed attempt without terminal state. Inspect before retrying.|
+|unknown|Transport/result uncertainty, including a claimed attempt without terminal state. Reconcile before any further action.|
 
 Exact duplicate event/destination submissions converge on one retained record;
 changed intent or rendered content refuses. The destination identity is an
@@ -208,8 +208,7 @@ delivery attempt.
 hard local-filesystem write or sync deadline. Use bounded caller supervision for
 the local command. If the process is interrupted after its custody claim, inspect
 the retained delivery record before any recovery decision; a claimed or `unknown`
-record is not permission to issue another delivery attempt, except by
-PagerDuty resubmission as described below.
+record does not authorize another attempt.
 
 There is no recursive delivery-failure alert, retry daemon, acknowledgment,
 automatic resolution or paging escalation. The PagerDuty adapter below sends an
@@ -228,12 +227,11 @@ delivery event; its cost grows with the store's delivery history.
 The detail is grouped by route. For each route it gives counts of `pending`
 (retained, never claimed), `claimed_without_outcome` (in flight, or
 interrupted), `refused`, `failed`, `unknown` and `accepted` records, the time
-of the newest acceptance, and the unresolved failures. A failure is
-unresolved when it is the newest terminal outcome of its condition: the
-route, plus for a v2 record its `site:component:rule[:target_class]`, including
+of the newest acceptance, and the unresolved failures. For definite failures and refusals, NQ
+selects the latest result for the route and, for v2, its `site:component:rule[:target_class]`, including
 v2 local records inside their retained directory-binding wrapper.
-A failure here is an unsettled `failed`, `unknown`, stale claim, or refusal,
-with three other refusal exceptions. A missing or malformed routing key and
+Every overdue intent, stale claim and unsettled `unknown` counts independently.
+A later acceptance cannot settle any of them. A missing or malformed routing key and
 `response_class_not_page` count. The other exceptions are the
 deliberate `network_dispatch_not_explicitly_enabled` and the saved-check
 refusals `saved_check_attention_event_not_current` and
@@ -249,25 +247,22 @@ is exact. Administrative dispositions are shown under the route's optional
 counts. Settlement neither creates an acceptance nor clears an unrelated
 unresolved failure for the same condition.
 
-A claim without an outcome is in flight for 120 seconds: the longest route
-timeout (60 s) plus a margin. After that no send can still be running, so the
-summary counts it as `unknown`, with reason `claim_stale`, and it can be an
-unresolved failure. It reads as `unknown` in `inspect` from the start and
-blocks rollover.
+An intent awaiting its first event is in flight for up to 120 seconds by
+default. Set top-level `notification_claim_timeout_seconds` to 1–65535
+seconds to match a few evaluator passes. Older intents remain pending
+and count as `unclaimed_overdue` with reason `intent_unclaimed`.
+Claims have a separate 120-second grace period. A stale claim counts
+as unknown with reason `claim_stale`. Invalid or future custody times
+also fail the age check. Terminal unknowns degrade immediately.
 
-The component is `degraded`/`delivery_failure_unresolved` when any
-unresolved failure exists, `healthy`/`delivery_in_flight` when a record is
-pending or has a claim younger than 120 seconds, and otherwise
-`healthy`/`delivery_custody_current`. A record that stays `pending` (retained
-but never claimed) does not degrade the status. It stays in the counts and
-blocks rollover. A store without delivery records still shows the row
-written by `nq init`. Destination free text, such as a PagerDuty error
-message, appears only in `notification inspect`.
-
-This changes the export for every store that has delivery records, including
-Slack-only stores: they now report the computed row instead of the
-initialization row (`outbox_empty`). The Slack delivery path is unchanged.
-Release notes should say so.
+In `nq status export` and `GET /v3/status`, select the component with
+`kind=notification` and `id=outbox` in the store that handles delivery.
+Any unresolved failure gives `state=degraded` and
+`code=delivery_failure_unresolved`. Read `detail.value.unresolved_failure_count`
+for the total and `detail.value.claim_timeout_seconds` for the intent deadline.
+With no unresolved failures, recent work gives `healthy/delivery_in_flight`,
+otherwise `healthy/delivery_custody_current`. Empty stores keep their
+initialization row. These fields describe local custody only.
 
 ## PagerDuty Events API v2
 
@@ -408,12 +403,12 @@ as it already is for local-inbox wrappers. No store migration is involved.
 | PagerDuty response | Retained outcome | `reason` / `retry_class` |
 |---|---|---|
 | HTTP 202 with JSON `status: "success"` | `accepted` | — |
-| other 2xx | `unknown` | `success_not_confirmed` / `resubmit_safe` |
+| other 2xx | `unknown` | `success_not_confirmed` / `reconcile_required` |
 | 429 | `failed` | `rate_limited` / `retryable` |
 | 5xx | `failed` | `server_error` / `retryable` |
 | other 4xx | `failed` | `rejected` / `permanent` |
 | connection refused or unreachable | `failed` | `connect_failed` / `retryable` |
-| timeout or loss after the request may have been sent | `unknown` | `timeout_after_dispatch` or `transport_error_or_response_loss` / `resubmit_safe` |
+| timeout or loss after the request may have been sent | `unknown` | `timeout_after_dispatch` or `transport_error_or_response_loss` / `reconcile_required` |
 
 The detail also keeps the HTTP status and, when present, PagerDuty's `status`,
 `message` and up to five `errors`, each at most 256 characters with control
@@ -453,7 +448,7 @@ atomic with the submission it precedes. If another submission for the same
 condition happens at the same moment, both can proceed; serialize manual
 recovery for a condition.
 
-It accepts `failed`, `unknown`, `refused` and `pending` records that are the
+It accepts only `failed` and `refused` records that are the
 newest for their condition and have no administrative settlement.
 
 The newest-only rule matters because PagerDuty matches a dedup key only
@@ -474,11 +469,16 @@ resubmission fails replay; mint a new owner decision instead.
 
 ### Restart
 
-Restart semantics are those of every HTTPS route. A record retained before its
-claim stays `pending`; a crash after the claim reads as `unknown`; neither is
-sent again by NQ. Under the newest-only rule, an `unknown` (or `pending`)
-PagerDuty record is safe to resubmit: if the first request did reach
-PagerDuty, the second carries the same dedup key and updates the same alert.
+Inspect custody before recovery. For an unclaimed, still relevant intent
+(`pending`, zero events), repeat the exact original submission with the
+intended dispatch options. This rechecks authorization, replay, binding,
+content and freshness. It reuses the retained ID and must win the unique
+first event before dispatch. Serialize recovery for the same condition.
+If the work has been superseded, settle it offline instead.
+
+After a claim, an exact repeat only reads custody. Never blindly retry
+an unknown dispatch. Reconcile it against independent evidence. A shared
+deduplication key does not guarantee that an alert is still open.
 
 ## Settle stranded notification custody before rollover
 

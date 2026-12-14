@@ -174,14 +174,16 @@ pub async fn run(options: Nqd) -> Result<()> {
     )?;
     drop(ready_store);
     let mut services = JoinSet::new();
+    let timeout = config.notification_claim_timeout_seconds;
     let database_path = config.database_path.clone();
-    services
-        .spawn(async move { crate::api::serve_unix_listener(unix_listener, database_path).await });
+    services.spawn(async move {
+        crate::api::serve_unix_listener(unix_listener, database_path, timeout).await
+    });
     if let Some(loopback_listener) = loopback_listener {
         info!("host-local loopback console enabled (opt-in)");
         let database_path = config.database_path.clone();
         services.spawn(async move {
-            crate::api::serve_loopback_listener(loopback_listener, database_path).await
+            crate::api::serve_loopback_listener(loopback_listener, database_path, timeout).await
         });
     } else {
         info!("no loopback console; Unix socket API only");

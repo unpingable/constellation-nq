@@ -12014,6 +12014,18 @@ type LatestEvaluations = BTreeMap<Vec<u8>, (i64, i64, EvaluationEnvelopeV2)>;
 /// Returns when status history, evaluation history, a canonical carrier, or a
 /// projection/linkage invariant cannot be proved exactly.
 pub fn status_snapshot_v3(store: &Store) -> Result<StatusSnapshotV3, EngineError> {
+    status_snapshot_v3_with_claim_timeout(store, None)
+}
+
+/// Generate v3 status using the configured pre-claim deadline.
+///
+/// # Errors
+///
+/// Propagates the same snapshot and history errors as [`status_snapshot_v3`].
+pub fn status_snapshot_v3_with_claim_timeout(
+    store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<StatusSnapshotV3, EngineError> {
     // One SQLite read transaction: the certification check, status rows,
     // evaluation bound, history validation and projections all read one
     // committed state, so status commits that land during the capture
@@ -12021,10 +12033,12 @@ pub fn status_snapshot_v3(store: &Store) -> Result<StatusSnapshotV3, EngineError
     // Current stores also batch run-to-evaluation lookups in this snapshot.
     // Legacy upgrade sources use their own status and evaluation bounds.
     store.with_read_transaction(|store| match engine_semantic_state(store) {
-        Some((frontier, state)) => status_snapshot_v3_with(store, |status_through, through| {
-            latest_evaluations_since(store, &frontier, &state, status_through, through)
-        }),
-        None => status_snapshot_v3_from_complete_history(store),
+        Some((frontier, state)) => {
+            status_snapshot_v3_with(store, timeout, |status_through, through| {
+                latest_evaluations_since(store, &frontier, &state, status_through, through)
+            })
+        }
+        None => status_snapshot_v3_from_complete_history(store, timeout),
     })
 }
 
@@ -12032,8 +12046,9 @@ pub fn status_snapshot_v3(store: &Store) -> Result<StatusSnapshotV3, EngineError
 /// store's validation watermark certifies.
 fn status_snapshot_v3_from_complete_history(
     store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
 ) -> Result<StatusSnapshotV3, EngineError> {
-    status_snapshot_v3_with(store, |_, through| {
+    status_snapshot_v3_with(store, timeout, |_, through| {
         validate_status_history_v2(store)?;
         let mut latest = LatestEvaluations::new();
         // A lineage whose newest evaluation is a declared island below the
@@ -12155,6 +12170,7 @@ fn reopen_certified_evaluation_head(
 /// sequence read before the status rows and the evaluation bound.
 fn status_snapshot_v3_with<F>(
     store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
     mut select_latest: F,
 ) -> Result<StatusSnapshotV3, EngineError>
 where
@@ -12197,7 +12213,7 @@ where
             },
         });
     }
-    project_notification_delivery_status(store, &mut components)?;
+    project_notification_delivery_status(store, timeout, &mut components)?;
     components.sort_by(|left, right| (&left.kind, &left.id).cmp(&(&right.kind, &right.id)));
     Ok(StatusSnapshotV3 {
         schema: STATUS_SNAPSHOT_V3_SCHEMA.into(),
@@ -14392,13 +14408,20 @@ fn status_from_row_v2(
 /// `notification inspect`.
 fn project_notification_delivery_status(
     store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
     components: &mut Vec<ComponentStatusV3>,
 ) -> Result<(), EngineError> {
     const MAX_LISTED_FAILURES: usize = 10;
     // The longest route timeout (60 s) plus a margin: a claim older than this
     // has no live send behind it.
     const CLAIM_STALE_AFTER: Duration = Duration::seconds(120);
-    let summary = store.notification_delivery_summary(Utc::now() - CLAIM_STALE_AFTER)?;
+    let now = Utc::now();
+    let seconds = timeout.map_or(120, std::num::NonZeroU16::get);
+    let summary = store.notification_delivery_summary_at(
+        now,
+        now - Duration::seconds(i64::from(seconds)),
+        now - CLAIM_STALE_AFTER,
+    )?;
     if summary.total() == 0 {
         return Ok(());
     }
@@ -14407,7 +14430,7 @@ fn project_notification_delivery_status(
     let mut in_flight = 0u64;
     for (route, counts) in &summary.routes {
         unresolved_total += counts.unresolved.len();
-        in_flight += counts.pending + counts.claimed_without_outcome;
+        in_flight += counts.pending - counts.unclaimed_overdue + counts.claimed_without_outcome;
         let mut failures = Vec::new();
         // Newest first.
         for failure in counts.unresolved.iter().rev().take(MAX_LISTED_FAILURES) {
@@ -14440,6 +14463,7 @@ fn project_notification_delivery_status(
                 "unknown": counts.unknown,
                 "accepted": counts.accepted,
             },
+            "unclaimed_overdue": counts.unclaimed_overdue,
             "unresolved_failure_count": counts.unresolved.len(),
             "unresolved_failures": failures,
             "newest_accepted_at": counts.newest_accepted_at,
@@ -14467,6 +14491,7 @@ fn project_notification_delivery_status(
         detail: ComponentStatusDetailV3::Diagnostic {
             value: json!({
                 "source": "retained_delivery_custody_at_export",
+                "claim_timeout_seconds": seconds,
                 "unresolved_failure_count": unresolved_total,
                 "routes": routes,
             }),
@@ -17503,7 +17528,8 @@ sys.stdout.write("\n")
             "no full open after a generation transition"
         );
         let incremental = status_snapshot_v3(&store).expect("incremental status");
-        let complete = status_snapshot_v3_from_complete_history(&store).expect("complete status");
+        let complete =
+            status_snapshot_v3_from_complete_history(&store, None).expect("complete status");
         let without_time = |snapshot: &StatusSnapshotV3| {
             let mut value = serde_json::to_value(snapshot).unwrap();
             value.as_object_mut().unwrap().remove("generated_at");
@@ -19260,6 +19286,7 @@ sys.stdout.write("\n")
         let config = NqConfig {
             replay_predecessor: None,
             escalation_policy: None,
+            notification_claim_timeout_seconds: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -19461,6 +19488,7 @@ sys.stdout.write("\n")
         let config = NqConfig {
             replay_predecessor: None,
             escalation_policy: None,
+            notification_claim_timeout_seconds: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -19543,6 +19571,7 @@ sys.stdout.write("\n")
         let config = NqConfig {
             replay_predecessor: None,
             escalation_policy: None,
+            notification_claim_timeout_seconds: None,
             retention: Default::default(),
             schema: crate::config::CONFIG_SCHEMA.to_owned(),
             database_path: root.join("nq.db"),
@@ -27155,7 +27184,7 @@ sys.stdout.write("\n")
             let work = nq_store::stop_sql_work_count().expect("counting");
             let store = Store::open_read_only(&path).expect("read-only open");
             let complete =
-                status_snapshot_v3_from_complete_history(&store).expect("complete snapshot");
+                status_snapshot_v3_from_complete_history(&store, None).expect("complete snapshot");
             assert_eq!(snapshot_content(&bounded), snapshot_content(&complete));
             work
         };
@@ -27296,7 +27325,7 @@ sys.stdout.write("\n")
             );
             let bounded = status_snapshot_v3(&store).expect("bounded snapshot");
             let complete =
-                status_snapshot_v3_from_complete_history(&store).expect("complete snapshot");
+                status_snapshot_v3_from_complete_history(&store, None).expect("complete snapshot");
             assert_eq!(snapshot_content(&bounded), snapshot_content(&complete));
             assert!(
                 bounded
@@ -27625,7 +27654,7 @@ sys.stdout.write("\n")
             started.elapsed().as_secs_f64()
         );
         let bounded = status_snapshot_v3(&store).expect("bounded");
-        let complete = status_snapshot_v3_from_complete_history(&store).expect("complete");
+        let complete = status_snapshot_v3_from_complete_history(&store, None).expect("complete");
         assert_eq!(snapshot_content(&bounded), snapshot_content(&complete));
     }
 

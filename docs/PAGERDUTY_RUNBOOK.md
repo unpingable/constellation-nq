@@ -110,7 +110,9 @@ the same alert and does not open another.
 for a condition is a failure. Refusals count, so a missing or malformed key
 shows here. The exceptions are the deliberate
 `network_dispatch_not_explicitly_enabled` and the saved-check input refusals.
-A claim with no outcome after 120 seconds counts as `unknown` (`claim_stale`).
+Overdue unclaimed work (`intent_unclaimed`, default 120 seconds), claims
+without an outcome after 120 seconds (`claim_stale`) and unsettled unknowns
+also degrade the component, even after another acceptance.
 The detail lists those failures per route with `reason`, `http_status` and
 `retry_class`. `notification inspect --notification-id ID` adds PagerDuty's
 message under `pagerduty.last_event.detail`.
@@ -127,7 +129,7 @@ PagerDuty itself.
 | `response_class_not_page` | The intent did not say `response_class: page`, or it is a pre-0.2.2 record without one. Do not resubmit it; if the evaluator decides the condition is page-worthy, submit a fresh intent with `response_class: page`, otherwise send it to a non-interruption route. |
 | `rate_limited`, `server_error`, `connect_failed` | Retryable; resubmit after a pause. |
 | `rejected` | Permanent for that request: PagerDuty refused the event (for example an invalid payload or a key it reports as malformed). Read the PagerDuty message, fix the cause, then resubmit. A wrong but well-formed key does not appear here; it is `accepted`. |
-| `timeout_after_dispatch`, `transport_error_or_response_loss`, `success_not_confirmed`, or a claim without outcome | PagerDuty may have the event. Resubmitting the newest record for the condition is safe, because it carries the same dedup key. |
+| `timeout_after_dispatch`, `transport_error_or_response_loss`, `success_not_confirmed`, or a claim without outcome | PagerDuty may have the event. Inspect destination evidence and settle offline. Never resubmit an unknown. |
 
 ```sh
 NQ_PAGERDUTY_OPS_ROUTING_KEY="$(cat ~/pagerduty-routing-key)" \
