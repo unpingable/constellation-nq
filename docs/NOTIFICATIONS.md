@@ -144,11 +144,10 @@ Without `--enable-network`, submission retains a refusal without contacting or
 resolving the endpoint. It is not a dry run that can later be promoted: repeating
 that same event/destination returns its existing record. Any real message needs
 explicit operator authorization and a deliberately prepared delivery identity;
-never invent new event IDs to bypass an uncertain previous attempt. PagerDuty
-routes are the one exception, because their dedup key makes a repeated send
-update the same alert; see [Retry by resubmission](#retry-by-resubmission).
+never invent new event IDs to bypass an uncertain previous attempt. For a definite
+PagerDuty failure or refusal see [Retry by resubmission](#retry-by-resubmission).
 
-The v1 intent is exact canonical JSON, at most32KiB, with schema
+The v1 intent is exact canonical JSON, at most 32 KiB, with schema
 `nq.notification_delivery_intent.v1`. It binds attention kind, event, transition,
 policy ID/digest, route reference, destination label, summary and inspection link,
 and optionally `response_class` (absent means `attention`).
@@ -492,11 +491,11 @@ claim by itself does not establish that a request left the sender.
 | CLI disposition | Required retained state | Meaning |
 |---|---|---|
 | `never-dispatched` | Pending, no claim | The retained notification was never sent. |
-| `verified-delivered` | Claim only | The operator cites affirmative delivery evidence. |
-| `verified-failed` | Claim only | The operator cites evidence of failure. |
-| `ambiguous-dispatch` | Claim only | Evidence shows dispatch, with an uncertain result. |
-| `indeterminate-evidence-absent` | Claim only | The operator cites the exhausted evidence search. |
-| `superseded` | Pending or claim only | The operator cites why the notification is obsolete. |
+| `verified-delivered` | Claim only or terminal unknown | The operator cites affirmative delivery evidence. |
+| `verified-failed` | Claim only or terminal unknown | The operator cites evidence of failure. |
+| `ambiguous-dispatch` | Claim only or terminal unknown | Evidence shows dispatch, with an uncertain result. |
+| `indeterminate-evidence-absent` | Claim only or terminal unknown | The operator cites the exhausted evidence search. |
+| `superseded` | Pending, claim only or terminal unknown | The operator cites why the notification is obsolete. |
 
 ```sh
 nq --config "$SOURCE_CONFIG" admin settle-notification \
@@ -526,10 +525,22 @@ finding. The dispatcher-observed `accepted` count remains independent.
 Settlement performs no delivery, and the settled intent is ineligible for
 resubmission.
 
-A valid settlement closes custody for retention and rollover. Pending and
-claimed-only records without settlement still block rollover. A previously
-recorded ordinary terminal `unknown`, including a timeout, also still
-blocks rollover. This command takes only records with no prior outcome.
-Older binaries read the event carriers and continue to treat `unknown`
-as unresolved. Use the settlement-aware binary for inspection, archive
-verification, and rollover.
+For an ordinary terminal `unknown` such as a timeout, use the same
+command with the disposition supported by the evidence. Supply the operator,
+time, reason and a nonblank evidence reference even if the search was
+exhausted. `never-dispatched` is unavailable once a claim exists.
+The original two delivery events remain byte-for-byte unchanged.
+In the same guarded transaction, NQ appends two non-run `notification/outbox`
+status events. The first binds the disposition and provenance to digests of
+the intent, claim and unknown outcome. The second carries only a digest
+of the disposition so the current status view excludes operator free text.
+Keep the receipt with the cited evidence. Neither status event establishes
+provider acceptance or human receipt.
+
+A validated settlement releases that occurrence's retention hold and
+rollover refusal. Pending, claimed-only and terminal unknown occurrences
+without a settlement still block rollover. Use the disposition-aware binary
+for inspection, retention, backup, archive verification and rollover.
+Store validation rules advance to `rules.6` within schema 15. Budget a full
+validation on first open with an older watermark. Older binaries lack
+these disposition semantics. Preserve a verified pre-change backup.

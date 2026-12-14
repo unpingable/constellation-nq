@@ -716,7 +716,7 @@ pub(crate) fn non_anchor_run_condition(
 /// attempt below `max_attempts` reads as pending there and keeps custody
 /// here. Pending and ordinary `unknown` keep it. Administrative settlements
 /// release custody after their binding is verified.
-const CUSTODY_TERMINAL: &str = "((EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND EXISTS(SELECT 1 FROM notification_delivery_events d WHERE d.notification_id=o.notification_id AND (d.outcome IN ('accepted','refused','failed') OR (d.outcome='unknown' AND json_extract(CAST(d.detail_json AS TEXT), '$.schema')='nq.notification_settlement.v1')))) OR (NOT EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND (EXISTS(SELECT 1 FROM notification_attempts a WHERE a.notification_id=o.notification_id AND a.outcome='delivered') OR (SELECT COUNT(*) FROM notification_attempts a WHERE a.notification_id=o.notification_id)>=o.max_attempts)))";
+const CUSTODY_TERMINAL: &str = "((EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND EXISTS(SELECT 1 FROM notification_delivery_events d WHERE d.notification_id=o.notification_id AND (d.outcome IN ('accepted','refused','failed') OR (d.outcome='unknown' AND (json_extract(CAST(d.detail_json AS TEXT), '$.schema')='nq.notification_settlement.v1' OR EXISTS(SELECT 1 FROM status_events ds WHERE ds.status_event_id='nq.notification_disposition.v1:' || d.notification_id)))))) OR (NOT EXISTS(SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id) AND (EXISTS(SELECT 1 FROM notification_attempts a WHERE a.notification_id=o.notification_id AND a.outcome='delivered') OR (SELECT COUNT(*) FROM notification_attempts a WHERE a.notification_id=o.notification_id)>=o.max_attempts)))";
 
 /// Evidence row `v` of finding event `f` re-cites a report that an earlier
 /// event of the same finding cited at or before the finding's latest
@@ -1010,9 +1010,11 @@ impl Store {
             "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL AND NOT {CUSTODY_TERMINAL}"
         );
         report.custody_pending_events = count(&custody)?;
-        report.custody_unknown_events = count(
-            "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o JOIN notification_delivery_events d ON d.notification_id=o.notification_id WHERE o.finding_event_id IS NOT NULL AND d.outcome='unknown' AND COALESCE(json_extract(CAST(d.detail_json AS TEXT), '$.schema'), '')<>'nq.notification_settlement.v1'",
-        )?;
+        report.custody_unknown_events = count(&format!(
+            "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o
+             JOIN notification_delivery_events event ON event.notification_id=o.notification_id
+             WHERE o.finding_event_id IS NOT NULL AND event.outcome='unknown' AND NOT {CUSTODY_TERMINAL}"
+        ))?;
         report.custody_bound_notifications =
             count("SELECT COUNT(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL")?;
         report.custody_unbound_notifications =
@@ -2351,6 +2353,7 @@ mod planning_tests {
                 CREATE TABLE local_successor_acquisition_intents(run_id TEXT);
                 CREATE TABLE notification_outbox(notification_id TEXT PRIMARY KEY,finding_event_id TEXT,max_attempts INTEGER);
                 CREATE TABLE notification_delivery_intents(notification_id TEXT);
+                CREATE TABLE status_events(status_event_id TEXT PRIMARY KEY);
                 CREATE TABLE notification_delivery_events(notification_id TEXT,outcome TEXT,detail_json BLOB DEFAULT '{}');
                 CREATE TABLE notification_attempts(notification_id TEXT,outcome TEXT);").unwrap();
             let detail = br#"{"profile":"p","context":{"subject":"s","scope":{},"vantage":{}},"result":{"condition":"c"}}"#;

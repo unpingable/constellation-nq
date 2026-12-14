@@ -526,3 +526,24 @@ The owner must still serialize condition changes across dispatch.
 submission before claim, resume it once, and exercise dispatch loss,
 matching resolves and local writes. [Rollover tests](../crates/nq-app/src/rollover.rs)
 cover the age boundary. None of these establish provider or human receipt.
+
+## Disposition of a terminal unknown
+
+Store rules.6 supersede the surveyed rules.5 for this boundary. Schema 15
+still prohibits another delivery event after an unknown. The stopped-store
+settlement command appends a non-run status pair under the existing
+ownership, capacity, transaction and receipt guards. Ordinary status writes
+cannot use the reserved IDs. Validation reopens both canonical rows and
+checks the original claim, outcome, intent, disposition, timestamp and
+evidence provenance. An unmatched pair, changed source, conflicting replay,
+or blank evidence must fail closed. Neither a disposition nor a later
+acceptance changes the original outcome.
+
+[Rollover tests](../crates/nq-app/src/rollover.rs) check refusal, dry run,
+receipt replay, immutable inspection and substituted outcome rejection.
+[Retention tests](../crates/nq-core/src/engine.rs) check that expiry
+releases the finding hold only after disposition. The
+[archive round trip](../crates/nq-app/src/archive.rs) checks the sealed
+copy and replay commitment. These checks assume an intact SQLite transaction
+and trusted operator evidence. The reference is mandatory. Its contents are
+operator-verified.

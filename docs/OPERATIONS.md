@@ -15,13 +15,15 @@ The records are in Cartography `audit/2026-10-01-observation-profile-vm-result.m
 A recurring Monitor/NQ/Nightshift profile has not been exercised. The
 PagerDuty Events API v2 route, its routing-key provisioning and its
 trigger/resolve/resubmit procedure are in
-[`PAGERDUTY_RUNBOOK.md`](PAGERDUTY_RUNBOOK.md); no NQ or Constellation
-component emits PagerDuty conditions yet
-([`PAGERDUTY_ALERT_MAP.md`](PAGERDUTY_ALERT_MAP.md)). `nq status export`
+[`PAGERDUTY_RUNBOOK.md`](PAGERDUTY_RUNBOOK.md). See the
+[condition map](PAGERDUTY_ALERT_MAP.md) for example grants. `nq status export`
 derives the `notification`/`outbox` component from retained delivery records
 at read time, so its output changes for any store that has delivery records,
 Slack-only stores included. A PagerDuty record left `unknown` (for example
-after a timeout) blocks rollover for the life of the store.
+after a timeout) blocks rollover until an operator records a validated
+[disposition](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover).
+This change advances store validation to `rules.6` without changing schema 15.
+An older validation watermark requires full validation on the next open.
 
 Operator-installed escalation authorization, exact digest pins, effective-policy
 inspection, notification admission refusal, observation diagnostics and rollback are described in

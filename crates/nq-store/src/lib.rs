@@ -9059,6 +9059,7 @@ impl Store {
                   THEN json_extract(i.submitted, '$.condition.site') || ':' || json_extract(i.submitted, '$.condition.component') || ':' || json_extract(i.submitted, '$.condition.rule') || COALESCE(':' || json_extract(i.submitted, '$.condition.target_class'), '') END \
              FROM submitted_intents AS i LEFT JOIN notification_delivery_events AS e ON i.notification_id = e.notification_id \
              WHERE COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.schema'), '') <> 'nq.notification_settlement.v1' \
+               AND NOT EXISTS (SELECT 1 FROM status_events s WHERE s.status_event_id = 'nq.notification_disposition.v1:' || i.notification_id) \
                AND (e.outcome IS NULL OR e.outcome IN ('failed', 'unknown', 'accepted') \
                 OR (e.outcome = 'refused' AND COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.reason'), '') NOT IN ('network_dispatch_not_explicitly_enabled', 'saved_check_attention_event_not_current', 'saved_check_attention_event_time_invalid')) \
                 OR (e.outcome = 'claimed' AND NOT EXISTS (SELECT 1 FROM notification_delivery_events AS t WHERE t.notification_id = e.notification_id AND t.event_number > e.event_number))) \
@@ -15181,6 +15182,25 @@ fn insert_collection(
 }
 
 fn insert_status_event(
+    transaction: &Transaction<'_>,
+    status: &StatusEventInput,
+    run_id: Option<&str>,
+) -> Result<(), StoreError> {
+    if status
+        .status_event_id
+        .starts_with(settlement::DISPOSITION_PREFIX)
+        || status
+            .status_event_id
+            .starts_with(settlement::SUMMARY_PREFIX)
+    {
+        return Err(StoreError::Invariant(
+            "reserved administrative disposition status".into(),
+        ));
+    }
+    insert_status_row(transaction, status, run_id)
+}
+
+fn insert_status_row(
     transaction: &Transaction<'_>,
     status: &StatusEventInput,
     run_id: Option<&str>,

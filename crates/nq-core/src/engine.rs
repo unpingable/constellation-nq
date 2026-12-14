@@ -17324,6 +17324,41 @@ sys.stdout.write("\n")
             vec![1, 0],
             "terminal custody releases; unknown custody keeps holding: {events:?}"
         );
+        let mut request = nq_store::SettlementRequest {
+            targets: nq_store::SettlementTargets::Notifications {
+                notification_ids: vec!["intent-resolved".into()],
+                disposition: nq_store::NotificationDisposition::IndeterminateEvidenceAbsent,
+            },
+            occurred_at: timestamp(Utc::now()),
+            provenance: nq_store::SettlementProvenance {
+                actor: "fixture-operator".into(),
+                reason: "delivery cannot be established".into(),
+                evidence_reference: " ".into(),
+                evidence_digest: None,
+            },
+            dry_run: false,
+        };
+        assert!(
+            store
+                .settle_custody::<nq_store::StoreError>(&request, |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(store.retention_report().unwrap().custody_unknown_events, 1);
+        request.provenance.evidence_reference = "fixture://exhausted-search".into();
+        store
+            .settle_custody::<nq_store::StoreError>(&request, |_| Ok(()))
+            .unwrap();
+        let report = store.retention_report().unwrap();
+        assert_eq!(report.custody_pending_events, 0);
+        assert_eq!(report.custody_unknown_events, 0);
+        holes_collect(&mut store, &config, "custody-disposed", 1.0);
+        holes_expire(&mut store);
+        assert!(
+            finding_dispositions(&path)
+                .iter()
+                .all(|(_, _, expired, _)| *expired == 1)
+        );
+        store.validate().unwrap();
     }
 
     fn holes_engine_config(path: &Path) -> NqConfig {
@@ -27692,8 +27727,9 @@ sys.stdout.write("\n")
             let open =
                 status_snapshot_work(&config, |_| Err(EngineError::Invariant("open only".into())));
             let bounded = status_snapshot_work(&config, status_snapshot_v3) - open;
-            let complete =
-                status_snapshot_work(&config, status_snapshot_v3_from_complete_history) - open;
+            let complete = status_snapshot_work(&config, |store| {
+                status_snapshot_v3_from_complete_history(store, None)
+            }) - open;
             eprintln!(
                 "{covered} covered rounds: open {open}, bounded snapshot {bounded}, complete \
                  snapshot {complete} SQLite operations"

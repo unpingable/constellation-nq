@@ -3034,6 +3034,15 @@ mod tests {
 
     #[tokio::test]
     async fn settlement_archive_round_trips_through_verification_and_replay_commitment() {
+        settlement_round_trip(false).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_unknown_settlement_survives_archive_and_replay_commitment() {
+        settlement_round_trip(true).await;
+    }
+
+    async fn settlement_round_trip(terminal_unknown: bool) {
         use clap::Parser;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3041,6 +3050,18 @@ mod tests {
         let database = root.join("nq.db");
         drop(Store::initialize(&database).unwrap());
         append_local_history(&database);
+        if terminal_unknown {
+            Store::open(&database)
+                .unwrap()
+                .append_notification_delivery_event(&nq_store::NotificationDeliveryEventInput {
+                    notification_id: "fixture-notification".into(),
+                    event_number: 2,
+                    occurred_at: "2026-09-14T00:00:02Z".into(),
+                    outcome: "unknown".into(),
+                    detail: canonical(&serde_json::json!({"reason":"timeout"})),
+                })
+                .unwrap();
+        }
         let config = write_config(root, &database);
         crate::cli::run(
             crate::cli::Nq::try_parse_from([
@@ -3058,7 +3079,7 @@ mod tests {
                 "--actor",
                 "archive-test",
                 "--reason",
-                "no outcome retained",
+                "provider acceptance could not be established",
                 "--occurred-at",
                 "2026-09-14T12:00:00Z",
                 "--receipt",

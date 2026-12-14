@@ -1179,11 +1179,11 @@ mod tests {
             "--disposition",
             "superseded",
         ];
-        assert!(
-            settle_fixture(root.path(), &args, "unknown.json", "reconciled", false)
-                .await
-                .is_err()
-        );
+        let preview = settle_fixture(root.path(), &args, "preview.json", "reconciled", true)
+            .await
+            .unwrap();
+        assert_eq!(preview["would_append"][0]["outcome"], "unknown");
+        assert_eq!(preview["would_append"][0]["table"], "status_events");
         let store = Store::open(root.path().join("nq.db")).unwrap();
         let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
         assert_eq!(report.refusals.len(), 1);
@@ -1212,6 +1212,100 @@ mod tests {
                 .unwrap();
             assert_eq!(status.delivery_state, "unknown");
         }
+        let original = store
+            .notification_delivery_events_bounded("ordinary-unknown", 3, None)
+            .unwrap();
+        assert_eq!(original.len(), 2);
+        assert_eq!(original[1].outcome, "unknown");
+        assert_eq!(original[1].detail_json, br#"{"reason":"timeout"}"#);
+        drop(store);
+
+        let applied = settle_fixture(root.path(), &args, "unknown.json", "reconciled", false)
+            .await
+            .unwrap();
+        assert_eq!(applied["rows_appended"], preview["would_append"]);
+        let row = &applied["rows_appended"][0];
+        assert_eq!(row["occurred_at"], AT);
+        assert_eq!(row["detail"]["provenance"]["actor"], "test-operator");
+        assert_eq!(row["detail"]["provenance"]["reason"], "reconciled");
+        assert_eq!(
+            row["detail"]["provenance"]["evidence_reference"],
+            "fixture://reconciliation"
+        );
+        let replay = settle_fixture(root.path(), &args, "replay.json", "reconciled", false)
+            .await
+            .unwrap();
+        assert_eq!(replay["already_settled"], applied["rows_appended"]);
+        assert_eq!(replay["before_digest"], applied["after_digest"]);
+        assert!(
+            settle_fixture(root.path(), &args, "conflict.json", "changed", false)
+                .await
+                .is_err()
+        );
+        let store = Store::open(root.path().join("nq.db")).unwrap();
+        store.validate().unwrap();
+        let status = crate::notification::inspect(&config, Some("ordinary-unknown")).unwrap();
+        assert_eq!(status[0]["delivery_state"], "unknown");
+        assert_eq!(status[0]["event_count"], 2);
+        assert_eq!(status[0]["settlement"], "superseded");
+        let retained = store
+            .notification_delivery_events_bounded("ordinary-unknown", 3, None)
+            .unwrap();
+        assert_eq!(retained.len(), original.len());
+        for (before, after) in original.iter().zip(retained) {
+            assert_eq!(before.event_number, after.event_number);
+            assert_eq!(before.occurred_at, after.occurred_at);
+            assert_eq!(before.outcome, after.outcome);
+            assert_eq!(before.detail_json, after.detail_json);
+        }
+        let status =
+            serde_json::to_value(nq_core::engine::status_snapshot_v3(&store).unwrap()).unwrap();
+        assert!(!status.to_string().contains("fixture://reconciliation"));
+        let outbox = status["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "outbox")
+            .unwrap();
+        assert_eq!(outbox["code"], "delivery_custody_current");
+        let route = &outbox["detail"]["value"]["routes"]["route-fixture"];
+        assert_eq!(route["counts"]["accepted"], 0);
+        assert_eq!(route["counts"]["unknown"], 6);
+        assert_eq!(route["settlements"]["superseded"], 2);
+        store.checkpoint_wal().unwrap();
+        drop(store);
+        let report = inspect_rollover(&root.path().join("nq.db"), AT).unwrap();
+        assert!(report.permits_activation());
+        let disposed = report
+            .notifications
+            .iter()
+            .find(|n| n.notification_id == "ordinary-unknown")
+            .unwrap();
+        assert_eq!(disposed.delivery_state, "unknown");
+        assert_eq!(
+            disposed.settlement,
+            Some(nq_store::NotificationDisposition::Superseded)
+        );
+
+        // The marker cannot release custody for a substituted outcome.
+        let conn = rusqlite::Connection::open(root.path().join("nq.db")).unwrap();
+        let trigger: String = conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='immutable_notification_delivery_events_update'",
+            [], |row| row.get(0)
+        ).unwrap();
+        conn.execute_batch("DROP TRIGGER immutable_notification_delivery_events_update")
+            .unwrap();
+        assert_eq!(conn.execute(
+            "UPDATE notification_delivery_events SET detail_json=?1 WHERE notification_id='ordinary-unknown' AND event_number=2",
+            [document(json!({"reason":"different"})).as_bytes()],
+        ).unwrap(), 1);
+        conn.execute_batch(&trigger).unwrap();
+        drop(conn);
+        let error = inspect_rollover(&root.path().join("nq.db"), AT).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("disposition differs"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

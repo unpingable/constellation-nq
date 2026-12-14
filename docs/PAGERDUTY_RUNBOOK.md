@@ -2,9 +2,8 @@
 
 This is the operator procedure for NQ's PagerDuty Events API v2 route. The
 contract is in [`NOTIFICATIONS.md`](NOTIFICATIONS.md#pagerduty-events-api-v2).
-No component emits PagerDuty conditions yet
-([`PAGERDUTY_ALERT_MAP.md`](PAGERDUTY_ALERT_MAP.md)); every event below is one
-an operator or site script writes and submits.
+The [condition map](PAGERDUTY_ALERT_MAP.md) describes the example anchors.
+The operator or site script submits the test events below.
 
 ## 1. Create the integration
 
@@ -19,6 +18,10 @@ that service. Keep it out of repositories, manifests, reports, shell history
 and ticket text.
 
 ## 2. Configure the route
+
+Install and pin an [escalation policy](ESCALATION-POLICY.md) that covers all
+configured routes and permits the selected page. Verify the producer
+registry against the intended route before enabling dispatch.
 
 ```toml
 [[notification_routes]]
@@ -145,9 +148,9 @@ a cleared alert, and resending an older resolve after a new trigger would close
 the new alert. If a later record exists, decide from the condition's current
 state and submit a fresh trigger or resolve instead.
 
-NQ never resubmits on its own. The original record keeps its outcome. Rollover
-keeps refusing while a `pending` or `unknown` record exists, so a single
-timeout blocks rollover for the life of that store.
+NQ never resubmits on its own. The original record keeps its outcome. A pending or
+unknown record blocks rollover until [reconciliation or administrative
+settlement](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover).
 
 ## 6. After a plan change or key rotation
 

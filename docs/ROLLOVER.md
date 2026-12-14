@@ -85,8 +85,9 @@ verification.
 The scanner validates every definition and exact identity, saved-check terminal
 outcome, notification terminal state, local-successor acquisition phase, and
 maintenance declaration. `current_maintenance` is evaluated at `INSPECTED_AT`.
-Unsettled pending or claimed-only records and ordinary terminal `unknown`
-outcomes refuse eligibility. Valid administrative notification settlement
+Pending, claimed-only and terminal `unknown` records refuse eligibility until
+settled. A disposed timeout retains its original `unknown` outcome and a
+separate `settlement` field in the inventory. Valid administrative notification settlement
 detail and saved-check refusals close the corresponding custody. Missing,
 malformed or contradictory history still refuses. Preserve this JSON as the
 transfer inventory.

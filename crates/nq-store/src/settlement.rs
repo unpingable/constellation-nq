@@ -1,4 +1,4 @@
-//! Offline administrative dispositions recorded as existing terminal events.
+//! Offline administrative dispositions in append-only delivery, status and saved-check history.
 
 use std::collections::BTreeSet;
 
@@ -102,15 +102,25 @@ pub struct SettlementReceipt<'a> {
 struct EventRow {
     #[serde(flatten)]
     key: EventKey,
+    #[serde(skip_serializing_if = "is_status_number")]
     event_number: u32,
     occurred_at: String,
     outcome: String,
     detail: Value,
 }
 
+// Status events use their own immutable ID rather than a delivery ordinal.
+fn is_status_number(number: &u32) -> bool {
+    *number == 0
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "table", rename_all = "snake_case")]
 enum EventKey {
+    StatusEvents {
+        status_event_id: String,
+        code: String,
+    },
     NotificationDeliveryEvents {
         notification_id: String,
     },
@@ -174,9 +184,27 @@ impl EventRow {
             .to_owned())
     }
 
-    fn insert(&self, connection: &Connection) -> Result<(), StoreError> {
+    fn insert(&self, connection: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
         let detail = CanonicalDocument::from_serializable(&self.detail)?;
         match &self.key {
+            EventKey::StatusEvents {
+                status_event_id,
+                code,
+            } => {
+                return crate::insert_status_row(
+                    connection,
+                    &crate::StatusEventInput {
+                        status_event_id: status_event_id.clone(),
+                        component_kind: "notification".into(),
+                        component_id: "outbox".into(),
+                        state: self.outcome.clone(),
+                        code: code.clone(),
+                        detail,
+                        observed_at: self.occurred_at.clone(),
+                    },
+                    None,
+                );
+            }
             EventKey::NotificationDeliveryEvents { notification_id } => connection.execute(
                 "INSERT INTO notification_delivery_events VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
@@ -313,6 +341,117 @@ pub(crate) fn refuse_reserved_detail(
     )
 }
 
+// Delivery events are terminal and immutable at schema 15. Use the existing
+// append-only, non-run notification status history for an administrative fact.
+// The second row keeps provenance out of status_current (including v1 reads).
+pub(crate) const DISPOSITION_PREFIX: &str = "nq.notification_disposition.v1:";
+pub(crate) const SUMMARY_PREFIX: &str = "nq.notification_disposition_summary.v1:";
+
+fn disposition_row(
+    id: &str,
+    source: &str,
+    prior: &[EventRow],
+    at: &str,
+    disposition: NotificationDisposition,
+    provenance: &SettlementProvenance,
+) -> Result<EventRow, StoreError> {
+    let [claim, terminal] = prior else {
+        return Err(StoreError::Invariant(
+            "terminal disposition requires a claim and unknown outcome".into(),
+        ));
+    };
+    require(
+        claim.event_number == 1
+            && claim.outcome == "claimed"
+            && terminal.event_number == 2
+            && terminal.outcome == "unknown"
+            && !marker(&claim.detail, NOTIFICATION_SCHEMA)
+            && !marker(&terminal.detail, NOTIFICATION_SCHEMA)
+            && disposition != NotificationDisposition::NeverDispatched,
+        "disposition requires an ordinary terminal unknown after a claim",
+    )?;
+    require_time(at, &claim.occurred_at)?;
+    require_time(at, &terminal.occurred_at)?;
+    provenance.validate()?;
+    Ok(EventRow {
+        key: EventKey::StatusEvents {
+            status_event_id: format!("{DISPOSITION_PREFIX}{id}"),
+            code: "notification_unknown_disposition".into(),
+        },
+        event_number: 0,
+        occurred_at: at.into(),
+        outcome: "unknown".into(),
+        detail: json!({
+            "schema": "nq.notification_disposition.v1",
+            "notification_id": id,
+            "disposition": disposition,
+            "intent_digest": source,
+            "claim_digest": claim.digest()?,
+            "prior_event_digest": terminal.digest()?,
+            "provenance": provenance,
+        }),
+    })
+}
+
+fn public_summary(row: &EventRow) -> Result<Option<EventRow>, StoreError> {
+    let EventKey::StatusEvents {
+        status_event_id, ..
+    } = &row.key
+    else {
+        return Ok(None);
+    };
+    let id = status_event_id
+        .strip_prefix(DISPOSITION_PREFIX)
+        .ok_or_else(|| StoreError::Invariant("invalid disposition identity".into()))?;
+    Ok(Some(EventRow {
+        key: EventKey::StatusEvents {
+            status_event_id: format!("{SUMMARY_PREFIX}{id}"),
+            code: "notification_disposed".into(),
+        },
+        event_number: 0,
+        occurred_at: row.occurred_at.clone(),
+        outcome: "unknown".into(),
+        detail: json!({"disposition_digest": row.digest()?}),
+    }))
+}
+
+fn read_status(connection: &Connection, key: &str) -> Result<Option<EventRow>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT 0, observed_at, state, detail_json, code FROM status_events
+         WHERE status_event_id=?1 AND component_kind='notification' AND component_id='outbox' AND run_id IS NULL",
+        [key],
+        |row| read_event(row, EventKey::StatusEvents { status_event_id: key.into(), code: row.get(4)? }),
+    ).optional()?)
+}
+
+fn terminal_disposition(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<(EventRow, NotificationDisposition)>, StoreError> {
+    let Some(row) = read_status(connection, &format!("{DISPOSITION_PREFIX}{id}"))? else {
+        return Ok(None);
+    };
+    let (created, digest) = notification_source(connection, id)?;
+    require_time(&row.occurred_at, &created)?;
+    let disposition = serde_json::from_value(row.detail["disposition"].clone())
+        .map_err(|e| StoreError::Integrity(format!("notification disposition: {e}")))?;
+    let expected = disposition_row(
+        id,
+        &digest,
+        &notification_events(connection, id)?,
+        &row.occurred_at,
+        disposition,
+        &serde_json::from_value(row.detail["provenance"].clone())
+            .map_err(|e| StoreError::Integrity(format!("notification provenance: {e}")))?,
+    )?;
+    require(
+        row == expected
+            && read_status(connection, &format!("{SUMMARY_PREFIX}{id}"))? == public_summary(&row)?,
+        format!("notification {id} disposition differs from retained history"),
+    )?;
+    Ok(Some((row, disposition)))
+}
+
 fn validate_notification(
     connection: &Connection,
     id: &str,
@@ -372,6 +511,29 @@ pub(crate) fn for_notification_settlements(
         })?;
         visit(route, detail.disposition);
     }
+    // Either half of the pair entering the validation frontier requires both.
+    let rows = scope.new_rows("status_events", "s");
+    let mut statuses = connection.prepare(&format!(
+        "SELECT DISTINCT CASE WHEN s.status_event_id GLOB '{DISPOSITION_PREFIX}*'
+            THEN substr(s.status_event_id,length('{DISPOSITION_PREFIX}')+1)
+            ELSE substr(s.status_event_id,length('{SUMMARY_PREFIX}')+1) END
+         FROM status_events s WHERE ({rows}) AND
+            (s.status_event_id GLOB '{DISPOSITION_PREFIX}*' OR s.status_event_id GLOB '{SUMMARY_PREFIX}*')"
+    ))?;
+    for id in statuses.query_map([], |row| row.get::<_, String>(0))? {
+        let id = id?;
+        let (_, disposition) = terminal_disposition(connection, &id)?.ok_or_else(|| {
+            StoreError::Integrity(format!(
+                "notification {id} has incomplete disposition history"
+            ))
+        })?;
+        let route = connection.query_row(
+            "SELECT route_reference FROM notification_delivery_intents WHERE notification_id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        visit(route, disposition);
+    }
     Ok(())
 }
 
@@ -403,6 +565,27 @@ fn settle_notification<'a>(
 ) -> Result<(TargetState<'a>, EventRow, bool), StoreError> {
     let (created, source_digest) = notification_source(connection, id)?;
     let mut prior = notification_events(connection, id)?;
+    if prior.last().is_some_and(|event| {
+        event.outcome == "unknown" && !marker(&event.detail, NOTIFICATION_SCHEMA)
+    }) {
+        require_time(&request.occurred_at, &created)?;
+        let proposed = disposition_row(
+            id,
+            &source_digest,
+            &prior,
+            &request.occurred_at,
+            disposition,
+            &request.provenance,
+        )?;
+        let existing = terminal_disposition(connection, id)?;
+        return finish_target(
+            id,
+            source_digest,
+            prior.last().map(EventRow::digest).transpose()?,
+            proposed,
+            existing.as_ref().map(|(row, _)| row),
+        );
+    }
     let existing = match prior.last() {
         Some(event) if event.outcome != "claimed" => prior.pop(),
         _ => None,
@@ -584,7 +767,10 @@ impl Store {
         &self,
         id: &str,
     ) -> Result<Option<NotificationDisposition>, StoreError> {
-        Ok(validate_notification(&self.connection, id)?.map(|detail| detail.disposition))
+        if let Some(detail) = validate_notification(&self.connection, id)? {
+            return Ok(Some(detail.disposition));
+        }
+        Ok(terminal_disposition(&self.connection, id)?.map(|(_, disposition)| disposition))
     }
 
     /// Append an atomic batch of ledger dispositions. The caller holds the
@@ -638,11 +824,14 @@ impl Store {
                 terminal: Some(row.digest()?),
             });
             before.push(state);
-            if exists {
-                already_settled.push(row);
-            } else {
-                row.insert(&tx)?;
-                appended.push(row);
+            let summary = public_summary(&row)?;
+            for event in std::iter::once(row).chain(summary) {
+                if exists {
+                    already_settled.push(event);
+                } else {
+                    event.insert(&tx)?;
+                    appended.push(event);
+                }
             }
         }
         let mut receipt = SettlementReceipt {

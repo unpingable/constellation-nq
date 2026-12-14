@@ -229,7 +229,7 @@ Roots that keep an island, and when they release it:
 | --- | --- | --- |
 | Unresolved finding | the finding's latest event is not `explicitly_absent`; only the current episode's opening event and its latest event keep full closures | the events stay; their evaluations and cited reports become compact |
 | Notification custody (only notifications bound to a finding event; see below) | any delivery for the finding event is pending; a delivery intent is terminal at `accepted`, `refused` or `failed`; a legacy outbox (no intent) when an attempt is `delivered` or its attempts reach `max_attempts`, exactly as `public_notification_status_v1` reports it (a `failed` attempt below `max_attempts` reads `pending` there and keeps custody) | as above |
-| Notification outcome `unknown` | always: no later outcome can be recorded, so the hold is permanent for that occurrence | — |
+| Notification outcome `unknown` | until [administrative settlement](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover) is verified against the retained history | ordinary expiry may compact the finding closure. The original outcome and disposition stay in history |
 | Saved-check claim | a claim without a terminal outcome | compact |
 | Diagnostic origin, successor acquisition | always (consumer lifetime unknown) | — |
 | Latest report per instance, latest acknowledged checkpoint per checkpoint contract, current status target, newest evaluation of each evaluation lineage | while it is the latest | an ordinary candidate |

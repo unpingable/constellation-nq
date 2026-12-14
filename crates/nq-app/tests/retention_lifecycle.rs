@@ -476,3 +476,110 @@ fn unknown_notification_custody_keeps_its_island_through_every_expiry() {
         "{doctor}"
     );
 }
+
+#[test]
+fn abandoned_notification_degrades_cli_and_unix_status_until_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let fixture = Fixture {
+        config: root.join("nq.toml"),
+        database: root.join("nq.db"),
+        load: root.join("unused"),
+        _directory: dir,
+        root,
+    };
+    fs::write(
+        &fixture.config,
+        format!(
+            r#"schema = "nq.config.v1"
+database_path = "{0}/nq.db"
+socket_path = "{0}/api.sock"
+admissions_dir = "{0}/admissions"
+helper_runtime_dir = "{0}/helpers"
+notification_claim_timeout_seconds = 30
+"#,
+            fixture.root.display()
+        ),
+    )
+    .unwrap();
+    success(run(&fixture, &["init"]));
+    let mut store = Store::open(&fixture.database).unwrap();
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let outbox = NotificationInput {
+        finding_event_id: None,
+        created_at: at.clone(),
+        available_at: at.clone(),
+        ..notification("interrupted", "unused")
+    };
+    let digest = nq_protocol::sha256_bytes(b"policy").into_string();
+    let intent = document(&json!({
+        "schema":"nq.notification_delivery_intent.v1",
+        "stable_event_id":"condition-start", "attention_kind":"operator_assertion",
+        "attention_policy_id":"fixture-policy", "attention_policy_digest":digest,
+        "transition_id":"start", "route_reference":"fixture-route",
+        "destination_identity":"fixture-destination", "summary":"inspect",
+        "inspection_reference":"fixture://condition"
+    }));
+    store
+        .retain_notification_delivery(
+            &outbox,
+            &NotificationDeliveryIntentInput {
+                notification_id: "interrupted".into(),
+                stable_event_id: "condition-start".into(),
+                attention_kind: "operator_assertion".into(),
+                attention_receipt_digest: None,
+                attention_policy_id: "fixture-policy".into(),
+                attention_policy_digest: digest,
+                transition_id: "start".into(),
+                route_reference: "fixture-route".into(),
+                destination_identity: "fixture-destination".into(),
+                content_digest: outbox.payload.digest().into(),
+                intent,
+                created_at: at,
+            },
+        )
+        .unwrap();
+    drop(store);
+    let component = |status: Value| {
+        status["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "notification" && c["id"] == "outbox")
+            .unwrap()
+            .clone()
+    };
+    let cli = component(success(run(&fixture, &["status", "export"])));
+    let (code, api) = api_get(&fixture, "/v3/status");
+    assert_eq!(code, 200);
+    assert_eq!(cli["detail"]["value"]["claim_timeout_seconds"], 30);
+    for outbox in [cli, component(api)] {
+        assert_eq!(outbox["state"], "degraded");
+        assert_eq!(outbox["code"], "delivery_failure_unresolved");
+        assert_eq!(outbox["detail"]["value"]["unresolved_failure_count"], 1);
+    }
+    success(run(
+        &fixture,
+        &[
+            "admin",
+            "settle-notification",
+            "--notification-id",
+            "interrupted",
+            "--disposition",
+            "never-dispatched",
+            "--actor",
+            "operator",
+            "--reason",
+            "superseded",
+            "--evidence-reference",
+            "fixture://audit",
+            "--occurred-at",
+            &now(),
+            "--receipt",
+            fixture.root.join("receipt.json").to_str().unwrap(),
+        ],
+    ));
+    let settled = component(success(run(&fixture, &["status", "export"])));
+    assert_eq!(settled["code"], "delivery_custody_current");
+    assert_eq!(settled["detail"]["value"]["unresolved_failure_count"], 0);
+}
