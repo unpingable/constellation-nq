@@ -27,6 +27,40 @@ fn success(output: Output) -> Value {
 }
 
 #[test]
+fn observation_check_reports_scope_without_opening_the_store() {
+    let nq = env!("CARGO_BIN_EXE_nq");
+    let directory = tempfile::tempdir().expect("temporary test directory");
+    let root = directory.path();
+    let config = root.join("nq.toml");
+    let database = root.join("nq.db");
+    fs::write(
+        &config,
+        format!(
+            "schema = \"nq.config.v1\"\ndatabase_path = \"{}\"\nsocket_path = \"{}\"\nadmissions_dir = \"{}\"\nhelper_runtime_dir = \"{}\"\nwatchers = []\n",
+            database.display(),
+            root.join("nq.sock").display(),
+            root.join("admissions").display(),
+            root.join("helpers").display(),
+        ),
+    )
+    .expect("write observation configuration");
+
+    let normal = success(run(nq, &config, &["--json", "config", "check"]));
+    let flags = &["--json", "config", "check", "--observation-only"];
+    let observation = success(run(nq, &config, flags));
+    assert_eq!(normal["valid"], true);
+    assert_eq!(observation["scope"], "observation");
+    assert_eq!(observation["observation_valid"], true);
+    assert_eq!(observation["notification_policy_checked"], false);
+    assert!(observation.get("valid").is_none());
+    assert_eq!(observation["config_digest"], normal["config_digest"]);
+    assert!(!database.exists());
+
+    fs::write(&config, "schema = \"nq.config.v1\"\n").expect("write incomplete configuration");
+    assert!(!run(nq, &config, flags).status.success());
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn init_admit_collect_and_public_exports_use_only_shipped_surfaces() {
     let nq = std::env::var("NQ_E2E_BINARY").unwrap_or_else(|_| env!("CARGO_BIN_EXE_nq").to_owned());

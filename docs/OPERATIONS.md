@@ -633,6 +633,12 @@ silently converted to a Nightshift receipt.
 
 ## Apply configuration safely
 
+For an observation preflight, run `nq --json config check --observation-only
+/path/to/candidate.toml`. The result includes `scope: observation`,
+`observation_valid`, `notification_policy_checked: false`, and the configuration
+digest. NQ parses the complete candidate and verifies its configured profiles.
+Establish notification authorization through the installed notification workflow.
+
 There is no daemon reload in this preview. Validate a root-owned candidate,
 stop scheduling, apply it atomically, restore the intended ownership (the
 atomic temporary is owned by the invoking operator), admit affected
