@@ -37,33 +37,10 @@ CREATE TABLE notification_history_counts (
     intents INTEGER NOT NULL,
     events INTEGER NOT NULL
 ) STRICT;
-INSERT INTO notification_history_counts SELECT 1,
-    (SELECT count(*) FROM notification_outbox),
-    (SELECT count(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL),
-    (SELECT count(*) FROM notification_delivery_intents),
-    (SELECT count(*) FROM notification_delivery_events);
-CREATE TRIGGER count_notification_outbox AFTER INSERT ON notification_outbox BEGIN
-    UPDATE notification_history_counts SET outbox=outbox+1, bound=bound+(NEW.finding_event_id IS NOT NULL);
-END;
-CREATE TRIGGER count_delivery_intent AFTER INSERT ON notification_delivery_intents BEGIN
-    UPDATE notification_history_counts SET intents=intents+1;
-END;
-CREATE TRIGGER count_delivery_event AFTER INSERT ON notification_delivery_events BEGIN
-    UPDATE notification_history_counts SET events=events+1;
-END;
+INSERT INTO notification_history_counts VALUES (1,0,0,0,0);
 
 -- Only legacy rows lack an intent. Let doctor examine those and open
 -- delivery records without walking the finding-linked accepted history.
 CREATE TABLE notification_bound_legacy (
     notification_id TEXT PRIMARY KEY REFERENCES notification_outbox(notification_id)
 ) STRICT, WITHOUT ROWID;
-INSERT INTO notification_bound_legacy
-    SELECT o.notification_id FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id);
-CREATE TRIGGER track_bound_outbox AFTER INSERT ON notification_outbox
-WHEN NEW.finding_event_id IS NOT NULL BEGIN
-    INSERT INTO notification_bound_legacy VALUES (NEW.notification_id);
-END;
-CREATE TRIGGER untrack_bound_delivery AFTER INSERT ON notification_delivery_intents BEGIN
-    DELETE FROM notification_bound_legacy WHERE notification_id=NEW.notification_id;
-END;

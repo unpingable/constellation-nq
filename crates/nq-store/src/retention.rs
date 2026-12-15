@@ -2194,6 +2194,9 @@ fn carry_semantic(
     })
 }
 
+// Delivery projections require no expiry writes. Finding links and the
+// notification ledgers are append-only. The status deletion below selects
+// runs only, so it also preserves every non-run disposition and summary.
 const EXPIRY_MUTATIONS: &[(&str, Mutation)] = &[
     ("refusals", Mutation::Delete("rowid IN (SELECT rowid FROM expiry_refusals)")),
     ("evaluation_watermarks", Mutation::Delete("evaluation_id IN (SELECT evaluation_id FROM expiry_evaluations WHERE disposition<>'island')")),

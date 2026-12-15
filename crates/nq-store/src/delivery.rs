@@ -1,8 +1,78 @@
 //! Transactional delivery projection. The intent, terminal observation and
 //! any disposition remain the authoritative history.
 
-use crate::{NotificationDeliveryFailure, NotificationDeliverySummary, StoreError, sha256_digest};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::{
+    NotificationDeliveryFailure, NotificationDeliveryIntentInput, NotificationDeliverySummary,
+    NotificationInput, StoreError, sha256_digest,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+// Both enqueue paths write the outbox and its projection together. Only a
+// finding-linked notification without a delivery intent belongs in legacy.
+pub(super) fn insert_outbox(
+    transaction: &Transaction<'_>,
+    notification: &NotificationInput,
+    intent: Option<&NotificationDeliveryIntentInput>,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "INSERT INTO notification_outbox (
+                notification_id, idempotency_key, finding_event_id, destination_kind,
+                payload_json, available_at, max_attempts, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            notification.notification_id,
+            notification.idempotency_key,
+            notification.finding_event_id,
+            notification.destination_kind,
+            notification.payload.as_bytes(),
+            notification.available_at,
+            notification.max_attempts,
+            notification.created_at,
+        ],
+    )?;
+    let bound = notification.finding_event_id.is_some();
+    let changed = transaction.execute(
+        "UPDATE notification_history_counts SET outbox=outbox+1, bound=bound+?1,
+            intents=intents+?2 WHERE singleton=1",
+        params![bound, intent.is_some()],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Integrity(
+            "missing notification history counts".into(),
+        ));
+    }
+    if let Some(intent) = intent {
+        if intent.notification_id != notification.notification_id {
+            return Err(StoreError::Invariant(
+                "delivery intent does not match outbox ID".into(),
+            ));
+        }
+        transaction.execute(
+            "INSERT INTO notification_delivery_intents (
+                notification_id, intent_schema, stable_event_id, attention_kind, attention_receipt_digest,
+                attention_policy_id, attention_policy_digest, transition_id, route_reference,
+                destination_identity, content_digest, intent_json, created_at
+             ) VALUES (?1, 'nq.notification_delivery_intent.v1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                intent.notification_id, intent.stable_event_id, intent.attention_kind,
+                intent.attention_receipt_digest, intent.attention_policy_id, intent.attention_policy_digest,
+                intent.transition_id, intent.route_reference, intent.destination_identity, intent.content_digest,
+                intent.intent.as_bytes(), intent.created_at,
+            ],
+        )?;
+        pending(
+            transaction,
+            &intent.notification_id,
+            &intent.route_reference,
+        )?;
+    } else if bound {
+        transaction.execute(
+            "INSERT INTO notification_bound_legacy VALUES (?1)",
+            [&notification.notification_id],
+        )?;
+    }
+    Ok(())
+}
 
 fn increment(
     c: &Connection,
@@ -19,7 +89,7 @@ fn increment(
     Ok(())
 }
 
-pub(super) fn pending(c: &Connection, id: &str, route: &str) -> Result<(), StoreError> {
+fn pending(c: &Connection, id: &str, route: &str) -> Result<(), StoreError> {
     increment(c, route, "pending", None)?;
     c.prepare_cached(
         "INSERT INTO notification_delivery_open
@@ -44,7 +114,7 @@ const EVENTS: &str = "
     FROM notification_delivery_events e CROSS JOIN notification_delivery_intents i
     ON i.notification_id=e.notification_id";
 
-pub(super) fn appended(c: &Connection, id: &str, number: u32) -> Result<(), StoreError> {
+pub(super) fn appended(c: &Transaction<'_>, id: &str, number: u32) -> Result<(), StoreError> {
     let mut stmt = c.prepare_cached(&format!(
         "{EVENTS} WHERE e.notification_id=?1 AND e.event_number=?2"
     ))?;
@@ -59,7 +129,13 @@ pub(super) fn appended(c: &Connection, id: &str, number: u32) -> Result<(), Stor
         "UPDATE notification_delivery_counts SET records=records-1 WHERE route_reference=?1 AND state=?2",
         params![row.get::<_,String>(1)?,previous],
     )?;
-    if removed != 1 || decremented != 1 {
+    // Includes terminal events appended by administrative settlement.
+    // Dispositions of existing terminal events only append status history.
+    let counted = c.execute(
+        "UPDATE notification_history_counts SET events=events+1 WHERE singleton=1",
+        [],
+    )?;
+    if removed != 1 || decremented != 1 || counted != 1 {
         return Err(StoreError::Integrity(
             "missing prior notification state".into(),
         ));
@@ -123,7 +199,7 @@ fn project(c: &Connection, row: &rusqlite::Row<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(super) fn disposed(c: &Connection, id: &str, disposition: &str) -> Result<(), StoreError> {
+pub(super) fn disposed(c: &Transaction<'_>, id: &str, disposition: &str) -> Result<(), StoreError> {
     let route: String = c
         .prepare_cached(
             "SELECT route_reference FROM notification_delivery_intents
@@ -147,11 +223,21 @@ pub(super) fn disposed(c: &Connection, id: &str, disposition: &str) -> Result<()
     Ok(())
 }
 
-/// Stream the last event of each record in ledger order. No sort, history
-/// vector or intermediate row for an already accepted delivery is needed.
-pub(super) fn rebuild(c: &Connection) -> Result<(), StoreError> {
+/// Migration and explicit repair use the same custody snapshot for every
+/// projection. Replay reconstructs state without incrementing history twice.
+pub(super) fn rebuild(c: &Transaction<'_>) -> Result<(), StoreError> {
     c.execute_batch(
-        "DELETE FROM notification_delivery_counts; DELETE FROM notification_delivery_open;",
+        "DELETE FROM notification_delivery_counts;
+         DELETE FROM notification_delivery_open;
+         DELETE FROM notification_bound_legacy;
+         INSERT INTO notification_bound_legacy
+         SELECT o.notification_id FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id);
+         REPLACE INTO notification_history_counts SELECT 1,
+            (SELECT count(*) FROM notification_outbox),
+            (SELECT count(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL),
+            (SELECT count(*) FROM notification_delivery_intents),
+            (SELECT count(*) FROM notification_delivery_events);",
     )?;
     replay(c, c)
 }

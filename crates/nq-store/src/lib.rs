@@ -5842,17 +5842,6 @@ impl Store {
              )",
             [],
         )?;
-        transaction.execute_batch(
-            "DELETE FROM notification_bound_legacy;
-             INSERT INTO notification_bound_legacy
-             SELECT o.notification_id FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id);
-             REPLACE INTO notification_history_counts SELECT 1,
-                (SELECT count(*) FROM notification_outbox),
-                (SELECT count(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL),
-                (SELECT count(*) FROM notification_delivery_intents),
-                (SELECT count(*) FROM notification_delivery_events);"
-        )?;
         delivery::rebuild(&transaction)?;
         transaction.commit()?;
         validate_projection_invariants(&self.connection, Scope::FULL)
@@ -8866,22 +8855,7 @@ impl Store {
         notification: &NotificationInput,
     ) -> Result<(), StoreError> {
         let transaction = self.immediate_transaction()?;
-        transaction.execute(
-            "INSERT INTO notification_outbox (
-                notification_id, idempotency_key, finding_event_id, destination_kind,
-                payload_json, available_at, max_attempts, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                notification.notification_id,
-                notification.idempotency_key,
-                notification.finding_event_id,
-                notification.destination_kind,
-                notification.payload.as_bytes(),
-                notification.available_at,
-                notification.max_attempts,
-                notification.created_at,
-            ],
-        )?;
+        delivery::insert_outbox(&transaction, notification, None)?;
         transaction.commit()?;
         Ok(())
     }
@@ -8963,13 +8937,7 @@ impl Store {
             transaction.commit()?;
             return Ok(NotificationDeliveryRetention::Existing(status));
         }
-        transaction.execute("INSERT INTO notification_outbox (notification_id, idempotency_key, finding_event_id, destination_kind, payload_json, available_at, max_attempts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![notification.notification_id, notification.idempotency_key, notification.finding_event_id, notification.destination_kind, notification.payload.as_bytes(), notification.available_at, notification.max_attempts, notification.created_at])?;
-        transaction.execute("INSERT INTO notification_delivery_intents (notification_id, intent_schema, stable_event_id, attention_kind, attention_receipt_digest, attention_policy_id, attention_policy_digest, transition_id, route_reference, destination_identity, content_digest, intent_json, created_at) VALUES (?1, 'nq.notification_delivery_intent.v1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", params![intent.notification_id, intent.stable_event_id, intent.attention_kind, intent.attention_receipt_digest, intent.attention_policy_id, intent.attention_policy_digest, intent.transition_id, intent.route_reference, intent.destination_identity, intent.content_digest, intent.intent.as_bytes(), intent.created_at])?;
-        delivery::pending(
-            &transaction,
-            &intent.notification_id,
-            &intent.route_reference,
-        )?;
+        delivery::insert_outbox(&transaction, notification, Some(intent))?;
         transaction.commit()?;
         Ok(NotificationDeliveryRetention::Inserted)
     }
@@ -24619,7 +24587,7 @@ mod tests {
         );
     }
 
-    fn delivery(store: &mut Store, id: &str, outcome: &str) {
+    fn delivery_inputs(id: &str) -> (NotificationInput, NotificationDeliveryIntentInput) {
         let notification = NotificationInput {
             notification_id: id.into(),
             idempotency_key: id.into(),
@@ -24644,6 +24612,11 @@ mod tests {
             intent: document(json!({"stable_event_id":id,"message":"bounded"})),
             created_at: TIME.into(),
         };
+        (notification, intent)
+    }
+
+    fn delivery(store: &mut Store, id: &str, outcome: &str) {
+        let (notification, intent) = delivery_inputs(id);
         store
             .retain_notification_delivery(&notification, &intent)
             .unwrap();
@@ -24661,8 +24634,54 @@ mod tests {
     }
 
     #[test]
-    fn notification_projection_checks_history_and_rebuilds_after_settlement() {
+    fn notification_projection_failure_rolls_back_custody() {
         let mut store = Store::initialize_in_memory().unwrap();
+        let (legacy, wrong_intent) = delivery_inputs("legacy");
+        let (outbox, intent) = delivery_inputs("pending");
+        store.enqueue_notification(&legacy).unwrap();
+        // An existing legacy ID must not let a new outbox row attach its
+        // intent to another notification, even though the FK would hold.
+        assert!(
+            store
+                .retain_notification_delivery(&outbox, &wrong_intent)
+                .is_err()
+        );
+        store.validate().unwrap();
+        store
+            .retain_notification_delivery(&outbox, &intent)
+            .unwrap();
+
+        // Fail the event counter after inserting the claim and removing the
+        // pending row. Both changes must roll back with the failed update.
+        store
+            .connection
+            .execute("DELETE FROM notification_history_counts", [])
+            .unwrap();
+        let claim = NotificationDeliveryEventInput {
+            notification_id: outbox.notification_id,
+            event_number: 1,
+            occurred_at: TIME.into(),
+            outcome: "claimed".into(),
+            detail: document(json!({})),
+        };
+        assert!(store.append_notification_delivery_event(&claim).is_err());
+        store
+            .connection
+            .execute(
+                "INSERT INTO notification_history_counts VALUES (1,2,0,1,0)",
+                [],
+            )
+            .unwrap();
+        store.validate().unwrap();
+        store.append_notification_delivery_event(&claim).unwrap();
+        store.validate().unwrap();
+    }
+
+    #[test]
+    fn notification_projection_checks_history_and_rebuilds_after_settlement() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("delivery.db");
+        let mut store = retention_window_fixture(&path, 3);
         for (id, outcome) in [
             ("uncertain", "unknown"),
             ("superseded", "failed"),
@@ -24711,10 +24730,24 @@ mod tests {
             .notification_delivery_summary(chrono::Utc::now())
             .unwrap();
         assert_eq!(before.routes["route-a"].unresolved.len(), 3);
+        // Expire real run history with both a visible and a hidden retry.
+        // Settlement still needs the hidden row to reveal the older failure.
+        assert!(retention_window_expire(&mut store).unwrap().deleted_rows > 0);
+        store.validate().unwrap();
         request.dry_run = false;
         store
             .settle_custody::<StoreError>(&request, |_| Ok(()))
             .unwrap();
+        check(&store);
+        // The next deletion must preserve the non-run dispositions as well
+        // as the remaining unknown, retry and their exact source events.
+        let next = store
+            .expire_ordinary_before("2100-01-03T00:00:00Z")
+            .unwrap();
+        assert!(next.deleted_rows > 0);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        store.validate().unwrap();
         check(&store);
         store
             .connection

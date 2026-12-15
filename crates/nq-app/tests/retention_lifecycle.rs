@@ -321,6 +321,10 @@ fn resolved_finding_closure_is_reclaimed_and_every_reader_declares_the_gap() {
         events.iter().all(|event| event.2 == 1),
         "every released decision is a compact record: {events:?}"
     );
+    Store::open(&fixture.database)
+        .unwrap()
+        .validate()
+        .expect("legacy outbox link survives compaction");
 
     let doctor = success(run(&fixture, &["doctor"]));
     let retention = &doctor["retention"];
@@ -463,6 +467,16 @@ fn unknown_notification_custody_keeps_its_island_through_every_expiry() {
         delivery_event(&mut store, "lifecycle-unknown", 2, "unknown");
     }
     collect(&fixture, 1.0);
+    // Definite failure releases the resolution's source for compaction
+    // while the failure itself must still be visible to the operator.
+    let resolved = finding_events(&fixture.database);
+    assert_eq!(resolved[1].1, "resolved");
+    {
+        let mut store = Store::open(&fixture.database).unwrap();
+        intent(&mut store, "lifecycle-failed", &resolved[1].3);
+        delivery_event(&mut store, "lifecycle-failed", 1, "claimed");
+        delivery_event(&mut store, "lifecycle-failed", 2, "failed");
+    }
     for _ in 0..3 {
         collect(&fixture, 1.0);
     }
@@ -472,6 +486,25 @@ fn unknown_notification_custody_keeps_its_island_through_every_expiry() {
         events[0].2, 0,
         "unknown custody keeps the opening closure full: {events:?}"
     );
+    assert_eq!(events[1].2, 1, "resolved source compacted: {events:?}");
+    {
+        let store = Store::open(&fixture.database).unwrap();
+        store.validate().expect("foreign keys and delivery replay");
+        let summary = store
+            .notification_delivery_summary(chrono::Utc::now())
+            .unwrap();
+        let open = &summary.routes["fixture-route"].unresolved;
+        assert_eq!(open.len(), 2);
+        for (id, outcome) in [
+            ("lifecycle-unknown", "unknown"),
+            ("lifecycle-failed", "failed"),
+        ] {
+            assert!(
+                open.iter()
+                    .any(|e| e.notification_id == id && e.outcome == outcome)
+            );
+        }
+    }
     let output = run(&fixture, &["doctor"]);
     assert!(!output.status.success());
     let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();

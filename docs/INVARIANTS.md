@@ -556,6 +556,18 @@ assumes trusted SQLite custody and the existing append order. Explicit
 full validation must detect a deleted open row. Rebuild must preserve
 settlements and original outcomes.
 
+Rust writes the history counts and finding-linked legacy outbox entries
+in the same transactions as the notification rows. Migration and explicit
+rebuild derive both from retained history. Fresh and upgraded stores must
+pass the [raise-only trigger guard](../crates/nq-store/src/retention/references.rs).
+[Expiry](../crates/nq-store/src/retention.rs) preserves finding events,
+notification history and non-run disposition records. It may compact a
+resolved finding's source while a definite delivery failure remains open.
+The [retention lifecycle tests](../crates/nq-app/tests/retention_lifecycle.rs)
+check the legacy link, an unknown with protected history and a failure
+with compacted history. Store tests exercise rollback on a failed counter
+update, two expiry batches around settlement, reopen and full replay.
+
 On the change following `b6807be`, Rust 1.94 with bundled SQLite, the
 [store tests](../crates/nq-store/src/lib.rs) cover a failed migration
 receipt after backfill, successful retry, settlement rollback, deletion
