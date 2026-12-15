@@ -2803,9 +2803,8 @@ fn derive_backup_envelope(
 }
 
 fn backup_source_policy(source: &Connection) -> Result<Option<CapacityPolicy>, StoreError> {
-    if source.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?
-        != crate::SCHEMA_VERSION
-    {
+    let version = source.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    if !matches!(version, 15 | crate::SCHEMA_VERSION) {
         return Ok(None);
     }
     let bytes: Vec<u8> = source.query_row(

@@ -2809,6 +2809,31 @@ mod tests {
             })),
         };
         drop(Store::upgrade_v14_to_v15(&database, &v14_receipt).expect("upgrade schema-v14 store"));
+        let v15_backup_path = root.join("nq-v15.pre-upgrade.db");
+        let v15_backup =
+            Store::backup_v15_verified(&database, &v15_backup_path).expect("verify v15 backup");
+        let v15_receipt = nq_store::UpgradeReceiptInput {
+            receipt_id: "upgrade-archive-v15-v16".into(),
+            from_schema_version: 15,
+            to_schema_version: 16,
+            migrations: canonical(&serde_json::json!([
+                "schema_v15_to_v16_delivery_projection"
+            ])),
+            binary_digest: nq_protocol::sha256_bytes(b"archive-upgrade-binary").into_string(),
+            backup_digest: v15_backup.sha256,
+            backup_location: v15_backup.path.to_string_lossy().into_owned(),
+            started_at: "2026-07-20T12:00:12Z".into(),
+            finished_at: "2026-07-20T12:00:13Z".into(),
+            result: "migrated".into(),
+            operator_identity: canonical(&serde_json::json!({"uid":991})),
+            verification: canonical(&serde_json::json!({
+                "integrity":"ok",
+                "source_schema_version":15,
+                "source_schema_artifact_digest":nq_store::SCHEMA_V15_ARTIFACT_DIGEST,
+                "backup_reopened":true
+            })),
+        };
+        drop(Store::upgrade_v15_to_v16(&database, &v15_receipt).expect("upgrade schema-v15 store"));
         let config = write_config(root, &database);
         let archive = root.join("archive");
         create_archive(&config, &archive).expect("create migrated-v3 archive");

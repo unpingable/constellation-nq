@@ -545,10 +545,31 @@ partial settlement and matching retries. [Transport tests](../crates/nq-app/src/
 also check a failed resolve followed by an accepted trigger. A healthy
 outbox while any such failure remains live falsifies this property.
 
+## Delivery projection
+
+Schema 16, store rules.8. [Store writes](../crates/nq-store/src/delivery.rs)
+must commit counts and open records atomically with custody. Only definite
+failures have retry keys. Unknown records have independent notification IDs.
+Settlement removes one ID and can expose a previous matching definite
+failure. An acceptance cannot revive or dispose an unknown. The read
+assumes trusted SQLite custody and the existing append order. Explicit
+full validation must detect a deleted open row. Rebuild must preserve
+settlements and original outcomes.
+
+On the change following `b6807be`, Rust 1.94 with bundled SQLite, the
+[store tests](../crates/nq-store/src/lib.rs) cover a failed migration
+receipt after backfill, successful retry, settlement rollback, deletion
+and rebuild. The query plan must use the open-record index. Increasing
+accepted history tenfold with fixed live state must leave SQLite VM steps
+unchanged in the summary and the [CLI checks](../crates/nq-app/src/cli.rs)
+with a fixed applicable watermark. This does not bound full validation,
+open records, other workloads or wall time. Production-scale migration and
+power-loss recovery still need separate evidence.
+
 ## Disposition of a terminal unknown, failure or refusal
 
-Store rules.7 extend rules.6 to definite failures and refusals. Schema 15
-prohibits another delivery event after a terminal outcome. The stopped-store
+Store rules.7 extended rules.6 to definite failures and refusals. Schema 16
+still prohibits another delivery event after a terminal outcome. The stopped-store
 settlement command appends a non-run status pair under the existing
 ownership, capacity, transaction and receipt guards. Ordinary status writes
 cannot use the reserved IDs. Validation reopens both canonical rows and

@@ -1,6 +1,6 @@
 # NQ operations: current scope and historical runbook
 
-The current source has SQLite schema v15, including retained saved-check,
+The current source has SQLite schema v16, including retained saved-check,
 maintenance-declaration, and notification-delivery custody. The small supported
 starting path is the credential-free local saved-check example in
 [`SAVED_CHECKS.md`](SAVED_CHECKS.md). Notification delivery is documented in
@@ -24,13 +24,69 @@ after a timeout) blocks rollover until an operator records a validated
 [disposition](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover).
 Definite failures and refusals can also be settled with evidence. They
 degrade delivery independently of unrelated successes and retain their
-original outcomes. Store validation advances to `rules.7` within schema 15.
-An older validation watermark requires full validation on the next open.
+original outcomes. Existing stores require the explicit
+[delivery projection upgrade](#delivery-projection-upgrade).
 
 Operator-installed escalation authorization, exact digest pins, effective-policy
 inspection, notification admission refusal, observation diagnostics and rollback are described in
 [`ESCALATION-POLICY.md`](ESCALATION-POLICY.md). No document is installed or
 activated by package installation.
+
+## Delivery projection upgrade
+
+Schema 16 and store `rules.8` require a stopped maintenance window.
+Normal open and package installation never migrate a store. Plan separately
+for each Main and Ops store, with its own configuration and capacity limits.
+
+1. Rehearse on a representative verified copy first. Allow space for a
+   complete backup on the selected backup filesystem and for WAL and index
+   growth under the persisted operating envelope. Measure elapsed time and
+   peak memory on the copy. Backup verification and final validation read
+   the whole store, including non-delivery history. A small fixture gives
+   no upper bound for a large Ops store.
+2. Follow the binary replacement procedure below. Drain consumers and stop
+   writers, including scheduled delivery and the selected daemon. Preserve
+   and verify a quiesced backup with the predecessor, together with its
+   executable, configuration, admissions and any replay index.
+3. Under the service account and maintenance limits use the selected new
+   executable and store-specific paths.
+
+   ```sh
+   nq --config "$CONFIG" --json admin upgrade --backup-directory "$BACKUPS"
+   nq --config "$CONFIG" --json admin validate --full
+   nq --config "$CONFIG" --json status export
+   nq --config "$CONFIG" --json doctor
+   ```
+
+   Retain the digest-addressed backup and receipts. The v15 step verifies
+   the pinned source and online backup, then checks the locked source
+   against that backup. It streams pending intents and final observations
+   in event append order, including prior dispositions. It commits the
+   indexes, projection, version and receipt together. The envelope stays
+   unchanged. Storage for the projection depends on routes, outstanding
+   attempts (including earlier live retries) and finding-linked legacy
+   rows. Allow index space for finding-linked outbox rows and settlement
+   events. Explicit full validation compares a separate in-memory replay
+   with the stored totals and open attempts. Budget memory for peak
+   outstanding attempts during replay.
+4. On interruption keep writers stopped and preserve the database and WAL
+   together. After SQLite recovery a v15 store can retry the upgrade from
+   the beginning. A v16 store has committed the transition. Retain the
+   original v15 backup, check the receipt and repeat full validation.
+   Resolve capacity or validation refusals before continuing. Compare
+   counts and unresolved IDs against the retained history. A real unresolved
+   notification still causes a nonzero doctor exit. Complete watcher
+   rotation and fresh checks under the normal replacement procedure.
+   Downgrade requires the matching old backup and binary. Preserve any
+   post-upgrade evidence before recovery.
+
+Status and doctor use normal validated open. With an applicable watermark
+this verifies structure, certified boundaries and new history. Without one,
+open can require full history validation. Doctor no longer repeats an
+unconditional whole-store page and history check after open. It still checks
+provider intake, diagnostic artifacts, retention, capacity and admissions.
+Use `admin validate --full` for an unconditional audit. Growth in other
+history, settlement checks and open delivery records can affect elapsed time.
 
 The remainder of this runbook preserves the earlier NQ-ng developer-preview
 service procedures. It remains useful for its named daemon, package and
@@ -244,7 +300,7 @@ admission until the next section is complete. That is a useful failed state,
 not a reason to create a lock by hand.
 
 At the time this historical section was written, the binary normally opened
-only SQLite schema v5. The current source opens schema v15 and has an explicit
+only SQLite schema v5. The current source opens schema v16 and has an explicit
 upgrade from the published v5 schema. For a v5 store, the v5→v12
 transition takes a separate verified backup and adds empty saved-check custody;
 it also adds empty notification-delivery custody, without synthesizing historical
@@ -254,7 +310,8 @@ own verified backup and adds empty local-successor acquisition custody. The
 v13→v14 transition adds bounded retention state and establishes the configured
 capacity envelope under the maintenance process limits. The v14→v15 transition
 takes its own verified backup and adds declared protected holes under the
-persisted envelope, unchanged. Use the current binary's `admin
+persisted envelope, unchanged. The v15→v16 step adds the delivery projection.
+Use the current binary's `admin
 upgrade` output and preserve every recorded backup before relying on an older
 schema procedure below.
 
@@ -1417,7 +1474,7 @@ is bounded by the new rows, the referenced closure, and the schema:
   `finding_events.evaluation_id`: one SQL scan of those tables per lineage
   head, without decoding. A current instance status whose run the watermark
   already covers builds the evaluations-by-run index above once. The
-  notification delivery summary groups retained delivery custody.
+  notification delivery summary reads route totals and indexed open records.
   Within one read snapshot, newly admitted run lookups share one scan of
   uncovered evaluations through its captured upper bound, including commits
   since the handle opened. This relation is discarded on snapshot exit,
@@ -1855,8 +1912,8 @@ only when every instance's helper binding is healthy *and* its evaluator
 binding is `current`. Full `doctor` checks only helper drift for admission
 and includes [delivery health](NOTIFICATIONS.md#failure-visibility-in-status-export)
 in its overall result. The admissions-only command skips the
-validations full `doctor` runs after opening the store (store structure,
-provider intake, diagnostic artifacts, retention, capacity). Opening the
+checks full `doctor` runs after opening the store (provider intake,
+diagnostic artifacts, retention, capacity and delivery health). Opening the
 store still runs its usual open-time validation, which is cheap when the
 store's validation watermark applies and can include history validation
 when it does not; each rotation also opens the store. How long a stopped
@@ -1925,12 +1982,12 @@ process, for units loaded but deliberately not yet started. It also lists
 units matching declared name patterns that the declaration does not name.
 Every difference is a finding (exit 1); nothing is changed or removed.
 
-Schema v15 is current. `admin upgrade` creates and semantically verifies a
+Schema v16 is current. `admin upgrade` creates and verifies a
 digest-addressed backup before each supported transition and reports
-`already_current` only for an exactly compatible v15 store. Current source
+`already_current` only for an exactly compatible v16 store. Current source
 preserves the v3→v4→v5 chain, the explicit v5→v12 transition, and separately
-backed-up v12→v13, v13→v14 bounded-retention, and v14→v15 declared-holes
-transitions. Each preserves recorded gaps. A profile or protocol source
+backed-up v12→v13, v13→v14 bounded retention, v14→v15 declared holes
+and v15→v16 delivery projection transitions. Each preserves recorded gaps. A profile or protocol source
 change can change `profile_semantic_id` and historical diagnostic validation.
 For incompatible builds, preserve and export the old history with the old
 binary and follow the [archive rollover procedure](ROLLOVER.md).

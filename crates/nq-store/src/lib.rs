@@ -3,8 +3,8 @@
 //! Durable, profile-neutral storage for nq-ng.
 //!
 //! The schema deliberately separates byte-for-byte custody from admitted semantic
-//! evidence. Durable facts are append-only. The two mutable tables are explicitly
-//! rebuildable pointers to the latest finding and status events.
+//! evidence. Durable facts are append-only. Finding, status and delivery projections
+//! can be rebuilt from their source events.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,7 @@ pub use prepared_evidence::PreparedEvidenceSnapshot;
 use prepared_evidence::PreparedSource;
 mod current_evidence;
 pub use current_evidence::PreparedCurrentEvidenceSnapshot;
+mod delivery;
 mod history_scope;
 mod retention;
 mod settlement;
@@ -74,6 +75,8 @@ const SCHEMA_V13_TO_V14_RETENTION: &str = include_str!("schema_v13_to_v14_retent
 // v14-to-v15 declared-holes migration. Normal store opens never use it.
 const SCHEMA_V14: &str = include_str!("schema_v14.sql");
 const SCHEMA_V14_TO_V15_HOLES: &str = include_str!("schema_v14_to_v15_holes.sql");
+// Preserve the exact predecessor bytes for explicit delivery upgrades.
+const SCHEMA_V15: &str = include_str!("schema_v15.sql");
 const SCHEMA_V12: &str = include_str!("schema_v12.sql");
 const SCHEMA_V3: &str = include_str!("schema_v3.sql");
 const SCHEMA_V4: &str = include_str!("schema_v4.sql");
@@ -166,6 +169,18 @@ const SCHEMA_METADATA_V15: &str = r"CREATE TABLE schema_metadata (
     initialized_at TEXT NOT NULL
 ) STRICT;";
 
+const SCHEMA_METADATA_V16: &str = r"CREATE TABLE schema_metadata (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    product TEXT NOT NULL CHECK (product = 'nq-ng'),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 16),
+    -- Digest of the exact schema.sql artifact compiled into the writing binary.
+    -- Rejects stale provisional-candidate databases at startup; it is NOT a
+    -- tamper attestation of the live SQLite schema (which the structural
+    -- fingerprint checks separately).
+    schema_artifact_digest TEXT NOT NULL CHECK (length(schema_artifact_digest) = 71 AND substr(schema_artifact_digest, 1, 7) = 'sha256:'),
+    initialized_at TEXT NOT NULL
+) STRICT;";
+
 /// Exact schema-artifact digest of the qualified v0.1.0 store. It is retained
 /// only to validate an explicit v3-to-v4 upgrade source; normal opening never
 /// interprets v3 bytes as current storage.
@@ -191,6 +206,10 @@ pub const SCHEMA_V13_ARTIFACT_DIGEST: &str =
 /// as the direct predecessor of the declared-holes migration.
 pub const SCHEMA_V14_ARTIFACT_DIGEST: &str =
     "sha256:fc09a12bbfbacaa6522c46524a7e96be8bade5801484c89150a9a4f1557802b5";
+
+/// Exact predecessor of the transactional delivery projection.
+pub const SCHEMA_V15_ARTIFACT_DIGEST: &str =
+    "sha256:986808ccb49da74278093f4b48305a17f3173a0f39fa4e9b0b000f5d19a552cc";
 
 pub const SCHEMA_V12_ARTIFACT_DIGEST: &str =
     "sha256:3a24b66098fb645a0facdb9bb8cae56ba52c5e2930b7c3e33d8dcfa253736064";
@@ -272,7 +291,7 @@ static EXPECTED_SCHEMA_V12_FINGERPRINT: LazyLock<Result<String, String>> = LazyL
 });
 
 /// The only schema version understood by this crate.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Hard ceiling for one page returned through the public read model helpers.
 pub const MAX_PUBLIC_QUERY_ROWS: u32 = 1_000;
@@ -2049,6 +2068,7 @@ enum StoreSchemaMode {
     LegacyUpgradeV12,
     LegacyUpgradeV13,
     LegacyUpgradeV14,
+    LegacyUpgradeV15,
 }
 
 impl Store {
@@ -2826,7 +2846,11 @@ impl Store {
     /// Verify SQLite integrity, foreign keys, application identity, schema
     /// shape, and every history row (full validation; ignores any watermark).
     pub fn validate(&self) -> Result<(), StoreError> {
-        self.validate_scoped(Scope::FULL)
+        self.validate_scoped(Scope::FULL)?;
+        if self.schema_mode == StoreSchemaMode::Current {
+            delivery::verify(&self.connection)?;
+        }
+        Ok(())
     }
 
     /// How history was validated when this handle opened.
@@ -3155,7 +3179,10 @@ impl Store {
             return validate_v13_upgrade_source_connection(&self.connection);
         }
         if self.schema_mode == StoreSchemaMode::LegacyUpgradeV14 {
-            return validate_v14_upgrade_source_connection(&self.connection);
+            return validate_retention_source_connection(&self.connection, 14);
+        }
+        if self.schema_mode == StoreSchemaMode::LegacyUpgradeV15 {
+            return validate_retention_source_connection(&self.connection, 15);
         }
         if self.schema_mode == StoreSchemaMode::LegacyUpgradeV12 {
             return validate_v12_upgrade_source_connection(&self.connection);
@@ -5785,7 +5812,7 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Rebuild the two mutable current-state pointers from immutable event history.
+    /// Rebuild the mutable current-state projections from immutable event history.
     pub fn rebuild_current_projections(&mut self) -> Result<(), StoreError> {
         let transaction = self.immediate_transaction()?;
         transaction.execute("DELETE FROM finding_current", [])?;
@@ -5815,6 +5842,18 @@ impl Store {
              )",
             [],
         )?;
+        transaction.execute_batch(
+            "DELETE FROM notification_bound_legacy;
+             INSERT INTO notification_bound_legacy
+             SELECT o.notification_id FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM notification_delivery_intents i WHERE i.notification_id=o.notification_id);
+             REPLACE INTO notification_history_counts SELECT 1,
+                (SELECT count(*) FROM notification_outbox),
+                (SELECT count(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL),
+                (SELECT count(*) FROM notification_delivery_intents),
+                (SELECT count(*) FROM notification_delivery_events);"
+        )?;
+        delivery::rebuild(&transaction)?;
         transaction.commit()?;
         validate_projection_invariants(&self.connection, Scope::FULL)
     }
@@ -6425,8 +6464,8 @@ pub struct NotificationRouteDeliverySummary {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settlements: BTreeMap<NotificationDisposition, u64>,
     pub newest_accepted_at: Option<String>,
-    /// Every overdue intent and unsettled unknown, plus for each intent
-    /// whose newest terminal outcome is a failure, that failure, oldest
+    /// Every overdue intent, stale claim and unsettled unknown, plus the
+    /// newest live definite failure per canonical intent, oldest
     /// first. A refusal counts, except the deliberate network-disabled
     /// refusal and the saved-check input refusals.
     pub unresolved: Vec<NotificationDeliveryFailure>,
@@ -7700,16 +7739,31 @@ impl Store {
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
     ) -> Result<BackupArtifact, StoreError> {
-        validate_v14_upgrade_source(source.as_ref())?;
+        Self::backup_retention_source(source.as_ref(), destination.as_ref(), 14)
+    }
+
+    /// Verify the pinned schema-v15 source and its SQLite online backup.
+    pub fn backup_v15_verified(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<BackupArtifact, StoreError> {
+        Self::backup_retention_source(source.as_ref(), destination.as_ref(), 15)
+    }
+
+    fn backup_retention_source(
+        source: &Path,
+        destination: &Path,
+        version: u32,
+    ) -> Result<BackupArtifact, StoreError> {
+        validate_retention_source(source, version)?;
         let source_connection = Connection::open_with_flags(
-            source.as_ref(),
+            source,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let source_logical_digest = v14_logical_state_digest(&source_connection)?;
+        let source_logical_digest = retention_source_digest(&source_connection)?;
         drop(source_connection);
-        let destination = destination.as_ref();
         let (_source_guard, _destination_guard, destination_envelope) =
-            capacity::admit_backup_destination(source.as_ref(), destination)?;
+            capacity::admit_backup_destination(source, destination)?;
         if destination.exists() {
             return Err(StoreError::Invariant(format!(
                 "backup destination already exists: {}",
@@ -7722,7 +7776,7 @@ impl Store {
             .open(destination)?;
         let result = (|| {
             let source_connection = Connection::open_with_flags(
-                source.as_ref(),
+                source,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             let mut target =
@@ -7734,14 +7788,14 @@ impl Store {
                 None,
             )?;
             drop(target);
-            validate_v14_upgrade_source(destination)?;
+            validate_retention_source(destination, version)?;
             let copied = Connection::open_with_flags(
                 destination,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            if v14_logical_state_digest(&copied)? != source_logical_digest {
+            if retention_source_digest(&copied)? != source_logical_digest {
                 return Err(StoreError::Integrity(
-                    "v14 backup logical state differs from its source".into(),
+                    "retention backup logical state differs from its source".into(),
                 ));
             }
             drop(copied);
@@ -7765,27 +7819,42 @@ impl Store {
         path: impl AsRef<Path>,
         receipt: &UpgradeReceiptInput,
     ) -> Result<Self, StoreError> {
-        if receipt.from_schema_version != 14 || receipt.to_schema_version != 15 {
+        Self::upgrade_retention_source(path.as_ref(), receipt, 14)
+    }
+
+    /// Build the delivery projection under the existing capacity envelope.
+    pub fn upgrade_v15_to_v16(
+        path: impl AsRef<Path>,
+        receipt: &UpgradeReceiptInput,
+    ) -> Result<Self, StoreError> {
+        Self::upgrade_retention_source(path.as_ref(), receipt, 15)
+    }
+
+    fn upgrade_retention_source(
+        path: &Path,
+        receipt: &UpgradeReceiptInput,
+        version: u32,
+    ) -> Result<Self, StoreError> {
+        if receipt.from_schema_version != version || receipt.to_schema_version != version + 1 {
             return Err(StoreError::Invariant(
-                "v14-to-v15 receipt has wrong schema endpoints".into(),
+                "retention schema receipt has wrong schema endpoints".into(),
             ));
         }
         validate_digest("backup_digest", &receipt.backup_digest)?;
-        let path = path.as_ref();
         let (_capacity_guard, envelope) = capacity::admit_persisted_maintenance(path)?;
         let backup = Path::new(&receipt.backup_location);
         if !backup.is_file() || sha256_file(backup)? != receipt.backup_digest {
             return Err(StoreError::Invariant(
-                "v14-to-v15 migration requires its exact verified backup".into(),
+                "retention schema migration requires its exact verified backup".into(),
             ));
         }
         if std::fs::canonicalize(path)? == std::fs::canonicalize(backup)? {
             return Err(StoreError::Invariant(
-                "v14-to-v15 backup must differ from source database".into(),
+                "retention schema backup must differ from source database".into(),
             ));
         }
-        validate_v14_upgrade_source(path)?;
-        validate_v14_upgrade_source(backup)?;
+        validate_retention_source(path, version)?;
+        validate_retention_source(backup, version)?;
         let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -7793,20 +7862,20 @@ impl Store {
         capacity::configure(&connection, &envelope)?;
         configure_connection(&connection, false)?;
         capacity::checkpoint_before_write(&connection, path, &envelope)?;
-        validate_v14_upgrade_source_connection(&connection)?;
+        validate_retention_source_connection(&connection, version)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if sha256_file(backup)? != receipt.backup_digest {
             return Err(StoreError::Invariant(
-                "v14-to-v15 migration backup changed after preflight validation".into(),
+                "retention schema migration backup changed after preflight validation".into(),
             ));
         }
         let locked_backup = Connection::open_with_flags(
             backup,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        if v14_logical_state_digest(&transaction)? != v14_logical_state_digest(&locked_backup)? {
+        if retention_source_digest(&transaction)? != retention_source_digest(&locked_backup)? {
             return Err(StoreError::Invariant(
-                "v14-to-v15 migration locked source differs from its verified backup".into(),
+                "retention schema migration locked source differs from its verified backup".into(),
             ));
         }
         drop(locked_backup);
@@ -7815,12 +7884,24 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        transaction.execute_batch("DROP TRIGGER immutable_schema_metadata_update; DROP TRIGGER immutable_schema_metadata_delete; ALTER TABLE schema_metadata RENAME TO schema_metadata_v14;")?;
-        transaction.execute_batch(SCHEMA_METADATA_V15)?;
-        transaction.execute("INSERT INTO schema_metadata (singleton, product, schema_version, schema_artifact_digest, initialized_at) SELECT singleton, product, 15, ?1, initialized_at FROM schema_metadata_v14", [schema_artifact_digest()])?;
-        transaction.execute("DROP TABLE schema_metadata_v14", [])?;
+        transaction.execute_batch("DROP TRIGGER immutable_schema_metadata_update; DROP TRIGGER immutable_schema_metadata_delete; ALTER TABLE schema_metadata RENAME TO prior_metadata;")?;
+        let (digest, mode) = if version == 14 {
+            transaction.execute_batch(SCHEMA_METADATA_V15)?;
+            transaction.execute_batch(SCHEMA_V14_TO_V15_HOLES)?;
+            (
+                SCHEMA_V15_ARTIFACT_DIGEST.to_owned(),
+                StoreSchemaMode::LegacyUpgradeV15,
+            )
+        } else {
+            transaction.execute_batch(SCHEMA_METADATA_V16)?;
+            transaction.execute_batch(include_str!("schema_v15_to_v16_delivery.sql"))?;
+            settlement::for_notification_settlements(&transaction, Scope::FULL, |_, _| {})?;
+            delivery::rebuild(&transaction)?;
+            (schema_artifact_digest(), StoreSchemaMode::Current)
+        };
+        transaction.execute("INSERT INTO schema_metadata (singleton, product, schema_version, schema_artifact_digest, initialized_at) SELECT singleton, product, ?1, ?2, initialized_at FROM prior_metadata", params![version+1, digest])?;
+        transaction.execute("DROP TABLE prior_metadata", [])?;
         transaction.execute_batch(SCHEMA_METADATA_V5_TRIGGERS)?;
-        transaction.execute_batch(SCHEMA_V14_TO_V15_HOLES)?;
         let unchanged: Vec<u8> = transaction.query_row(
             "SELECT capacity_json FROM retention_state WHERE singleton=1",
             [],
@@ -7828,22 +7909,22 @@ impl Store {
         )?;
         if unchanged != persisted_envelope {
             return Err(StoreError::Integrity(
-                "v14-to-v15 migration changed the persisted operating envelope".into(),
+                "retention schema migration changed the persisted operating envelope".into(),
             ));
         }
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.pragma_update(None, "user_version", version + 1)?;
         insert_upgrade_receipt(&transaction, receipt)?;
         transaction.commit()?;
         let store = Self {
             connection,
             path: Some(path.to_path_buf()),
-            schema_mode: StoreSchemaMode::Current,
+            schema_mode: mode,
             predecessor_index: std::cell::OnceCell::new(),
             validation: ValidationState::default(),
             prepared_handle: std::sync::Arc::new(()),
             capacity: Some(envelope),
         };
-        store.validate()?;
+        store.validate_scoped(Scope::FULL)?;
         configure_connection(&store.connection, true)?;
         Ok(store)
     }
@@ -8884,6 +8965,11 @@ impl Store {
         }
         transaction.execute("INSERT INTO notification_outbox (notification_id, idempotency_key, finding_event_id, destination_kind, payload_json, available_at, max_attempts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![notification.notification_id, notification.idempotency_key, notification.finding_event_id, notification.destination_kind, notification.payload.as_bytes(), notification.available_at, notification.max_attempts, notification.created_at])?;
         transaction.execute("INSERT INTO notification_delivery_intents (notification_id, intent_schema, stable_event_id, attention_kind, attention_receipt_digest, attention_policy_id, attention_policy_digest, transition_id, route_reference, destination_identity, content_digest, intent_json, created_at) VALUES (?1, 'nq.notification_delivery_intent.v1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", params![intent.notification_id, intent.stable_event_id, intent.attention_kind, intent.attention_receipt_digest, intent.attention_policy_id, intent.attention_policy_digest, intent.transition_id, intent.route_reference, intent.destination_identity, intent.content_digest, intent.intent.as_bytes(), intent.created_at])?;
+        delivery::pending(
+            &transaction,
+            &intent.notification_id,
+            &intent.route_reference,
+        )?;
         transaction.commit()?;
         Ok(NotificationDeliveryRetention::Inserted)
     }
@@ -8905,6 +8991,7 @@ impl Store {
             ));
         }
         transaction.execute("INSERT INTO notification_delivery_events (notification_id, event_number, occurred_at, outcome, detail_json) VALUES (?1, ?2, ?3, ?4, ?5)", params![event.notification_id, event.event_number, event.occurred_at, event.outcome, event.detail.as_bytes()])?;
+        delivery::appended(&transaction, &event.notification_id, event.event_number)?;
         transaction.commit()?;
         Ok(())
     }
@@ -8970,11 +9057,7 @@ impl Store {
             .transpose()
     }
 
-    /// Summarize retained delivery custody per route at read time. It reads
-    /// the existing status view and every terminal event (no index; the cost
-    /// grows with retained deliveries) and records nothing. A claim without an
-    /// outcome made before `stale_before` is reported as an `unknown` failure
-    /// with reason `claim_stale`; a later one is in flight.
+    /// Read route totals and live delivery records, aging claims at read time.
     pub fn notification_delivery_summary(
         &self,
         stale_before: chrono::DateTime<chrono::Utc>,
@@ -8987,166 +9070,23 @@ impl Store {
     /// # Errors
     ///
     /// Returns a store error for invalid retained custody or a failed read.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Counts, matching retries and stale-claim folding share one read"
-    )]
     pub fn notification_delivery_summary_at(
         &self,
         now: chrono::DateTime<chrono::Utc>,
         unclaimed_before: chrono::DateTime<chrono::Utc>,
         stale_before: chrono::DateTime<chrono::Utc>,
     ) -> Result<NotificationDeliverySummary, StoreError> {
-        let mut summary = NotificationDeliverySummary::default();
-        // Older supported stores, read before migration, have no delivery custody.
-        let has_custody: bool = self.connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'public_notification_delivery_status_v1')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_custody {
-            return Ok(summary);
+        // Status normally supplies its own snapshot. Direct callers need
+        // the same atomic view of the counters and live rows.
+        let _snapshot = self
+            .connection
+            .is_autocommit()
+            .then(|| self.connection.unchecked_transaction())
+            .transpose()?;
+        if pragma_i64(&self.connection, "user_version")? < 12 {
+            return Ok(NotificationDeliverySummary::default());
         }
-        settlement::for_notification_settlements(
-            &self.connection,
-            Scope::FULL,
-            |route, disposition| {
-                *summary
-                    .routes
-                    .entry(route)
-                    .or_default()
-                    .settlements
-                    .entry(disposition)
-                    .or_default() += 1;
-            },
-        )?;
-        let mut statement = self.connection.prepare(
-            "SELECT route_reference, event_count, delivery_state, COUNT(*) FROM public_notification_delivery_status_v1 GROUP BY route_reference, event_count, delivery_state",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, u64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (route, event_count, state, count) = row?;
-            let route = summary.routes.entry(route).or_default();
-            let slot = match (state.as_str(), event_count) {
-                ("pending", 0) => &mut route.pending,
-                ("pending", _) => &mut route.claimed_without_outcome,
-                ("refused", _) => &mut route.refused,
-                ("failed", _) => &mut route.failed,
-                ("unknown", _) => &mut route.unknown,
-                ("accepted", _) => &mut route.accepted,
-                (other, _) => {
-                    return Err(StoreError::Invariant(format!(
-                        "unsupported notification delivery state {other}"
-                    )));
-                }
-            };
-            *slot += count;
-        }
-        // Monitor notice retries and PagerDuty resubmissions replace only
-        // stable_event_id. Keep the rest of the canonical intent, including
-        // transition, class, v2 action/condition and local directory binding.
-        // Fold in ledger order, independent of changes to the wall clock.
-        let mut statement = self.connection.prepare(
-            "WITH submitted_intents AS ( \
-                SELECT *, CASE WHEN json_extract(CAST(intent_json AS TEXT), '$.schema') = 'nq.local-inbox-delivery-intent/v1' \
-                  THEN json_extract(CAST(intent_json AS TEXT), '$.intent') ELSE CAST(intent_json AS TEXT) END AS submitted \
-                FROM notification_delivery_intents) \
-             SELECT i.route_reference, i.notification_id, COALESCE(e.outcome, 'pending'), COALESCE(e.occurred_at, i.created_at), COALESCE(e.detail_json, CAST('{}' AS BLOB)), \
-                CASE WHEN json_extract(i.submitted, '$.schema') = 'nq.notification_delivery_intent.v2' \
-                  THEN json_extract(i.submitted, '$.condition.site') || ':' || json_extract(i.submitted, '$.condition.component') || ':' || json_extract(i.submitted, '$.condition.rule') || COALESCE(':' || json_extract(i.submitted, '$.condition.target_class'), '') END, \
-                json_remove(CAST(i.intent_json AS TEXT), '$.stable_event_id', '$.intent.stable_event_id') \
-             FROM submitted_intents AS i LEFT JOIN notification_delivery_events AS e ON i.notification_id = e.notification_id \
-             WHERE COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.schema'), '') <> 'nq.notification_settlement.v1' \
-               AND NOT EXISTS (SELECT 1 FROM status_events s WHERE s.status_event_id = 'nq.notification_disposition.v1:' || i.notification_id) \
-               AND (e.outcome IS NULL OR e.outcome IN ('failed', 'unknown', 'accepted') \
-                OR (e.outcome = 'refused' AND COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.reason'), '') NOT IN ('network_dispatch_not_explicitly_enabled', 'saved_check_attention_event_not_current', 'saved_check_attention_event_time_invalid')) \
-                OR (e.outcome = 'claimed' AND NOT EXISTS (SELECT 1 FROM notification_delivery_events AS t WHERE t.notification_id = e.notification_id AND t.event_number > e.event_number))) \
-             ORDER BY e.rowid",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                NotificationDeliveryFailure {
-                    notification_id: row.get(1)?,
-                    outcome: row.get(2)?,
-                    occurred_at: row.get(3)?,
-                    detail_json: row.get(4)?,
-                    condition: row.get(5)?,
-                },
-                sha256_digest(row.get::<_, String>(6)?.as_bytes()),
-            ))
-        })?;
-        let mut failures = BTreeMap::new();
-        for row in rows {
-            let (route, mut event, intent) = row?;
-            if matches!(event.outcome.as_str(), "pending" | "claimed") {
-                let pending = event.outcome == "pending";
-                let cutoff = if pending {
-                    unclaimed_before
-                } else {
-                    stale_before
-                };
-                if chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
-                    .is_ok_and(|at| at >= cutoff && at <= now)
-                {
-                    continue;
-                }
-                let counts = summary.routes.entry(route).or_default();
-                if pending {
-                    counts.unclaimed_overdue += 1;
-                    event.detail_json = br#"{"reason":"intent_unclaimed"}"#.to_vec();
-                } else {
-                    counts.claimed_without_outcome =
-                        counts.claimed_without_outcome.saturating_sub(1);
-                    counts.unknown += 1;
-                    event.outcome = "unknown".into();
-                    event.detail_json = br#"{"reason":"claim_stale"}"#.to_vec();
-                }
-                counts.unresolved.push(event);
-                continue;
-            }
-            // Acceptance of another attempt cannot settle an uncertain dispatch.
-            if event.outcome == "unknown" {
-                summary
-                    .routes
-                    .entry(route)
-                    .or_default()
-                    .unresolved
-                    .push(event);
-                continue;
-            }
-            if event.outcome == "accepted" {
-                summary
-                    .routes
-                    .entry(route.clone())
-                    .or_default()
-                    .newest_accepted_at = Some(event.occurred_at);
-                failures.remove(&(route, intent));
-            } else {
-                failures.insert((route, intent), event);
-            }
-        }
-        for ((route, _), event) in failures {
-            summary
-                .routes
-                .entry(route)
-                .or_default()
-                .unresolved
-                .push(event);
-        }
-        for counts in summary.routes.values_mut() {
-            counts
-                .unresolved
-                .sort_by(|left, right| left.occurred_at.cmp(&right.occurred_at));
-        }
-        Ok(summary)
+        delivery::summary(&self.connection, now, unclaimed_before, stale_before)
     }
 
     /// Name the newest record created after `notification_id` on the same
@@ -9773,25 +9713,35 @@ fn validate_v5_public_upgrade_source(path: &Path) -> Result<(), StoreError> {
     validate_v5_public_upgrade_source_connection(&connection)
 }
 
-fn validate_v14_upgrade_source(path: &Path) -> Result<(), StoreError> {
+fn validate_retention_source(path: &Path, version: u32) -> Result<(), StoreError> {
     capacity::bootstrap_preflight(path)?;
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    validate_v14_upgrade_source_connection(&connection)
+    validate_retention_source_connection(&connection, version)
 }
 
-/// Validate the exact schema-v14 predecessor structurally before the
-/// declared-holes migration. The complete current validation runs on the
-/// migrated store before it is returned.
-fn validate_v14_upgrade_source_connection(connection: &Connection) -> Result<(), StoreError> {
-    if pragma_i64(connection, "user_version")? != 14
+/// Pin the exact predecessor, including any supported v15 extensions.
+fn validate_retention_source_connection(
+    connection: &Connection,
+    version: u32,
+) -> Result<(), StoreError> {
+    let (schema, expected_digest) = match version {
+        14 => (SCHEMA_V14, SCHEMA_V14_ARTIFACT_DIGEST),
+        15 => (SCHEMA_V15, SCHEMA_V15_ARTIFACT_DIGEST),
+        _ => {
+            return Err(StoreError::Invariant(
+                "unsupported retention upgrade".into(),
+            ));
+        }
+    };
+    if pragma_i64(connection, "user_version")? != i64::from(version)
         || pragma_i64(connection, "application_id")? != APPLICATION_ID
     {
         return Err(StoreError::SchemaVersionMismatch {
             found: pragma_i64(connection, "user_version")?,
-            supported: 14,
+            supported: i64::from(version),
         });
     }
     let digest: String = connection.query_row(
@@ -9799,14 +9749,14 @@ fn validate_v14_upgrade_source_connection(connection: &Connection) -> Result<(),
         [],
         |row| row.get(0),
     )?;
-    if digest != SCHEMA_V14_ARTIFACT_DIGEST {
+    if digest != expected_digest {
         return Err(StoreError::Invariant(
-            "v14-to-v15 source is not the pinned schema-v14 artifact".into(),
+            "upgrade source is not the pinned retention schema".into(),
         ));
     }
-    if sha256_digest(SCHEMA_V14.as_bytes()) != SCHEMA_V14_ARTIFACT_DIGEST {
+    if sha256_digest(schema.as_bytes()) != expected_digest {
         return Err(StoreError::Integrity(
-            "compiled pinned schema-v14 artifact digest disagrees with its declared provenance"
+            "compiled pinned retention schema artifact digest disagrees with its declared provenance"
                 .into(),
         ));
     }
@@ -9824,12 +9774,18 @@ fn validate_v14_upgrade_source_connection(connection: &Connection) -> Result<(),
         )));
     }
     let expected_schema = Connection::open_in_memory()?;
-    expected_schema.execute_batch(SCHEMA_V14)?;
+    expected_schema.execute_batch(schema)?;
+    if version == 15 && replay_index::has_schema(connection)? {
+        expected_schema.execute_batch(replay_index::ACTIVATION_SCHEMA)?;
+    }
+    if version == 15 && inadmissible::has_schema(connection)? {
+        expected_schema.execute_batch(inadmissible::SCHEMA)?;
+    }
     let expected = schema_fingerprint(&expected_schema)?;
     let actual = schema_fingerprint(connection)?;
     if actual != expected {
         return Err(StoreError::Integrity(format!(
-            "schema-v14 definition fingerprint {actual} differs from pinned {expected}"
+            "retention schema definition fingerprint {actual} differs from pinned {expected}"
         )));
     }
     let delete_enabled: i64 = connection.query_row(
@@ -9839,7 +9795,7 @@ fn validate_v14_upgrade_source_connection(connection: &Connection) -> Result<(),
     )?;
     if delete_enabled != 0 {
         return Err(StoreError::Integrity(
-            "schema-v14 source has an unfinished deletion transaction".into(),
+            "retention schema source has an unfinished deletion transaction".into(),
         ));
     }
     Ok(())
@@ -11625,8 +11581,10 @@ fn v13_logical_state_digest(connection: &Connection) -> Result<String, StoreErro
     logical_state_digest(connection, b"nq.schema_v13.logical_state.v1\0")
 }
 
-fn v14_logical_state_digest(connection: &Connection) -> Result<String, StoreError> {
-    logical_state_digest(connection, b"nq.schema_v14.logical_state.v1\0")
+// SQLite online backup preserves rowids, including the append order used
+// for retry resolution. Stream in that order even for large Ops tables.
+fn retention_source_digest(connection: &Connection) -> Result<String, StoreError> {
+    hash_logical_state(connection, b"nq.retention_source.v1\0", true)
 }
 
 fn v12_logical_state_digest(connection: &Connection) -> Result<String, StoreError> {
@@ -11634,6 +11592,14 @@ fn v12_logical_state_digest(connection: &Connection) -> Result<String, StoreErro
 }
 
 fn logical_state_digest(connection: &Connection, domain: &[u8]) -> Result<String, StoreError> {
+    hash_logical_state(connection, domain, false)
+}
+
+fn hash_logical_state(
+    connection: &Connection,
+    domain: &[u8],
+    ordered: bool,
+) -> Result<String, StoreError> {
     let mut names =
         connection.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
     let table_names = names
@@ -11648,7 +11614,12 @@ fn logical_state_digest(connection: &Connection, domain: &[u8]) -> Result<String
     for table_name in table_names {
         append_digest_field(&mut state, table_name.as_bytes())?;
         let quoted = table_name.replace('"', "\"\"");
-        let mut statement = connection.prepare(&format!("SELECT * FROM \"{quoted}\""))?;
+        let sql = if ordered {
+            format!("SELECT rowid, * FROM \"{quoted}\" ORDER BY rowid")
+        } else {
+            format!("SELECT * FROM \"{quoted}\"")
+        };
+        let mut statement = connection.prepare(&sql)?;
         let column_count = statement.column_count();
         state.update(
             u64::try_from(column_count)
@@ -11657,6 +11628,7 @@ fn logical_state_digest(connection: &Connection, domain: &[u8]) -> Result<String
         );
         let mut rows = statement.query([])?;
         let mut row_digests = Vec::new();
+        let mut row_count = 0u64;
         while let Some(row) = rows.next()? {
             let mut row_hasher = Sha256::new();
             row_hasher.update(b"nq.schema_v3.logical_row.v1\0");
@@ -11682,14 +11654,15 @@ fn logical_state_digest(connection: &Connection, domain: &[u8]) -> Result<String
                     }
                 }
             }
-            row_digests.push(row_hasher.finalize());
+            row_count += 1;
+            if ordered {
+                state.update(row_hasher.finalize());
+            } else {
+                row_digests.push(row_hasher.finalize());
+            }
         }
         row_digests.sort_unstable();
-        state.update(
-            u64::try_from(row_digests.len())
-                .map_err(|_| StoreError::Invariant("v3 table has too many rows".into()))?
-                .to_be_bytes(),
-        );
+        state.update(row_count.to_be_bytes());
         for row_digest in row_digests {
             state.update(row_digest);
         }
@@ -24439,7 +24412,7 @@ mod tests {
     /// v13-to-v14 path, under the persisted envelope unchanged, through its
     /// own verified backup; the v14 source never opens as current storage.
     #[test]
-    fn v13_to_v14_store_upgrades_to_v15_with_unchanged_envelope() {
+    fn v13_to_v14_store_upgrades_to_v16_with_unchanged_envelope() {
         let directory = tempdir().expect("temporary directory");
         let source = directory.path().join("source.db");
         write_exact_v12_from_v5(&source, &directory.path().join("backup-v5.db"));
@@ -24480,7 +24453,60 @@ mod tests {
             &exact_upgrade_receipt(&v14, 14, 15, "schema_v14_to_v15_declared_holes"),
         )
         .expect("v14 upgrades to v15");
-        current.validate().expect("current v15 validates");
+        current.validate().expect("legacy v15 validates");
+        drop(current);
+        assert!(matches!(
+            Store::open(&source),
+            Err(StoreError::SchemaVersionMismatch { found: 15, .. })
+        ));
+        // A v15 store can contain a large accepted history alongside a
+        // matching unknown and two more recent definite failures.
+        let legacy = Connection::open(&source).unwrap();
+        legacy.execute_batch("
+            WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10003)
+            INSERT INTO notification_outbox SELECT 'n'||x,'key'||x,NULL,'fixture',CAST('{}' AS BLOB),
+                '2026-07-01T00:00:00Z',1,'2026-07-01T00:00:00Z' FROM n;
+            INSERT INTO notification_delivery_intents
+            SELECT notification_id,'nq.notification_delivery_intent.v1',notification_id,'operator_assertion',
+              NULL,'policy','sha256:'||hex(zeroblob(32)),'transition','route','destination',
+              'sha256:'||hex(zeroblob(32)),CAST(json_object('stable_event_id',notification_id) AS BLOB),created_at
+            FROM notification_outbox ORDER BY rowid;
+            INSERT INTO notification_delivery_events
+            SELECT notification_id,1,created_at,'claimed',CAST('{}' AS BLOB) FROM notification_delivery_intents;
+            INSERT INTO notification_delivery_events
+            SELECT notification_id,2,created_at,CASE WHEN rowid=1 THEN 'unknown'
+                WHEN rowid>10001 THEN 'failed' ELSE 'accepted' END,CAST('{}' AS BLOB)
+            FROM notification_delivery_intents ORDER BY rowid;
+        ").unwrap();
+        drop(legacy);
+        let v15 =
+            Store::backup_v15_verified(&source, directory.path().join("backup-v15.db")).unwrap();
+        let mut receipt =
+            exact_upgrade_receipt(&v15, 15, 16, "schema_v15_to_v16_delivery_projection");
+        // Force a receipt conflict after the backfill. Nothing may publish.
+        receipt.receipt_id = "upgrade-v14-v15".into();
+        let error = Store::upgrade_v15_to_v16(&source, &receipt).err().unwrap();
+        assert!(error.to_string().contains("UNIQUE"), "{error}");
+        validate_retention_source(&source, 15).unwrap();
+        receipt.receipt_id = "upgrade-v15-v16".into();
+        let start = std::time::Instant::now();
+        let current = Store::upgrade_v15_to_v16(&source, &receipt).unwrap();
+        eprintln!(
+            "v15 upgrade after backup: 10003 deliveries in {:?}",
+            start.elapsed()
+        );
+        let summary = current
+            .notification_delivery_summary(chrono::Utc::now())
+            .unwrap();
+        let counts = &summary.routes["route"];
+        assert_eq!(
+            (counts.accepted, counts.unknown, counts.failed),
+            (10000, 1, 2)
+        );
+        assert_eq!(counts.unresolved.len(), 2);
+        for id in ["n1", "n10003"] {
+            assert!(counts.unresolved.iter().any(|e| e.notification_id == id));
+        }
         drop(current);
         assert_eq!(Store::database_schema_version(&source).unwrap(), SCHEMA_VERSION);
         assert_eq!(Store::database_schema_version(&v14.path).unwrap(), 14);
@@ -24491,7 +24517,7 @@ mod tests {
             .unwrap();
         assert_eq!(after, envelope, "persisted envelope unchanged");
         let mut reopened = Store::open(&source).expect("current store opens");
-        reopened.validate().expect("reopened v15 validates");
+        reopened.validate().expect("reopened v16 validates");
         assert_eq!(reopened.retention_generation().unwrap(), 0);
         reopened
             .append_genesis(&GenesisInput {
@@ -24591,6 +24617,153 @@ mod tests {
         assert!(
             matches!(Store::upgrade_v5_to_v12(&source, &receipt), Err(StoreError::Invariant(message)) if message.contains("logical state differs"))
         );
+    }
+
+    fn delivery(store: &mut Store, id: &str, outcome: &str) {
+        let notification = NotificationInput {
+            notification_id: id.into(),
+            idempotency_key: id.into(),
+            finding_event_id: None,
+            destination_kind: "fixture".into(),
+            payload: document(json!({"body":"bounded"})),
+            available_at: TIME.into(),
+            max_attempts: 1,
+            created_at: TIME.into(),
+        };
+        let intent = NotificationDeliveryIntentInput {
+            notification_id: id.into(),
+            stable_event_id: id.into(),
+            attention_kind: "operator_assertion".into(),
+            attention_receipt_digest: None,
+            attention_policy_id: "policy-a".into(),
+            attention_policy_digest: digest("policy-a"),
+            transition_id: "transition-a".into(),
+            route_reference: "route-a".into(),
+            destination_identity: "destination-a".into(),
+            content_digest: digest("content-a"),
+            intent: document(json!({"stable_event_id":id,"message":"bounded"})),
+            created_at: TIME.into(),
+        };
+        store
+            .retain_notification_delivery(&notification, &intent)
+            .unwrap();
+        for (event_number, state) in [(1, "claimed"), (2, outcome)] {
+            store
+                .append_notification_delivery_event(&NotificationDeliveryEventInput {
+                    notification_id: id.into(),
+                    event_number,
+                    occurred_at: TIME.into(),
+                    outcome: state.into(),
+                    detail: document(json!({})),
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn notification_projection_checks_history_and_rebuilds_after_settlement() {
+        let mut store = Store::initialize_in_memory().unwrap();
+        for (id, outcome) in [
+            ("uncertain", "unknown"),
+            ("superseded", "failed"),
+            ("retry", "accepted"),
+            ("older", "failed"),
+            ("newer", "failed"),
+            ("another", "unknown"),
+        ] {
+            delivery(&mut store, id, outcome);
+        }
+        let mut request = SettlementRequest {
+            targets: SettlementTargets::Notifications {
+                notification_ids: vec!["newer".into(), "another".into()],
+                disposition: NotificationDisposition::Superseded,
+            },
+            occurred_at: TIME.into(),
+            provenance: SettlementProvenance {
+                actor: "fixture".into(),
+                reason: "reconciled".into(),
+                evidence_reference: "fixture://operator".into(),
+                evidence_digest: None,
+            },
+            dry_run: true,
+        };
+        let check = |store: &Store| {
+            let summary = store
+                .notification_delivery_summary(chrono::Utc::now())
+                .unwrap();
+            let counts = &summary.routes["route-a"];
+            assert_eq!((counts.failed, counts.accepted, counts.unknown), (3, 1, 2));
+            assert_eq!(counts.unresolved.len(), 2);
+            for id in ["uncertain", "older"] {
+                assert!(
+                    counts
+                        .unresolved
+                        .iter()
+                        .any(|row| row.notification_id == id)
+                );
+            }
+            assert_eq!(counts.settlements[&NotificationDisposition::Superseded], 2);
+        };
+        store
+            .settle_custody::<StoreError>(&request, |_| Ok(()))
+            .unwrap();
+        let before = store
+            .notification_delivery_summary(chrono::Utc::now())
+            .unwrap();
+        assert_eq!(before.routes["route-a"].unresolved.len(), 3);
+        request.dry_run = false;
+        store
+            .settle_custody::<StoreError>(&request, |_| Ok(()))
+            .unwrap();
+        check(&store);
+        store
+            .connection
+            .execute(
+                "DELETE FROM notification_delivery_open WHERE notification_id='uncertain'",
+                [],
+            )
+            .unwrap();
+        assert!(store.validate().is_err());
+        store.rebuild_current_projections().unwrap();
+        store.validate().unwrap();
+        check(&store);
+    }
+
+    #[test]
+    fn notification_status_work_is_flat_as_accepted_history_grows() {
+        let mut store = Store::initialize_in_memory().unwrap();
+        delivery(&mut store, "timeout", "unknown");
+        let mut work = Vec::new();
+        for n in 1..=1000 {
+            delivery(&mut store, &format!("success-{n}"), "accepted");
+            if n == 100 || n == 1000 {
+                start_sql_work_count();
+                store.count_sql_work_on_this_handle();
+                let summary = store
+                    .notification_delivery_summary(chrono::Utc::now())
+                    .unwrap();
+                let ticks = stop_sql_work_count().unwrap();
+                let route = &summary.routes["route-a"];
+                assert_eq!(route.accepted, n);
+                assert_eq!(route.unresolved.len(), 1);
+                eprintln!("accepted={n} unresolved=1 SQLite VM steps={ticks}");
+                work.push(ticks);
+            }
+        }
+        assert_eq!(work[0], work[1]);
+        let mut query = store
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", delivery::OPEN))
+            .unwrap();
+        let plan = query
+            .query_map(["route-a"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        eprintln!("{plan}");
+        assert!(plan.contains("SEARCH o USING INDEX notification_open_by_route"));
+        assert!(!plan.contains("SCAN "), "{plan}");
     }
 
     #[test]

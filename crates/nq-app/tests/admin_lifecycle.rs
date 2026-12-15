@@ -1294,8 +1294,8 @@ fn exact_v3_upgrade_accepts_typed_empty_history_and_refuses_semantic_or_schema_d
     let receipts = read_only_upgrade_receipts(&database);
     assert_eq!(
         receipts.len(),
-        6,
-        "v3 to the current schema requires six exact receipts"
+        7,
+        "v3 to the current schema requires seven exact receipts"
     );
     let receipt = &receipts[0];
     assert_eq!(receipt.from_version, 3);
@@ -1385,6 +1385,18 @@ fn exact_v3_upgrade_accepts_typed_empty_history_and_refuses_semantic_or_schema_d
     );
     let holes_verification: Value = serde_json::from_str(&receipt_v14.verification_json).unwrap();
     assert_eq!(holes_verification["persisted_envelope"], "unchanged");
+    let receipt_v15 = &receipts[6];
+    assert_eq!((receipt_v15.from_version, receipt_v15.to_version), (15, 16));
+    let v15_backup = PathBuf::from(&receipt_v15.backup_location);
+    assert_eq!(sha256_file(&v15_backup), receipt_v15.backup_digest);
+    assert_eq!(
+        nq_store::Store::database_schema_version(&v15_backup).unwrap(),
+        15
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&receipt_v15.migrations_json).unwrap(),
+        serde_json::json!(["schema_v15_to_v16_delivery_projection"])
+    );
     let verification: Value = serde_json::from_str(&receipt.verification_json).unwrap();
     assert_eq!(
         verification["historical_saved_checks"],

@@ -368,7 +368,7 @@ pub struct DoctorArgs {
     /// provider-intake, diagnostic-artifact, retention and capacity checks, so
     /// it claims nothing about store health; run `admin validate --full` or a
     /// full `doctor` for that. Package re-admission uses this scope to
-    /// classify drift without a full store validation.
+    /// classify drift without the additional diagnostic checks.
     #[arg(long)]
     pub admissions_only: bool,
 }
@@ -2556,8 +2556,10 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
             "notification_admission": "refused"}),
     };
     let store = Store::open_read_only(&config.database_path)?;
+    // Open already verified structure and either the certified boundary
+    // plus new history, or the whole store. Reserve unconditional replay
+    // and page checks for admin validate --full.
     let validation_watermark = validation_watermark_value(&store)?;
-    store.validate()?;
     nq_core::engine::validate_provider_intake_history(&store)?;
     let mut diagnostic_artifacts = diagnostic_artifact_custody_summary(&store)?;
     let semantic_artifact_error = if diagnostic_artifacts.first_corruption.is_none() {
@@ -3166,6 +3168,46 @@ fn upgrade_v14_to_current(
         }))?,
     };
     Store::upgrade_v14_to_v15(database_path, &receipt)?.validate()?;
+    upgrade_v15_to_current(
+        database_path,
+        backup_directory,
+        binary_digest,
+        operator_identity,
+    )?;
+    Ok((backup, artifact.sha256))
+}
+
+fn upgrade_v15_to_current(
+    database_path: &Path,
+    backup_directory: &Path,
+    binary_digest: &str,
+    operator_identity: &CanonicalDocument,
+) -> Result<(PathBuf, String)> {
+    let started_at = chrono::Utc::now();
+    let temporary = backup_directory.join(format!(".nq-upgrade-{}.db", uuid::Uuid::new_v4()));
+    let artifact = Store::backup_v15_verified(database_path, &temporary)?;
+    let backup = finalize_upgrade_backup(&temporary, backup_directory, &artifact.sha256)?;
+    let receipt = UpgradeReceiptInput {
+        receipt_id: uuid::Uuid::new_v4().to_string(),
+        from_schema_version: 15,
+        to_schema_version: 16,
+        migrations: CanonicalDocument::from_serializable(&[
+            "schema_v15_to_v16_delivery_projection",
+        ])?,
+        binary_digest: binary_digest.to_owned(),
+        backup_digest: artifact.sha256.clone(),
+        backup_location: backup.display().to_string(),
+        started_at: started_at.to_rfc3339(),
+        finished_at: started_at.to_rfc3339(),
+        result: "migrated".into(),
+        operator_identity: operator_identity.clone(),
+        verification: CanonicalDocument::from_serializable(&json!({
+            "integrity":"ok", "source_schema_version":15,
+            "source_schema_artifact_digest":nq_store::SCHEMA_V15_ARTIFACT_DIGEST,
+            "backup_reopened":true, "persisted_envelope":"unchanged"
+        }))?,
+    };
+    drop(Store::upgrade_v15_to_v16(database_path, &receipt)?);
     Ok((backup, artifact.sha256))
 }
 
@@ -3722,8 +3764,13 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
                         json_output,
                     )
                 }
-                14 => {
-                    let (backup, backup_digest) = upgrade_v14_to_current(
+                14 | 15 => {
+                    let upgrade = if source_version == 14 {
+                        upgrade_v14_to_current
+                    } else {
+                        upgrade_v15_to_current
+                    };
+                    let (backup, backup_digest) = upgrade(
                         &config.database_path,
                         &backup_directory,
                         &binary_digest,
@@ -3731,7 +3778,7 @@ fn admin_command(config_path: &Path, command: AdminCommand, json_output: bool) -
                     )?;
                     record_full_validation(&config.database_path)?;
                     print_value(
-                        &json!({"result":"migrated","from_schema_version":14,
+                        &json!({"result":"migrated","from_schema_version":source_version,
                         "schema_version":nq_store::SCHEMA_VERSION,"backup":backup,
                         "backup_digest":backup_digest,"persisted_envelope":"unchanged"}),
                         json_output,
@@ -4346,6 +4393,83 @@ socket_path = "/run/nq/nqd.sock"
 admissions_dir = "/var/lib/nq/admissions"
 helper_runtime_dir = "/run/nq/helpers"
 "#
+    }
+
+    #[test]
+    fn doctor_and_status_export_work_stays_flat_with_more_accepted_notifications() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.db");
+        let config = root.path().join("nq.toml");
+        fs::write(
+            &config,
+            config_fixture().replace("/var/lib/nq/nq.db", source.to_str().unwrap()),
+        )
+        .unwrap();
+        let mut store = Store::initialize(&source).unwrap();
+        nq_core::engine::append_genesis(&mut store, None).unwrap();
+        drop(store);
+        // Keep one watermark throughout, including an initially empty outbox.
+        record_full_validation(&source).unwrap();
+        let mut store = Store::open(&source).unwrap();
+        let mut work = Vec::new();
+        let at = "2026-07-01T00:00:00Z".to_owned();
+        let payload = CanonicalDocument::from_serializable(&json!({})).unwrap();
+        for n in 1..=100 {
+            let id = format!("success-{n}");
+            store
+                .retain_notification_delivery(
+                    &nq_store::NotificationInput {
+                        notification_id: id.clone(),
+                        idempotency_key: id.clone(),
+                        finding_event_id: None,
+                        destination_kind: "fixture".into(),
+                        payload: payload.clone(),
+                        available_at: at.clone(),
+                        max_attempts: 1,
+                        created_at: at.clone(),
+                    },
+                    &nq_store::NotificationDeliveryIntentInput {
+                        notification_id: id.clone(),
+                        stable_event_id: id.clone(),
+                        attention_kind: "operator_assertion".into(),
+                        attention_receipt_digest: None,
+                        attention_policy_id: "policy".into(),
+                        attention_policy_digest: payload.digest().into(),
+                        transition_id: "start".into(),
+                        route_reference: "route".into(),
+                        destination_identity: "destination".into(),
+                        content_digest: payload.digest().into(),
+                        intent: CanonicalDocument::from_serializable(
+                            &json!({"stable_event_id":id}),
+                        )
+                        .unwrap(),
+                        created_at: at.clone(),
+                    },
+                )
+                .unwrap();
+            for (event_number, state) in [(1, "claimed"), (2, "accepted")] {
+                store
+                    .append_notification_delivery_event(&nq_store::NotificationDeliveryEventInput {
+                        notification_id: id.clone(),
+                        event_number,
+                        outcome: state.into(),
+                        detail: payload.clone(),
+                        occurred_at: at.clone(),
+                    })
+                    .unwrap();
+            }
+            if n == 10 || n == 100 {
+                nq_store::start_sql_work_count();
+                status_command(&config, &StatusCommand::Export).unwrap();
+                let status_steps = nq_store::stop_sql_work_count().unwrap();
+                nq_store::start_sql_work_count();
+                doctor(&config, true).unwrap();
+                let doctor_steps = nq_store::stop_sql_work_count().unwrap();
+                eprintln!("accepted={n} status={status_steps} doctor={doctor_steps} VM steps");
+                work.push((status_steps, doctor_steps));
+            }
+        }
+        assert_eq!(work[0], work[1]);
     }
 
     #[test]

@@ -3871,6 +3871,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_unknown_is_independent_of_matching_attempts() {
+        let timeout = || reported("unknown", json!({"reason":"timeout_after_dispatch"}));
+        for (next, unresolved) in [(accepted(), 1), (timeout(), 2), (rate_limited(), 2)] {
+            let root = TempDir::new().unwrap();
+            let config = pagerduty_config(&root);
+            let mut ids = Vec::new();
+            for (event, result) in [("first", timeout()), ("second", next)] {
+                let row = submit_pd(
+                    &config,
+                    &root,
+                    pagerduty_intent("trigger", event, "inspect"),
+                    true,
+                    result,
+                )
+                .await;
+                ids.push(row["notification_id"].clone());
+            }
+            let (component, value) = notification_detail(&config);
+            assert_eq!(component.state, nq_core::public::HealthState::Degraded);
+            assert_eq!(value["unresolved_failure_count"], unresolved);
+            let route = &value["routes"]["pd.ops"];
+            let failures = route["unresolved_failures"].as_array().unwrap();
+            assert_eq!(failures.len(), unresolved);
+            for id in &ids[..unresolved] {
+                assert!(failures.iter().any(|f| &f["notification_id"] == id));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn status_export_reflects_retained_delivery_outcomes() {
         let root = TempDir::new().unwrap();
         let config = pagerduty_config(&root);

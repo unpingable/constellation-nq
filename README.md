@@ -28,7 +28,9 @@ The source tree is at 0.2.6, which adds bounded retention (schema v15: a
 retention horizon and byte ceiling, with declared holes) on top of daemon
 collections that no longer replay the evaluation history on every collection
 ([release notes](docs/PUBLIC_RELEASE.md#nq-024-source-candidate)). 0.2.6
-runs in production on the beta host; see constellation-nq#27.
+has been exercised on the beta host under earlier builds. The current
+source adds a schema v16 delivery projection. Existing stores require a
+[stopped upgrade](docs/OPERATIONS.md#delivery-projection-upgrade).
 
 The current immutable Constellation integration release is
 [0.1.0-alpha.6](https://unpingable.com/constellation/releases/0.1.0-alpha.6/guide.html).

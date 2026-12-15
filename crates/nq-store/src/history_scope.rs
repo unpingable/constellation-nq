@@ -64,7 +64,7 @@ pub const VALIDATION_WATERMARK_SCHEMA: &str = "nq.validation_watermark.v4";
 /// watermarks stop applying and the next open validates in full. Semantic
 /// rules layered above the store are bound separately through the engine
 /// rules a watermark records.
-pub const VALIDATION_RULES: &str = concat!("nq-store/", env!("CARGO_PKG_VERSION"), "/rules.7");
+pub const VALIDATION_RULES: &str = concat!("nq-store/", env!("CARGO_PKG_VERSION"), "/rules.8");
 
 /// Every append-only history table. The frontier covers all of them.
 pub(crate) const HISTORY_TABLES: &[&str] = &[
@@ -1414,8 +1414,23 @@ impl crate::Store {
         let Some(frontier) = self.validated_history_frontier() else {
             return Ok(None);
         };
-        let mut uncovered = 0i64;
+        // Delivery history is append-only. Subtract certified counts,
+        // not rowids (which need not be contiguous).
+        let mut uncovered: i64 = self.connection.query_row(
+            "SELECT outbox+intents+events FROM notification_history_counts WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
         for table in HISTORY_TABLES {
+            if matches!(
+                *table,
+                "notification_outbox"
+                    | "notification_delivery_intents"
+                    | "notification_delivery_events"
+            ) {
+                uncovered -= frontier.tables[*table].rows;
+                continue;
+            }
             let beyond: i64 = self.connection.query_row(
                 &format!("SELECT COUNT(*) FROM {table} NOT INDEXED WHERE rowid > ?1"),
                 [frontier.max_rowid(table).unwrap_or(i64::MIN)],

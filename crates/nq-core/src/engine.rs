@@ -14489,8 +14489,8 @@ pub fn notification_delivery_status(
 
 /// Replace the one-time `notification/outbox` initialization row with counts
 /// read from retained delivery custody when any delivery record exists. This
-/// is computed at export time and writes nothing. Failures are judged per
-/// route and per v2 condition, so an acceptance elsewhere cannot hide them.
+/// reads live records and route totals without writing. Only definite
+/// failures can be cleared by acceptance of a matching intent.
 /// Only closed reason fields are projected; destination free text stays in
 /// `notification inspect`.
 fn notification_delivery_row(

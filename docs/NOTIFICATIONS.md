@@ -222,8 +222,16 @@ until consumer binding has been independently verified.
 the `notification`/`outbox` component from retained delivery custody each
 time it is read, once any delivery record exists. The same projection
 applies to `nq query 'SELECT * FROM public_status_snapshot_v1'` when the
-outbox falls within the row limit. The projection writes nothing and scans
-every retained delivery event. Its cost grows with delivery history.
+outbox falls within the row limit.
+
+Schema 16 updates route counts, the most recent acceptance, dispositions
+and open records in the same SQLite transaction as each custody change.
+The read uses those totals and an index of open records. It visits pending
+and claimed records for age checks, each unsettled unknown and the newest
+live failure for each definite retry group. It does no retry matching or
+writing. Accepted history adds no work to this projection. Its cost still
+depends on the number of routes and open records. Full validation, archive
+and inspection can read history. See the [upgrade procedure](OPERATIONS.md#delivery-projection-upgrade).
 
 V1 and the CLI query use `details` for the diagnostic object. V2 and V3
 use `detail.value`. The compatibility endpoints still return HTTP 409
@@ -241,8 +249,9 @@ The detail is grouped by route. For each route it gives counts of `pending`
 interrupted), `refused`, `failed`, `unknown` and `accepted` records, the time
 of the newest acceptance, and the unresolved failures.
 
-A definite failure or refusal stays live until a later attempt delivers
-the same intent or the operator settles the failed record with evidence.
+Only definite failures and countable refusals coalesce. They stay live
+until a later attempt records acceptance of the same intent or the
+operator settles the failed records with evidence.
 NQ matches retries in delivery event order. The canonical retained intent
 must match apart from the new `stable_event_id`. This preserves the route,
 destination, transition, response class and content, including the local
@@ -258,13 +267,18 @@ failure may still be live. Use `notification inspect` for the full history.
 Installing a policy alone cannot settle an earlier `escalation_policy_missing`
 refusal.
 
-Every overdue intent, stale claim and unsettled `unknown` counts independently.
-A later acceptance cannot settle any of them. A missing or malformed routing key and
-`response_class_not_page` count. The other exceptions are the
-deliberate `network_dispatch_not_explicitly_enabled` and the saved-check
-refusals `saved_check_attention_event_not_current` and
+Every overdue intent, stale claim and unsettled `unknown` counts independently
+by notification ID. A later acceptance cannot settle any of them. Even for
+identical intent content, two unknowns count twice, and an unknown plus
+a failure count twice. A matching acceptance clears the definite failure
+only. The unknown still degrades delivery until its own evidence-backed
+disposition.
+
+A missing or malformed routing key and `response_class_not_page` count.
+The exceptions are the deliberate `network_dispatch_not_explicitly_enabled`
+and the saved-check refusals `saved_check_attention_event_not_current` and
 `saved_check_attention_event_time_invalid`. Those two refuse an owner decision
-that was stale or malformed when it reached NQ; they say nothing about whether
+that was stale or malformed when it reached NQ. They say nothing about whether
 the route can deliver, so they do not degrade it. They stay in the `refused`
 count and in `inspect`. Each listed failure shows its id, outcome, time,
 v2 condition (`site:component:rule[:target_class]`) when present and only
@@ -575,6 +589,5 @@ A validated settlement releases that occurrence's retention hold and
 rollover refusal. Pending, claimed-only and terminal unknown occurrences
 without a settlement still block rollover. Use the disposition-aware binary
 for inspection, retention, backup, archive verification and rollover.
-Store validation rules advance to `rules.7` within schema 15. Budget a full
-validation on first open with an older watermark. Older binaries lack
-these disposition semantics. Preserve a verified pre-change backup.
+The delivery projection requires schema 16 and store validation `rules.8`.
+Preserve the verified pre-upgrade backup and the executable that reads it.

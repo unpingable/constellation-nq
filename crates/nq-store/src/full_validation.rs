@@ -89,6 +89,7 @@ impl Store {
             store.validation = store
                 .inspect_open_validation(true, sidecar)
                 .map_err(E::from)?;
+            super::delivery::verify(&snapshot).map_err(E::from)?;
             drop(store_timing);
             // The full Store pass proved all provider intakes in this pinned,
             // query-only snapshot. Its callback can reuse that proof, including

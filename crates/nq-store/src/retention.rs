@@ -1006,19 +1006,32 @@ impl Store {
         };
         report.retired_intake_commitments =
             count("SELECT COUNT(*) FROM provider_intake_attempts WHERE history_expired=1")?;
+        // Only legacy notifications and pending, claimed or unknown
+        // delivery records can hold a finding. Expiry still evaluates
+        // CUSTODY_TERMINAL directly against the authoritative ledgers.
         let custody = format!(
-            "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o WHERE o.finding_event_id IS NOT NULL AND NOT {CUSTODY_TERMINAL}"
+            "WITH holds AS (
+                SELECT o.finding_event_id,0 AS uncertain
+                FROM notification_bound_legacy l CROSS JOIN notification_outbox o USING(notification_id)
+                WHERE NOT {CUSTODY_TERMINAL}
+                UNION ALL
+                SELECT o.finding_event_id,d.event_number=2
+                FROM notification_delivery_open d INDEXED BY notification_open_by_route
+                CROSS JOIN notification_outbox o USING(notification_id)
+                WHERE d.visible=1 AND d.retry_key IS NULL AND o.finding_event_id IS NOT NULL)
+             SELECT count(DISTINCT finding_event_id),
+                    count(DISTINCT finding_event_id) FILTER (WHERE uncertain) FROM holds"
         );
-        report.custody_pending_events = count(&custody)?;
-        report.custody_unknown_events = count(&format!(
-            "SELECT COUNT(DISTINCT o.finding_event_id) FROM notification_outbox o
-             JOIN notification_delivery_events event ON event.notification_id=o.notification_id
-             WHERE o.finding_event_id IS NOT NULL AND event.outcome='unknown' AND NOT {CUSTODY_TERMINAL}"
-        ))?;
-        report.custody_bound_notifications =
-            count("SELECT COUNT(*) FROM notification_outbox WHERE finding_event_id IS NOT NULL")?;
-        report.custody_unbound_notifications =
-            count("SELECT COUNT(*) FROM notification_outbox WHERE finding_event_id IS NULL")?;
+        (report.custody_pending_events, report.custody_unknown_events) =
+            c.query_row(&custody, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        (
+            report.custody_bound_notifications,
+            report.custody_unbound_notifications,
+        ) = c.query_row(
+            "SELECT bound,outbox-bound FROM notification_history_counts WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         report.oldest_unexpired_run_finished_at = c.query_row(
             "SELECT MIN(w.finished_at) FROM watcher_runs w JOIN status_events s ON s.run_id=w.run_id WHERE s.status_sequence>?1",
             [b.status_floor],

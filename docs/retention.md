@@ -1,6 +1,6 @@
 # Retention and capacity admission
 
-This describes the schema-v15 implementation and operator controls. It does
+This describes the schema-v16 implementation and operator controls. It does
 not qualify a deployment, a filesystem, or seven days of a particular workload.
 The intended ordinary-history window is **604800 seconds (seven days)**.
 Capacity refusal never shortens that window automatically.

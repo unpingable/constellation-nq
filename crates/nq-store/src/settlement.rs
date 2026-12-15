@@ -341,7 +341,7 @@ pub(crate) fn refuse_reserved_detail(
     )
 }
 
-// Delivery events are terminal and immutable at schema 15. Use the existing
+// Delivery events are terminal and immutable since schema 15. Use the existing
 // append-only, non-run notification status history for an administrative fact.
 // The second row keeps provenance out of status_current (including v1 reads).
 pub(crate) const DISPOSITION_PREFIX: &str = "nq.notification_disposition.v1:";
@@ -847,6 +847,21 @@ impl Store {
                     already_settled.push(event);
                 } else {
                     event.insert(&tx)?;
+                    match &event.key {
+                        EventKey::NotificationDeliveryEvents { notification_id } => {
+                            crate::delivery::appended(&tx, notification_id, event.event_number)?;
+                        }
+                        EventKey::StatusEvents {
+                            status_event_id, ..
+                        } if status_event_id.starts_with(DISPOSITION_PREFIX) => {
+                            let disposition =
+                                event.detail["disposition"].as_str().ok_or_else(|| {
+                                    StoreError::Invariant("missing notification disposition".into())
+                                })?;
+                            crate::delivery::disposed(&tx, id, disposition)?;
+                        }
+                        _ => {}
+                    }
                     appended.push(event);
                 }
             }
