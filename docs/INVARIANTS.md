@@ -592,6 +592,10 @@ acceptance changes the original outcome.
 
 [Rollover tests](../crates/nq-app/src/rollover.rs) check refusal, dry run,
 receipt replay, immutable inspection and substituted outcome rejection.
+After successor activation, the timeout fixture reopens the sealed predecessor
+by its activation seal. The original claim and unknown outcome must retain
+their timestamps and exact detail bytes. The separate disposition must match
+the receipt, including its timestamp and evidence provenance.
 [Retention tests](../crates/nq-core/src/engine.rs) check that expiry
 releases the finding hold only after disposition. The
 [archive round trip](../crates/nq-app/src/archive.rs) checks the sealed

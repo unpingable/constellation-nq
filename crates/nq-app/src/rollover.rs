@@ -1162,9 +1162,36 @@ mod tests {
         assert!(route.unresolved.is_empty());
     }
 
+    fn activate_and_reopen(root: &Path) -> crate::archive::VerifiedHistory {
+        let source = root.join("settlement.toml");
+        let archive = root.join("archive");
+        let target = root.join("successor.toml");
+        let mut successor = nq_core::config::NqConfig::load(&source).unwrap();
+        successor.database_path = root.join("successor.db");
+        fs::write(&target, toml::to_string(&successor).unwrap()).unwrap();
+        let mut staged = Store::initialize_replay_successor(
+            &successor.database_path,
+            successor.retention.horizon_seconds,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        nq_core::engine::append_genesis(&mut staged, None).unwrap();
+        drop(staged);
+        let handoff = crate::archive::seal_predecessor(&source, &archive, &target).unwrap();
+        let seal = handoff["archive_seal"].as_str().unwrap();
+        successor.replay_predecessor = Some(seal.to_owned());
+        let activation =
+            crate::archive::activate_successor(&successor, &archive, None, 67_108_864).unwrap();
+        assert_eq!(activation.archive_seals, [seal]);
+        crate::archive::open_verified_history(&archive, seal).unwrap()
+    }
+
     #[tokio::test]
     async fn settlement_claimed_notifications_are_distinct_from_observed_outcomes() {
         let (root, mut store) = store();
+        nq_core::engine::append_genesis(&mut store, None).unwrap();
         let cases = [
             ("delivered", "verified-delivered", "verified_delivered"),
             ("failed", "verified-failed", "verified_failed"),
@@ -1300,16 +1327,19 @@ mod tests {
         assert_eq!(status[0]["delivery_state"], "unknown");
         assert_eq!(status[0]["event_count"], 2);
         assert_eq!(status[0]["settlement"], "superseded");
-        let retained = store
-            .notification_delivery_events_bounded("ordinary-unknown", 3, None)
-            .unwrap();
-        assert_eq!(retained.len(), original.len());
-        for (before, after) in original.iter().zip(retained) {
-            assert_eq!(before.event_number, after.event_number);
-            assert_eq!(before.occurred_at, after.occurred_at);
-            assert_eq!(before.outcome, after.outcome);
-            assert_eq!(before.detail_json, after.detail_json);
-        }
+        let assert_original = |store: &Store| {
+            let retained = store
+                .notification_delivery_events_bounded("ordinary-unknown", 3, None)
+                .unwrap();
+            assert_eq!(retained.len(), original.len());
+            for (before, after) in original.iter().zip(retained) {
+                assert_eq!(before.event_number, after.event_number);
+                assert_eq!(before.occurred_at, after.occurred_at);
+                assert_eq!(before.outcome, after.outcome);
+                assert_eq!(before.detail_json, after.detail_json);
+            }
+        };
+        assert_original(&store);
         let status =
             serde_json::to_value(nq_core::engine::status_snapshot_v3(&store).unwrap()).unwrap();
         assert!(!status.to_string().contains("fixture://reconciliation"));
@@ -1338,6 +1368,29 @@ mod tests {
             disposed.settlement,
             Some(nq_store::NotificationDisposition::Superseded)
         );
+
+        // Activate the successor, then read the exact sealed predecessor.
+        activate_and_reopen(root.path())
+            .query(|history| {
+                assert_original(history);
+                assert_eq!(
+                    history.notification_settlement("ordinary-unknown")?,
+                    disposed.settlement
+                );
+                let marker = history
+                    .status_history_bounded(PAGE, None)?
+                    .into_iter()
+                    .find(|event| event.status_event_id == row["status_event_id"])
+                    .unwrap();
+                assert_eq!(marker.observed_at, AT);
+                assert_eq!(marker.state, "unknown");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&marker.detail_json)?,
+                    row["detail"]
+                );
+                Ok(())
+            })
+            .unwrap();
 
         // The marker cannot release custody for a substituted outcome.
         let conn = rusqlite::Connection::open(root.path().join("nq.db")).unwrap();
