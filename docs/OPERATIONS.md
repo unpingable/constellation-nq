@@ -1850,7 +1850,9 @@ the store unit's own `LimitFSIZE` (soft and hard; a unit that reports neither
 is refused rather than given a substitute). That scope reports exactly the
 per-instance admission facts of a full `doctor`, and is `healthy` (exit 0)
 only when every instance's helper binding is healthy *and* its evaluator
-binding is `current`; full `doctor`'s aggregate is helper-only. It skips the
+binding is `current`. Full `doctor` checks only helper drift for admission
+and includes [delivery health](NOTIFICATIONS.md#failure-visibility-in-status-export)
+in its overall result. The admissions-only command skips the
 validations full `doctor` runs after opening the store (store structure,
 provider intake, diagnostic artifacts, retention, capacity). Opening the
 store still runs its usual open-time validation, which is cheap when the

@@ -38,6 +38,13 @@ linked custody refusal. V3 also selects the latest exact evaluation in every
 complete semantic lineage from immutable evaluation history. The SQL `code`
 column remains a non-testimonial index.
 
+The direct SQLite view exposes the persisted `notification/outbox` event,
+which can remain `healthy/outbox_empty` from initialization. SQLite has
+no access to the configured claim deadline. For live delivery health use
+`nq status export`, the HTTP status endpoints or the bounded NQ CLI query.
+These readers [project retained delivery custody](../../docs/NOTIFICATIONS.md#failure-visibility-in-status-export)
+at read time.
+
 `nq.status_snapshot.v2` remains a collection-only compatibility DTO. It fails
 explicitly when any governed evaluation exists rather than dropping that
 testimony; current callers use `nq.status_snapshot.v3` and `/v3/status`.

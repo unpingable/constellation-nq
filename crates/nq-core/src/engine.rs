@@ -11949,20 +11949,33 @@ pub fn list_findings_bounded(
 ///
 /// Returns when a durable row violates the public DTO contract.
 pub fn status_snapshot(store: &Store) -> Result<StatusSnapshotV1, EngineError> {
-    if validate_evaluation_refusal_history(store)? != 0 {
-        return Err(EngineError::Invariant(
-            "nq.status_snapshot.v1 cannot emit governed evaluation results; use v3".into(),
-        ));
-    }
-    let components = store
-        .status_snapshots()?
-        .into_iter()
-        .map(status_from_row)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(StatusSnapshotV1 {
-        schema: STATUS_SNAPSHOT_SCHEMA.into(),
-        generated_at: Utc::now(),
-        components,
+    status_snapshot_v1_with_claim_timeout(store, None)
+}
+
+/// Generate v1 status using the configured pre-claim deadline.
+///
+/// # Errors
+///
+/// Propagates the same snapshot and history errors as [`status_snapshot`].
+pub fn status_snapshot_v1_with_claim_timeout(
+    store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<StatusSnapshotV1, EngineError> {
+    store.with_read_transaction(|store| {
+        if validate_evaluation_refusal_history(store)? != 0 {
+            return Err(EngineError::Invariant(
+                "nq.status_snapshot.v1 cannot emit governed evaluation results; use v3".into(),
+            ));
+        }
+        let components = current_status_rows(store, timeout, None)?
+            .into_iter()
+            .map(status_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(StatusSnapshotV1 {
+            schema: STATUS_SNAPSHOT_SCHEMA.into(),
+            generated_at: Utc::now(),
+            components,
+        })
     })
 }
 
@@ -11973,21 +11986,34 @@ pub fn status_snapshot(store: &Store) -> Result<StatusSnapshotV1, EngineError> {
 /// Returns when an instance row is legacy/unversioned, cannot decode as the
 /// canonical collection carrier, or disagrees with its component identity.
 pub fn status_snapshot_v2(store: &Store) -> Result<StatusSnapshotV2, EngineError> {
-    validate_status_history_v2(store)?;
-    if validate_evaluation_refusal_history(store)? != 0 {
-        return Err(EngineError::Invariant(
-            "nq.status_snapshot.v2 cannot emit governed evaluation results; use v3".into(),
-        ));
-    }
-    let components = store
-        .status_snapshots()?
-        .into_iter()
-        .map(|row| status_from_row_v2(store, row))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(StatusSnapshotV2 {
-        schema: STATUS_SNAPSHOT_V2_SCHEMA.into(),
-        generated_at: Utc::now(),
-        components,
+    status_snapshot_v2_with_claim_timeout(store, None)
+}
+
+/// Generate v2 status using the configured pre-claim deadline.
+///
+/// # Errors
+///
+/// Propagates the same snapshot and history errors as [`status_snapshot_v2`].
+pub fn status_snapshot_v2_with_claim_timeout(
+    store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<StatusSnapshotV2, EngineError> {
+    store.with_read_transaction(|store| {
+        validate_status_history_v2(store)?;
+        if validate_evaluation_refusal_history(store)? != 0 {
+            return Err(EngineError::Invariant(
+                "nq.status_snapshot.v2 cannot emit governed evaluation results; use v3".into(),
+            ));
+        }
+        let components = current_status_rows(store, timeout, None)?
+            .into_iter()
+            .map(|row| status_from_row_v2(store, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(StatusSnapshotV2 {
+            schema: STATUS_SNAPSHOT_V2_SCHEMA.into(),
+            generated_at: Utc::now(),
+            components,
+        })
     })
 }
 
@@ -12180,7 +12206,7 @@ where
     // Collection commits evaluations before its admitted status row.
     // Reading current status before the evaluation bound prevents a
     // component from embedding an evaluation beyond that declared bound.
-    let status_rows = store.status_snapshots()?;
+    let status_rows = current_status_rows(store, timeout, None)?;
     let through = store.latest_evaluation_sequence()?;
     let latest = select_latest(status_before, through)?;
     #[cfg(test)]
@@ -12213,7 +12239,6 @@ where
             },
         });
     }
-    project_notification_delivery_status(store, timeout, &mut components)?;
     components.sort_by(|left, right| (&left.kind, &left.id).cmp(&(&right.kind, &right.id)));
     Ok(StatusSnapshotV3 {
         schema: STATUS_SNAPSHOT_V3_SCHEMA.into(),
@@ -14181,6 +14206,20 @@ fn validate_rejected_custody_history_with_page_size(
 /// Returns when the query is not one of the documented exact public-view
 /// selects, exceeds the bound, or a row violates its DTO contract.
 pub fn public_query(store: &Store, sql: &str, limit: u32) -> Result<Vec<Value>, EngineError> {
+    public_query_with_claim_timeout(store, sql, limit, None)
+}
+
+/// Run a public query using the configured pre-claim deadline for status.
+///
+/// # Errors
+///
+/// Propagates the same query and history errors as [`public_query`].
+pub fn public_query_with_claim_timeout(
+    store: &Store,
+    sql: &str,
+    limit: u32,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<Vec<Value>, EngineError> {
     let normalized = sql
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -14201,10 +14240,9 @@ pub fn public_query(store: &Store, sql: &str, limit: u32) -> Result<Vec<Value>, 
                 })
                 .collect()
         }
-        "select * from public_status_snapshot_v1" => {
+        "select * from public_status_snapshot_v1" => store.with_read_transaction(|store| {
             validate_status_history_v2(store)?;
-            store
-                .status_snapshots_bounded(limit, None)?
+            current_status_rows(store, timeout, Some(limit))?
                 .into_iter()
                 .map(status_from_row)
                 .map(|result| {
@@ -14214,7 +14252,7 @@ pub fn public_query(store: &Store, sql: &str, limit: u32) -> Result<Vec<Value>, 
                     })
                 })
                 .collect()
-        }
+        }),
         _ => Err(EngineError::Invariant(
             "query must be exactly `SELECT * FROM public_finding_snapshot_v3` or `SELECT * FROM public_status_snapshot_v1`"
                 .into(),
@@ -14400,17 +14438,65 @@ fn status_from_row_v2(
     )
 }
 
+// All status versions decode the same rows within their read transaction.
+// Preserve SQL component order and the public query limit even in a store
+// with delivery custody but no initialization row.
+fn current_status_rows(
+    store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
+    limit: Option<u32>,
+) -> Result<Vec<nq_store::StatusSnapshotRow>, EngineError> {
+    let mut rows = match limit {
+        Some(limit) => store.status_snapshots_bounded(limit, None)?,
+        None => store.status_snapshots()?,
+    };
+    let position = rows.binary_search_by(|row| {
+        (row.component_kind.as_str(), row.component_id.as_str()).cmp(&("notification", "outbox"))
+    });
+    if position == Err(rows.len()) && limit.is_some_and(|limit| rows.len() == limit as usize) {
+        return Ok(rows);
+    }
+    if let Some(outbox) = notification_delivery_row(store, timeout)? {
+        match position {
+            Ok(index) => rows[index] = outbox,
+            Err(index) => {
+                rows.insert(index, outbox);
+                if let Some(limit) = limit {
+                    rows.truncate(limit as usize);
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Inspect delivery health independently of collection and evaluation status.
+/// An empty delivery history has no projected component.
+///
+/// # Errors
+///
+/// Returns an error if retained delivery custody cannot be read or decoded.
+pub fn notification_delivery_status(
+    store: &Store,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<Option<ComponentStatus>, EngineError> {
+    store.with_read_transaction(|store| {
+        notification_delivery_row(store, timeout)?
+            .map(status_from_row)
+            .transpose()
+    })
+}
+
 /// Replace the one-time `notification/outbox` initialization row with counts
 /// read from retained delivery custody when any delivery record exists. This
 /// is computed at export time and writes nothing. Failures are judged per
 /// route and per v2 condition, so an acceptance elsewhere cannot hide them.
 /// Only closed reason fields are projected; destination free text stays in
 /// `notification inspect`.
-fn project_notification_delivery_status(
+fn notification_delivery_row(
     store: &Store,
     timeout: Option<std::num::NonZeroU16>,
-    components: &mut Vec<ComponentStatusV3>,
-) -> Result<(), EngineError> {
+) -> Result<Option<nq_store::StatusSnapshotRow>, EngineError> {
     const MAX_LISTED_FAILURES: usize = 10;
     // The longest route timeout (60 s) plus a margin: a claim older than this
     // has no live send behind it.
@@ -14423,7 +14509,7 @@ fn project_notification_delivery_status(
         now - CLAIM_STALE_AFTER,
     )?;
     if summary.total() == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let mut routes = serde_json::Map::new();
     let mut unresolved_total = 0usize;
@@ -14474,31 +14560,26 @@ fn project_notification_delivery_status(
         routes.insert(route.clone(), route_status);
     }
     let (state, code) = if unresolved_total > 0 {
-        (HealthState::Degraded, "delivery_failure_unresolved")
+        ("degraded", "delivery_failure_unresolved")
     } else if in_flight > 0 {
-        (HealthState::Healthy, "delivery_in_flight")
+        ("healthy", "delivery_in_flight")
     } else {
-        (HealthState::Healthy, "delivery_custody_current")
+        ("healthy", "delivery_custody_current")
     };
-    components.retain(|component| {
-        !(component.kind == ComponentKind::Notification && component.id == "outbox")
-    });
-    components.push(ComponentStatusV3 {
-        kind: ComponentKind::Notification,
-        id: "outbox".into(),
-        state,
+    Ok(Some(nq_store::StatusSnapshotRow {
+        component_kind: "notification".into(),
+        component_id: "outbox".into(),
+        state: state.into(),
         code: code.into(),
-        detail: ComponentStatusDetailV3::Diagnostic {
-            value: json!({
-                "source": "retained_delivery_custody_at_export",
-                "claim_timeout_seconds": seconds,
-                "unresolved_failure_count": unresolved_total,
-                "routes": routes,
-            }),
-        },
-        observed_at: Utc::now(),
-    });
-    Ok(())
+        detail_json: json!({
+            "source": "retained_delivery_custody_at_export",
+            "claim_timeout_seconds": seconds,
+            "unresolved_failure_count": unresolved_total,
+            "routes": routes,
+        })
+        .to_string(),
+        observed_at: now.to_rfc3339(),
+    }))
 }
 
 fn status_from_row_v3(

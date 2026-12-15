@@ -175,7 +175,7 @@ where
                 .await;
             }
             // Compatibility surface: its schema and representation remain v1.
-            match read_status_v1(database_path).await {
+            match read_status_v1(database_path, timeout).await {
                 Ok(body) => write_response(&mut stream, 200, "application/json", &body).await,
                 Err(error) if is_v1_status_representation_error(&error) => {
                     write_response(
@@ -199,7 +199,7 @@ where
                 )
                 .await;
             }
-            match read_status_v2(database_path).await {
+            match read_status_v2(database_path, timeout).await {
                 Ok(body) => write_response(&mut stream, 200, "application/json", &body).await,
                 Err(error) if is_v2_status_representation_error(&error) => {
                     write_response(
@@ -335,10 +335,13 @@ where
     }
 }
 
-async fn read_status_v1(database_path: PathBuf) -> Result<Vec<u8>> {
+async fn read_status_v1(
+    database_path: PathBuf,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let store = Store::open_read_only(database_path)?;
-        let snapshot = nq_core::engine::status_snapshot(&store)?;
+        let snapshot = nq_core::engine::status_snapshot_v1_with_claim_timeout(&store, timeout)?;
         serde_json::to_vec(&snapshot).map_err(anyhow::Error::from)
     })
     .await?
@@ -353,10 +356,13 @@ fn is_v1_status_representation_error(error: &anyhow::Error) -> bool {
     )
 }
 
-async fn read_status_v2(database_path: PathBuf) -> Result<Vec<u8>> {
+async fn read_status_v2(
+    database_path: PathBuf,
+    timeout: Option<std::num::NonZeroU16>,
+) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let store = Store::open_read_only(database_path)?;
-        let snapshot = nq_core::engine::status_snapshot_v2(&store)?;
+        let snapshot = nq_core::engine::status_snapshot_v2_with_claim_timeout(&store, timeout)?;
         serde_json::to_vec(&snapshot).map_err(anyhow::Error::from)
     })
     .await?

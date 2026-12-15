@@ -150,7 +150,7 @@ pub enum Command {
         #[command(subcommand)]
         command: DiagnosticsCommand,
     },
-    /// Diagnose configuration, storage, profiles, and admission drift.
+    /// Diagnose configuration, storage, profiles, delivery, and admission drift.
     Doctor(DoctorArgs),
     /// Create a verified backup while the daemon is stopped.
     Backup(BackupArgs),
@@ -2527,7 +2527,7 @@ fn doctor_admissions(config_path: &Path, json_output: bool) -> Result<()> {
     let store = Store::open_read_only(&config.database_path)?;
     let diagnostics = admission_diagnostics(&config, &store)?;
     // Ready means every binding an evaluation needs holds: the helper and site files (state) and the
-    // evaluator this nq would run as (evaluator_binding). Full doctor's aggregate is helper-only.
+    // evaluator this nq would run as (evaluator_binding). Full doctor checks helper drift here.
     let healthy = diagnostics
         .iter()
         .all(|value| value["state"] == "healthy" && value["evaluator_binding"]["state"] == "current");
@@ -2627,10 +2627,19 @@ fn doctor(config_path: &Path, json_output: bool) -> Result<()> {
     } else {
         "capacity_refusing"
     };
-    let healthy = instances_healthy && artifact_custody_complete && database == "healthy";
+    let notification_outbox = nq_core::engine::notification_delivery_status(
+        &store,
+        config.notification_claim_timeout_seconds,
+    )?;
+    let delivery_healthy = notification_outbox
+        .as_ref()
+        .is_none_or(|component| component.state == nq_core::public::HealthState::Healthy);
+    let healthy =
+        instances_healthy && artifact_custody_complete && database == "healthy" && delivery_healthy;
     print_value(
         &json!({
             "healthy": healthy,
+            "notification_outbox": notification_outbox,
             "escalation_policy": escalation_policy,
             "database": database,
             "retention": retention,
@@ -3901,7 +3910,12 @@ fn query_command(config_path: &Path, arguments: &QueryArgs) -> Result<()> {
     validate_query_arguments(arguments)?;
     let config = NqConfig::load(config_path)?;
     let store = Store::open_read_only(&config.database_path)?;
-    let rows = public_query_if_supported(&store, &arguments.sql, arguments.limit)?;
+    let rows = nq_core::engine::public_query_with_claim_timeout(
+        &store,
+        &arguments.sql,
+        arguments.limit,
+        config.notification_claim_timeout_seconds,
+    )?;
     print_value(&rows, true)
 }
 
@@ -4121,14 +4135,6 @@ fn rejected_custody_if_supported(
         limit,
         after_submission_id,
     )?)
-}
-
-fn public_query_if_supported(
-    store: &Store,
-    sql: &str,
-    limit: u32,
-) -> Result<Vec<serde_json::Value>> {
-    Ok(nq_core::engine::public_query(store, sql, limit)?)
 }
 
 async fn run_watcher_action(

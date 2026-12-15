@@ -218,10 +218,23 @@ until consumer binding has been independently verified.
 
 ## Failure visibility in status export
 
-`nq status export` derives the `notification`/`outbox` component from retained
-delivery custody each time it is read, once any delivery record exists. It
-writes nothing and adds no table or index, so the read scans every retained
-delivery event; its cost grows with the store's delivery history.
+`nq status export`, the console and all three HTTP status versions derive
+the `notification`/`outbox` component from retained delivery custody each
+time it is read, once any delivery record exists. The same projection
+applies to `nq query 'SELECT * FROM public_status_snapshot_v1'` when the
+outbox falls within the row limit. The projection writes nothing and scans
+every retained delivery event. Its cost grows with delivery history.
+
+V1 and the CLI query use `details` for the diagnostic object. V2 and V3
+use `detail.value`. The compatibility endpoints still return HTTP 409
+when governed results require V3. Direct SQLite readers see only persisted
+status events, which can still show the initialization value. Use a
+configured NQ reader for delivery health.
+
+Full `nq doctor` reports the V1 component under `notification_outbox`
+or null when no delivery records exist. Unresolved delivery makes its
+aggregate `healthy` false and its exit status nonzero.
+`doctor --admissions-only` checks admission bindings independently.
 
 The detail is grouped by route. For each route it gives counts of `pending`
 (retained, never claimed), `claimed_without_outcome` (in flight, or

@@ -226,15 +226,23 @@ fn api_get(fixture: &Fixture, path: &str) -> (u16, Value) {
     while !socket.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let mut stream = std::os::unix::net::UnixStream::connect(&socket).expect("connect API");
+    let response = socket_get(&socket, path);
+    server.abort();
+    drop(runtime);
+    let _ = fs::remove_file(&socket);
+    response
+}
+
+fn socket_get(socket: &Path, path: &str) -> (u16, Value) {
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect API");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
     stream
         .write_all(format!("GET {path} HTTP/1.1\r\nHost: local\r\n\r\n").as_bytes())
         .expect("request");
     let mut response = Vec::new();
     stream.read_to_end(&mut response).expect("response");
-    server.abort();
-    drop(runtime);
-    let _ = fs::remove_file(&socket);
     let text = String::from_utf8_lossy(&response).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").expect("HTTP response");
     let status = head
@@ -464,7 +472,10 @@ fn unknown_notification_custody_keeps_its_island_through_every_expiry() {
         events[0].2, 0,
         "unknown custody keeps the opening closure full: {events:?}"
     );
-    let doctor = success(run(&fixture, &["doctor"]));
+    let output = run(&fixture, &["doctor"]);
+    assert!(!output.status.success());
+    let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["healthy"], false);
     let retention = &doctor["retention"];
     assert!(retention["generation"].as_i64().unwrap() > 0, "{doctor}");
     assert_eq!(retention["custody_unknown_events"], 1, "{doctor}");
@@ -477,8 +488,7 @@ fn unknown_notification_custody_keeps_its_island_through_every_expiry() {
     );
 }
 
-#[test]
-fn abandoned_notification_degrades_cli_and_unix_status_until_settled() {
+fn interrupted_delivery(age_seconds: i64, events: &[&str]) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
     let fixture = Fixture {
@@ -504,7 +514,9 @@ notification_claim_timeout_seconds = 30
     .unwrap();
     success(run(&fixture, &["init"]));
     let mut store = Store::open(&fixture.database).unwrap();
-    let at = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    // The unclaimed case must cross the configured 30s deadline but stay
+    // inside the default 120s window. A stale claim has its own 120s grace.
+    let at = (chrono::Utc::now() - chrono::Duration::seconds(age_seconds)).to_rfc3339();
     let outbox = NotificationInput {
         finding_event_id: None,
         created_at: at.clone(),
@@ -535,29 +547,132 @@ notification_claim_timeout_seconds = 30
                 destination_identity: "fixture-destination".into(),
                 content_digest: outbox.payload.digest().into(),
                 intent,
-                created_at: at,
+                created_at: at.clone(),
             },
         )
         .unwrap();
-    drop(store);
-    let component = |status: Value| {
-        status["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["kind"] == "notification" && c["id"] == "outbox")
-            .unwrap()
-            .clone()
-    };
-    let cli = component(success(run(&fixture, &["status", "export"])));
-    let (code, api) = api_get(&fixture, "/v3/status");
-    assert_eq!(code, 200);
-    assert_eq!(cli["detail"]["value"]["claim_timeout_seconds"], 30);
-    for outbox in [cli, component(api)] {
-        assert_eq!(outbox["state"], "degraded");
-        assert_eq!(outbox["code"], "delivery_failure_unresolved");
-        assert_eq!(outbox["detail"]["value"]["unresolved_failure_count"], 1);
+    for (index, outcome) in events.iter().enumerate() {
+        store
+            .append_notification_delivery_event(&NotificationDeliveryEventInput {
+                notification_id: "interrupted".into(),
+                event_number: u32::try_from(index + 1).unwrap(),
+                occurred_at: at.clone(),
+                outcome: (*outcome).into(),
+                detail: document(&json!({})),
+            })
+            .unwrap();
     }
+    fixture
+}
+
+fn outbox(components: &Value) -> &Value {
+    let mut matches = components
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "notification" && c["id"] == "outbox");
+    let component = matches.next().expect("missing outbox");
+    assert!(matches.next().is_none(), "duplicate outbox");
+    component
+}
+
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn check_delivery_status(fixture: &Fixture, outcome: &str, reason: Option<&str>) {
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_nqd"))
+            .arg("--config")
+            .arg(&fixture.config)
+            .spawn()
+            .expect("start nqd"),
+    );
+    let socket = fixture.root.join("api.sock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "nqd exited");
+        assert!(std::time::Instant::now() < deadline, "nqd did not bind");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let versions = [1, 2, 3].map(|version| {
+        let (http, status) = socket_get(&socket, &format!("/v{version}/status"));
+        assert_eq!(http, 200, "{status}");
+        assert_eq!(status["schema"], format!("nq.status_snapshot.v{version}"));
+        outbox(&status["components"]).clone()
+    });
+    let export = success(run(fixture, &["status", "export"]));
+    let query = success(run(
+        fixture,
+        &["query", "SELECT * FROM public_status_snapshot_v1"],
+    ));
+    let first = success(run(
+        fixture,
+        &[
+            "query",
+            "SELECT * FROM public_status_snapshot_v1",
+            "--limit",
+            "1",
+        ],
+    ));
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert_eq!(first[0]["kind"], query[0]["kind"]);
+    assert_eq!(first[0]["id"], query[0]["id"]);
+    let output = run(fixture, &["doctor"]);
+    let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let components = [
+        ("v1", &versions[0]),
+        ("v2", &versions[1]),
+        ("v3", &versions[2]),
+        ("export", outbox(&export["components"])),
+        ("query", outbox(&query)),
+        ("doctor", &doctor["notification_outbox"]),
+    ];
+    for (name, component) in components {
+        assert_eq!(component["state"], "degraded", "{name}");
+        assert_eq!(component["code"], "delivery_failure_unresolved", "{name}");
+        let details = match name {
+            "v2" | "v3" | "export" => &component["detail"]["value"],
+            _ => &component["details"],
+        };
+        assert_eq!(details["claim_timeout_seconds"], 30, "{name}");
+        assert_eq!(details["unresolved_failure_count"], 1, "{name}");
+        let failure = &details["routes"]["fixture-route"]["unresolved_failures"][0];
+        assert_eq!(failure["notification_id"], "interrupted", "{name}");
+        assert_eq!(failure["reason"], json!(reason), "{name}");
+        assert_eq!(failure["outcome"], outcome, "{name}");
+    }
+    assert_eq!(doctor["healthy"], false);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn stale_notification_claim_degrades_every_status_version() {
+    check_delivery_status(
+        &interrupted_delivery(600, &["claimed"]),
+        "unknown",
+        Some("claim_stale"),
+    );
+}
+
+#[test]
+fn terminal_unknown_notification_degrades_every_status_version() {
+    check_delivery_status(
+        &interrupted_delivery(5, &["claimed", "unknown"]),
+        "unknown",
+        None,
+    );
+}
+
+#[test]
+fn abandoned_notification_degrades_cli_and_unix_status_until_settled() {
+    let fixture = interrupted_delivery(60, &[]);
+    check_delivery_status(&fixture, "pending", Some("intent_unclaimed"));
     success(run(
         &fixture,
         &[
@@ -579,7 +694,9 @@ notification_claim_timeout_seconds = 30
             fixture.root.join("receipt.json").to_str().unwrap(),
         ],
     ));
-    let settled = component(success(run(&fixture, &["status", "export"])));
+    let export = success(run(&fixture, &["status", "export"]));
+    let settled = outbox(&export["components"]);
+    assert_eq!(success(run(&fixture, &["doctor"]))["healthy"], true);
     assert_eq!(settled["code"], "delivery_custody_current");
     assert_eq!(settled["detail"]["value"]["unresolved_failure_count"], 0);
 }

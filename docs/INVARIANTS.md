@@ -513,8 +513,9 @@ verify the installed document, routes and provider response.
 
 ## Interrupted delivery
 
-The v3 snapshot ages unclaimed intents using their creation times in the
-same read transaction as delivery events. Each overdue intent, stale claim
+All three status versions, the bounded CLI status query and full doctor
+age unclaimed intents using their creation times in the same read transaction
+as delivery events. Each overdue intent, stale claim
 and unresolved terminal unknown independently degrades delivery. A later
 acceptance for the same condition cannot explain a missing outcome.
 An exact repeat may reclaim only an intent with zero events, under current
@@ -525,7 +526,10 @@ The owner must still serialize condition changes across dispatch.
 [Notification tests](../crates/nq-app/src/notification.rs) interrupt a
 submission before claim, resume it once, and exercise dispatch loss,
 matching resolves and local writes. [Rollover tests](../crates/nq-app/src/rollover.rs)
-cover the age boundary. None of these establish provider or human receipt.
+cover the age boundary. [Status tests](../crates/nq-app/tests/retention_lifecycle.rs)
+run both binaries and fail if any version, export, query or full doctor
+reports healthy delivery for any of these three cases. None of these checks
+establish provider or human receipt.
 
 ## Disposition of a terminal unknown
 
