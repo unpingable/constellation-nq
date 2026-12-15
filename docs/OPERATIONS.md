@@ -22,7 +22,9 @@ at read time, so its output changes for any store that has delivery records,
 Slack-only stores included. A PagerDuty record left `unknown` (for example
 after a timeout) blocks rollover until an operator records a validated
 [disposition](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover).
-This change advances store validation to `rules.6` without changing schema 15.
+Definite failures and refusals can also be settled with evidence. They
+degrade delivery independently of unrelated successes and retain their
+original outcomes. Store validation advances to `rules.7` within schema 15.
 An older validation watermark requires full validation on the next open.
 
 Operator-installed escalation authorization, exact digest pins, effective-policy

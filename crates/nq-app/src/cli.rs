@@ -398,7 +398,7 @@ pub struct RestoreArgs {
 /// Administrative maintenance.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
-    /// Settle pending, claimed or terminal unknown custody on a stopped, unfenced store.
+    /// Settle pending, claimed, unknown, failed or refused custody on a stopped, unfenced store.
     SettleNotification(crate::settlement_cli::SettleNotification),
     /// Close unfinished saved-check claims on a stopped, unfenced store.
     SettleSavedCheckClaim(crate::settlement_cli::SettleSavedCheckClaim),

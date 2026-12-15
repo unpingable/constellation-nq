@@ -3945,7 +3945,7 @@ mod tests {
             0
         );
 
-        // A later acceptance for the same condition resolves it.
+        // A later acceptance of the same intent under a new event ID resolves it.
         submit_pd(
             &config,
             &root,
@@ -4077,6 +4077,12 @@ mod tests {
             accepted(),
         )
         .await;
+        let (component, detail) = notification_detail(&config);
+        assert_eq!(component.code, "delivery_failure_unresolved");
+        assert_eq!(
+            detail["routes"]["pd.ops"]["unresolved_failures"][0]["notification_id"],
+            resolve_id
+        );
         let error = prepare_resubmission(&config, resolve_id, "event-1-r2")
             .unwrap_err()
             .to_string();
@@ -4533,14 +4539,15 @@ mod tests {
                     document["anchors"]
                         .as_array_mut()
                         .unwrap()
-                        .last_mut()
+                        .iter_mut()
+                        .find(|anchor| anchor["rule"] == "remediation-journal-critical")
                         .unwrap()["response_classes"] = json!(["attention"])
                 }
                 "route" => {
                     document["routes"][1]["anchors"]
                         .as_array_mut()
                         .unwrap()
-                        .pop();
+                        .retain(|rule| rule != "remediation-journal-critical");
                 }
                 "details" => document["routes"][1]["handler"]["max_details_bytes"] = json!(1),
                 _ => unreachable!(),

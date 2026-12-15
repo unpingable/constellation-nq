@@ -282,6 +282,81 @@
         "attention",
         "page"
       ]
+    },
+    {
+      "rule": "service-flapping",
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "memory-pressure",
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "io-pressure",
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "sqlite-health",
+      "components": [
+        "nq"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "service-not-doing-its-job",
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "service-endpoint-unavailable",
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "metric-alert-firing",
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ]
+    },
+    {
+      "rule": "evaluator-input-unavailable",
+      "components": [
+        "estate",
+        "host_posture",
+        "nightshift",
+        "nq"
+      ],
+      "response_classes": [
+        "attention"
+      ]
     }
   ],
   "routes": [
@@ -305,7 +380,15 @@
         "docket-reconciliation-lag",
         "ag-repeated-refusals",
         "build-identity",
-        "remediation-journal-critical"
+        "remediation-journal-critical",
+        "service-flapping",
+        "memory-pressure",
+        "io-pressure",
+        "sqlite-health",
+        "service-not-doing-its-job",
+        "service-endpoint-unavailable",
+        "metric-alert-firing",
+        "evaluator-input-unavailable"
       ],
       "response_classes": [
         "informational",
@@ -338,7 +421,15 @@
         "docket-reconciliation-lag",
         "ag-repeated-refusals",
         "build-identity",
-        "remediation-journal-critical"
+        "remediation-journal-critical",
+        "service-flapping",
+        "memory-pressure",
+        "io-pressure",
+        "sqlite-health",
+        "service-not-doing-its-job",
+        "service-endpoint-unavailable",
+        "metric-alert-firing",
+        "evaluator-input-unavailable"
       ],
       "response_classes": [
         "informational",

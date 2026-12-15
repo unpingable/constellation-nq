@@ -355,28 +355,44 @@ fn disposition_row(
     disposition: NotificationDisposition,
     provenance: &SettlementProvenance,
 ) -> Result<EventRow, StoreError> {
-    let [claim, terminal] = prior else {
-        return Err(StoreError::Invariant(
-            "terminal disposition requires a claim and unknown outcome".into(),
-        ));
+    let (claim, terminal) = match prior {
+        [refusal] if refusal.event_number == 1 && refusal.outcome == "refused" => (None, refusal),
+        [claim, terminal]
+            if claim.event_number == 1
+                && claim.outcome == "claimed"
+                && terminal.event_number == 2
+                && matches!(terminal.outcome.as_str(), "unknown" | "failed") =>
+        {
+            (Some(claim), terminal)
+        }
+        _ => {
+            return Err(StoreError::Invariant(
+                "invalid terminal disposition history".into(),
+            ));
+        }
     };
     require(
-        claim.event_number == 1
-            && claim.outcome == "claimed"
-            && terminal.event_number == 2
-            && terminal.outcome == "unknown"
-            && !marker(&claim.detail, NOTIFICATION_SCHEMA)
-            && !marker(&terminal.detail, NOTIFICATION_SCHEMA)
-            && disposition != NotificationDisposition::NeverDispatched,
-        "disposition requires an ordinary terminal unknown after a claim",
+        prior
+            .iter()
+            .all(|row| !marker(&row.detail, NOTIFICATION_SCHEMA))
+            && match disposition {
+                NotificationDisposition::NeverDispatched => claim.is_none(),
+                NotificationDisposition::VerifiedFailed | NotificationDisposition::Superseded => {
+                    true
+                }
+                _ => terminal.outcome == "unknown",
+            },
+        "disposition conflicts with the retained delivery outcome",
     )?;
-    require_time(at, &claim.occurred_at)?;
+    if let Some(claim) = claim {
+        require_time(at, &claim.occurred_at)?;
+    }
     require_time(at, &terminal.occurred_at)?;
     provenance.validate()?;
     Ok(EventRow {
         key: EventKey::StatusEvents {
             status_event_id: format!("{DISPOSITION_PREFIX}{id}"),
-            code: "notification_unknown_disposition".into(),
+            code: format!("notification_{}_disposition", terminal.outcome),
         },
         event_number: 0,
         occurred_at: at.into(),
@@ -386,7 +402,7 @@ fn disposition_row(
             "notification_id": id,
             "disposition": disposition,
             "intent_digest": source,
-            "claim_digest": claim.digest()?,
+            "claim_digest": claim.map(EventRow::digest).transpose()?,
             "prior_event_digest": terminal.digest()?,
             "provenance": provenance,
         }),
@@ -566,7 +582,8 @@ fn settle_notification<'a>(
     let (created, source_digest) = notification_source(connection, id)?;
     let mut prior = notification_events(connection, id)?;
     if prior.last().is_some_and(|event| {
-        event.outcome == "unknown" && !marker(&event.detail, NOTIFICATION_SCHEMA)
+        matches!(event.outcome.as_str(), "unknown" | "failed" | "refused")
+            && !marker(&event.detail, NOTIFICATION_SCHEMA)
     }) {
         require_time(&request.occurred_at, &created)?;
         let proposed = disposition_row(

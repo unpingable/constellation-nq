@@ -76,8 +76,8 @@ message summary, `[attention] check storage`.
 Page escalation authorization requires an operator-installed, digest-pinned
 [`nq.escalation_policy.v1` document](ESCALATION-POLICY.md). Without a configured
 document, pages retain an `escalation_policy_missing` refusal and notices
-continue through the routes configuration. The 18-anchor
-example is packaged as documentation and is never loaded automatically.
+continue through the routes configuration. The [example policy](ESCALATION-POLICY.md)
+is packaged as documentation and is never loaded automatically.
 `nq --config FILE --json notification policy` shows the installed document and
 digest, or the missing-policy diagnostic, without opening the database or
 resolving credentials.
@@ -239,9 +239,25 @@ aggregate `healthy` false and its exit status nonzero.
 The detail is grouped by route. For each route it gives counts of `pending`
 (retained, never claimed), `claimed_without_outcome` (in flight, or
 interrupted), `refused`, `failed`, `unknown` and `accepted` records, the time
-of the newest acceptance, and the unresolved failures. For definite failures and refusals, NQ
-selects the latest result for the route and, for v2, its `site:component:rule[:target_class]`, including
-v2 local records inside their retained directory-binding wrapper.
+of the newest acceptance, and the unresolved failures.
+
+A definite failure or refusal stays live until a later attempt delivers
+the same intent or the operator settles the failed record with evidence.
+NQ matches retries in delivery event order. The canonical retained intent
+must match apart from the new `stable_event_id`. This preserves the route,
+destination, transition, response class and content, including the local
+directory binding and any v2 action and condition. An accepted notice cannot
+clear a refused Page. Even on the same v2 condition, an accepted resolve
+cannot clear a failed trigger. An exact repeat using the original event ID
+only reads the terminal result.
+
+Repeated definite failures of the same intent count once, with the newest
+unsettled failure shown. Settlement covers only the selected notification
+IDs. If several attempts failed, reconcile each of them or a previous
+failure may still be live. Use `notification inspect` for the full history.
+Installing a policy alone cannot settle an earlier `escalation_policy_missing`
+refusal.
+
 Every overdue intent, stale claim and unsettled `unknown` counts independently.
 A later acceptance cannot settle any of them. A missing or malformed routing key and
 `response_class_not_page` count. The other exceptions are the
@@ -250,14 +266,13 @@ refusals `saved_check_attention_event_not_current` and
 `saved_check_attention_event_time_invalid`. Those two refuse an owner decision
 that was stale or malformed when it reached NQ; they say nothing about whether
 the route can deliver, so they do not degrade it. They stay in the `refused`
-count and in `inspect`. An acceptance on another route or for another
-condition does not resolve a failure. Each listed failure shows its id,
-condition, outcome, time and only the closed fields `reason`, `http_status`
-and `retry_class`. At most ten are listed per route, newest first; the count
-is exact. Administrative dispositions are shown under the route's optional
-`settlements` object and also remain in the `refused` or `unknown` event
-counts. Settlement neither creates an acceptance nor clears an unrelated
-unresolved failure for the same condition.
+count and in `inspect`. Each listed failure shows its id, outcome, time,
+v2 condition (`site:component:rule[:target_class]`) when present and only
+the closed fields `reason`, `http_status` and `retry_class`. At most ten are
+listed per route, newest first. The count is exact. The optional route
+`settlements` object counts administrative dispositions. The original
+`refused`, `failed` or `unknown` event remains counted. Settlement neither
+creates an acceptance nor clears an unrelated failure for the same condition.
 
 An intent awaiting its first event is in flight for up to 120 seconds by
 default. Set top-level `notification_claim_timeout_seconds` to 1–65535
@@ -434,8 +449,8 @@ event silently. The only confirmation is the alert appearing in PagerDuty.
 ### Retry by resubmission
 
 The one-claim, one-terminal custody of each record is unchanged, and NQ never
-retries inside a record. A retry is a new record: submit an intent with a new
-`stable_event_id` and the same condition, or derive one from a retained record:
+retries inside a record. For a matching retry, keep every field except
+`stable_event_id` unchanged. To derive a retry from a retained record, run
 
 ```sh
 nq --config ./nq.toml notification resubmit \
@@ -503,12 +518,12 @@ claim by itself does not establish that a request left the sender.
 
 | CLI disposition | Required retained state | Meaning |
 |---|---|---|
-| `never-dispatched` | Pending, no claim | The retained notification was never sent. |
+| `never-dispatched` | Pending or refused before claim | The retained notification was never sent. |
 | `verified-delivered` | Claim only or terminal unknown | The operator cites affirmative delivery evidence. |
-| `verified-failed` | Claim only or terminal unknown | The operator cites evidence of failure. |
+| `verified-failed` | Claim only, unknown, failed or refused | The operator cites evidence of failure. |
 | `ambiguous-dispatch` | Claim only or terminal unknown | Evidence shows dispatch, with an uncertain result. |
 | `indeterminate-evidence-absent` | Claim only or terminal unknown | The operator cites the exhausted evidence search. |
-| `superseded` | Pending, claim only or terminal unknown | The operator cites why the notification is obsolete. |
+| `superseded` | Pending, claim only, unknown, failed or refused | The operator cites why the notification is obsolete. |
 
 ```sh
 nq --config "$SOURCE_CONFIG" admin settle-notification \
@@ -538,15 +553,21 @@ finding. The dispatcher-observed `accepted` count remains independent.
 Settlement performs no delivery, and the settled intent is ineligible for
 resubmission.
 
-For an ordinary terminal `unknown` such as a timeout, use the same
-command with the disposition supported by the evidence. Supply the operator,
+For a terminal `refused`, `failed` or `unknown` outcome, use the same
+command with a disposition supported by the evidence. Supply the operator,
 time, reason and a nonblank evidence reference even if the search was
-exhausted. `never-dispatched` is unavailable once a claim exists.
-The original two delivery events remain byte-for-byte unchanged.
+exhausted. After confirming a Page was refused before dispatch, for example,
+use `never-dispatched` with a reference to the retained refusal and
+reconciliation record.
+A claim rules out `never-dispatched`. A definite refusal or failure rules
+out `verified-delivered` and uncertainty dispositions. Accepted records
+cannot be settled.
+
+The original delivery events remain byte-for-byte unchanged.
 In the same guarded transaction, NQ appends two non-run `notification/outbox`
 status events. The first binds the disposition and provenance to digests of
-the intent, claim and unknown outcome. The second carries only a digest
-of the disposition so the current status view excludes operator free text.
+the intent, any claim and the terminal outcome. The second carries only a
+digest of the disposition so the current status view excludes operator free text.
 Keep the receipt with the cited evidence. Neither status event establishes
 provider acceptance or human receipt.
 
@@ -554,6 +575,6 @@ A validated settlement releases that occurrence's retention hold and
 rollover refusal. Pending, claimed-only and terminal unknown occurrences
 without a settlement still block rollover. Use the disposition-aware binary
 for inspection, retention, backup, archive verification and rollover.
-Store validation rules advance to `rules.6` within schema 15. Budget a full
+Store validation rules advance to `rules.7` within schema 15. Budget a full
 validation on first open with an older watermark. Older binaries lack
 these disposition semantics. Preserve a verified pre-change backup.

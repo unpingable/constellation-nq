@@ -109,9 +109,12 @@ the same alert and does not open another.
 ## 5. When a delivery fails
 
 `nq status export` shows `notification`/`outbox` as
-`delivery_failure_unresolved` when, on some route, the newest terminal outcome
-for a condition is a failure. Refusals count, so a missing or malformed key
-shows here. The exceptions are the deliberate
+`delivery_failure_unresolved` while a definite failure or refusal remains
+unresolved. A successful resubmission clears the matching intent. A new
+trigger or resolve for the same condition cannot clear a different intent.
+Reconcile obsolete attempts by ID with
+[evidence-backed settlement](NOTIFICATIONS.md#settle-stranded-notification-custody-before-rollover).
+A missing or malformed key counts. The exceptions are the deliberate
 `network_dispatch_not_explicitly_enabled` and the saved-check input refusals.
 Overdue unclaimed work (`intent_unclaimed`, default 120 seconds), claims
 without an outcome after 120 seconds (`claim_stale`) and unsettled unknowns

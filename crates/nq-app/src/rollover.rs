@@ -1111,6 +1111,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settlement_of_a_definite_failure_requires_consistent_evidence() {
+        let (root, mut store) = store();
+        notification(&mut store, "failure");
+        for (event_number, outcome) in [(1, "claimed"), (2, "failed")] {
+            store
+                .append_notification_delivery_event(&NotificationDeliveryEventInput {
+                    notification_id: "failure".into(),
+                    event_number,
+                    occurred_at: "2026-09-14T11:01:00Z".into(),
+                    outcome: outcome.into(),
+                    detail: document(json!({"transport":"fixture"})),
+                })
+                .unwrap();
+        }
+        drop(store);
+        let mut args = [
+            "settle-notification",
+            "--notification-id",
+            "failure",
+            "--disposition",
+            "verified-delivered",
+        ];
+        assert!(
+            settle_fixture(root.path(), &args, "invalid.json", "reviewed", false)
+                .await
+                .is_err()
+        );
+        args[4] = "verified-failed";
+        let applied = settle_fixture(root.path(), &args, "failed.json", "reviewed", false)
+            .await
+            .unwrap();
+        let replay = settle_fixture(root.path(), &args, "replay.json", "reviewed", false)
+            .await
+            .unwrap();
+        assert_eq!(replay["already_settled"], applied["rows_appended"]);
+        let store = Store::open(root.path().join("nq.db")).unwrap();
+        store.validate().unwrap();
+        let report = inspect_store(&store, parse_time(AT, "at").unwrap(), AT.into()).unwrap();
+        assert_eq!(report.notifications[0].delivery_state, "failed");
+        assert_eq!(
+            report.notifications[0].settlement,
+            Some(nq_store::NotificationDisposition::VerifiedFailed)
+        );
+        let summary = store
+            .notification_delivery_summary(parse_time(AT, "at").unwrap())
+            .unwrap();
+        let route = &summary.routes["route-fixture"];
+        assert_eq!((route.failed, route.accepted), (1, 0));
+        assert!(route.unresolved.is_empty());
+    }
+
+    #[tokio::test]
     async fn settlement_claimed_notifications_are_distinct_from_observed_outcomes() {
         let (root, mut store) = store();
         let cases = [

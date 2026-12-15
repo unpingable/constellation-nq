@@ -504,7 +504,8 @@ Notice delivery and observation remain available. An invalid pin fails
 notification admission. Historical inspection requires no current grant.
 
 [Policy checks](../crates/nq-app/tests/escalation_policy.rs) exercise the
-Monitor page vector against the example PagerDuty route.
+Monitor page vector and full v9 registry against the example PagerDuty
+and local notice routes.
 [Condition delivery](../crates/nq-app/tests/condition_page_delivery.rs) and
 [transport tests](../crates/nq-app/src/notification.rs) check refusal before
 effects and the network gate. A new producer tuple outside the example, or
@@ -531,14 +532,27 @@ run both binaries and fail if any version, export, query or full doctor
 reports healthy delivery for any of these three cases. None of these checks
 establish provider or human receipt.
 
-## Disposition of a terminal unknown
+## Unresolved delivery failures
 
-Store rules.6 supersede the surveyed rules.5 for this boundary. Schema 15
-still prohibits another delivery event after an unknown. The stopped-store
+Each distinct [delivery failure](NOTIFICATIONS.md#failure-visibility-in-status-export)
+must remain counted on every configured status surface. A successful
+retry matches the canonical intent except for its new event ID. The local directory binding, transition,
+class, and any v2 action and condition remain part of the identity.
+Administrative closure applies only to the exact IDs supported by evidence.
+[CLI tests](../crates/nq-app/tests/condition_page_delivery.rs) exercise
+missing-policy refusals, unrelated acceptances, doctor exit status,
+partial settlement and matching retries. [Transport tests](../crates/nq-app/src/notification.rs)
+also check a failed resolve followed by an accepted trigger. A healthy
+outbox while any such failure remains live falsifies this property.
+
+## Disposition of a terminal unknown, failure or refusal
+
+Store rules.7 extend rules.6 to definite failures and refusals. Schema 15
+prohibits another delivery event after a terminal outcome. The stopped-store
 settlement command appends a non-run status pair under the existing
 ownership, capacity, transaction and receipt guards. Ordinary status writes
 cannot use the reserved IDs. Validation reopens both canonical rows and
-checks the original claim, outcome, intent, disposition, timestamp and
+checks the original claim when present, outcome, intent, disposition, timestamp and
 evidence provenance. An unmatched pair, changed source, conflicting replay,
 or blank evidence must fail closed. Neither a disposition nor a later
 acceptance changes the original outcome.

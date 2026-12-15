@@ -1,0 +1,159 @@
+{
+  "anchors": [
+    {
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "host-posture-unknown"
+    },
+    {
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "host-disk"
+    },
+    {
+      "components": [
+        "nq"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "nq-no-fresh-acquisition"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "service-down"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "service-flapping"
+    },
+    {
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "memory-pressure"
+    },
+    {
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "io-pressure"
+    },
+    {
+      "components": [
+        "nightshift"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "nightshift-recurrence-missing"
+    },
+    {
+      "components": [
+        "nq"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "sqlite-health"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "service-not-doing-its-job"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "remediation-journal-critical"
+    },
+    {
+      "components": [
+        "service"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "service-endpoint-unavailable"
+    },
+    {
+      "components": [
+        "host_posture"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "metric-alert-firing"
+    },
+    {
+      "components": [
+        "estate",
+        "host_posture",
+        "nightshift",
+        "nq"
+      ],
+      "response_classes": [
+        "attention"
+      ],
+      "rule": "evaluator-input-unavailable"
+    },
+    {
+      "components": [
+        "docket"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "docket-unsettled"
+    },
+    {
+      "components": [
+        "ag"
+      ],
+      "response_classes": [
+        "attention",
+        "page"
+      ],
+      "rule": "ag-executor-unavailable"
+    }
+  ],
+  "schema": "nq.escalation_registry.v1"
+}

@@ -6425,7 +6425,7 @@ pub struct NotificationRouteDeliverySummary {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settlements: BTreeMap<NotificationDisposition, u64>,
     pub newest_accepted_at: Option<String>,
-    /// Every overdue intent and unsettled unknown, plus for each condition
+    /// Every overdue intent and unsettled unknown, plus for each intent
     /// whose newest terminal outcome is a failure, that failure, oldest
     /// first. A refusal counts, except the deliberate network-disabled
     /// refusal and the saved-check input refusals.
@@ -6445,7 +6445,7 @@ impl NotificationRouteDeliverySummary {
     }
 }
 
-/// The newest failed, uncertain or refused outcome of one condition.
+/// An unresolved delivery outcome.
 #[derive(Clone, Debug, Serialize)]
 pub struct NotificationDeliveryFailure {
     pub notification_id: String,
@@ -8989,7 +8989,7 @@ impl Store {
     /// Returns a store error for invalid retained custody or a failed read.
     #[allow(
         clippy::too_many_lines,
-        reason = "Counts, newest-per-condition and stale-claim folding share one read"
+        reason = "Counts, matching retries and stale-claim folding share one read"
     )]
     pub fn notification_delivery_summary_at(
         &self,
@@ -9049,6 +9049,10 @@ impl Store {
             };
             *slot += count;
         }
+        // Monitor notice retries and PagerDuty resubmissions replace only
+        // stable_event_id. Keep the rest of the canonical intent, including
+        // transition, class, v2 action/condition and local directory binding.
+        // Fold in ledger order, independent of changes to the wall clock.
         let mut statement = self.connection.prepare(
             "WITH submitted_intents AS ( \
                 SELECT *, CASE WHEN json_extract(CAST(intent_json AS TEXT), '$.schema') = 'nq.local-inbox-delivery-intent/v1' \
@@ -9056,14 +9060,15 @@ impl Store {
                 FROM notification_delivery_intents) \
              SELECT i.route_reference, i.notification_id, COALESCE(e.outcome, 'pending'), COALESCE(e.occurred_at, i.created_at), COALESCE(e.detail_json, CAST('{}' AS BLOB)), \
                 CASE WHEN json_extract(i.submitted, '$.schema') = 'nq.notification_delivery_intent.v2' \
-                  THEN json_extract(i.submitted, '$.condition.site') || ':' || json_extract(i.submitted, '$.condition.component') || ':' || json_extract(i.submitted, '$.condition.rule') || COALESCE(':' || json_extract(i.submitted, '$.condition.target_class'), '') END \
+                  THEN json_extract(i.submitted, '$.condition.site') || ':' || json_extract(i.submitted, '$.condition.component') || ':' || json_extract(i.submitted, '$.condition.rule') || COALESCE(':' || json_extract(i.submitted, '$.condition.target_class'), '') END, \
+                json_remove(CAST(i.intent_json AS TEXT), '$.stable_event_id', '$.intent.stable_event_id') \
              FROM submitted_intents AS i LEFT JOIN notification_delivery_events AS e ON i.notification_id = e.notification_id \
              WHERE COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.schema'), '') <> 'nq.notification_settlement.v1' \
                AND NOT EXISTS (SELECT 1 FROM status_events s WHERE s.status_event_id = 'nq.notification_disposition.v1:' || i.notification_id) \
                AND (e.outcome IS NULL OR e.outcome IN ('failed', 'unknown', 'accepted') \
                 OR (e.outcome = 'refused' AND COALESCE(json_extract(CAST(e.detail_json AS TEXT), '$.reason'), '') NOT IN ('network_dispatch_not_explicitly_enabled', 'saved_check_attention_event_not_current', 'saved_check_attention_event_time_invalid')) \
                 OR (e.outcome = 'claimed' AND NOT EXISTS (SELECT 1 FROM notification_delivery_events AS t WHERE t.notification_id = e.notification_id AND t.event_number > e.event_number))) \
-             ORDER BY e.occurred_at, e.rowid",
+             ORDER BY e.rowid",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -9075,12 +9080,12 @@ impl Store {
                     detail_json: row.get(4)?,
                     condition: row.get(5)?,
                 },
+                sha256_digest(row.get::<_, String>(6)?.as_bytes()),
             ))
         })?;
-        let mut newest: BTreeMap<(String, Option<String>), NotificationDeliveryFailure> =
-            BTreeMap::new();
+        let mut failures = BTreeMap::new();
         for row in rows {
-            let (route, mut event) = row?;
+            let (route, mut event, intent) = row?;
             if matches!(event.outcome.as_str(), "pending" | "claimed") {
                 let pending = event.outcome == "pending";
                 let cutoff = if pending {
@@ -9122,19 +9127,19 @@ impl Store {
                     .routes
                     .entry(route.clone())
                     .or_default()
-                    .newest_accepted_at = Some(event.occurred_at.clone());
+                    .newest_accepted_at = Some(event.occurred_at);
+                failures.remove(&(route, intent));
+            } else {
+                failures.insert((route, intent), event);
             }
-            newest.insert((route, event.condition.clone()), event);
         }
-        for ((route, _), event) in newest {
-            if event.outcome != "accepted" {
-                summary
-                    .routes
-                    .entry(route)
-                    .or_default()
-                    .unresolved
-                    .push(event);
-            }
+        for ((route, _), event) in failures {
+            summary
+                .routes
+                .entry(route)
+                .or_default()
+                .unresolved
+                .push(event);
         }
         for counts in summary.routes.values_mut() {
             counts

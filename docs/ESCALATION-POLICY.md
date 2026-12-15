@@ -59,13 +59,44 @@ configuration is authoritative for permitted identities and classes; there is
 no compiled identity ceiling or fallback. Compiled code enforces schema,
 bounds, protocol invariants and authorization checks.
 
-The package ships an example with 18 anchors only as
+The package ships a 26-anchor example at
 `/usr/share/doc/nq-ng/examples/escalation-policy.example.json` (source:
 `examples/escalation-policy.example.json`). It is never loaded automatically.
 The example declares production routes `operations`, `operations-discord` and
 `pagerduty-ops`; review its grants and adapt route references, handler bounds
 and route membership to the selected instance before installing it. It grants
-`remediation-journal-critical` for the `service` component.
+`remediation-journal-critical` for the `service` component. It retains
+the historical example grants and adds Monitor v9's missing attention-only
+anchors. Check the selected instance against the full producer registry.
+
+### Local notice inbox
+
+For an instance with only the legacy `site-notice-inbox` route, the
+[source example](../examples/escalation-policy.local-inbox.json) declares
+one `local_file` handler, attention and Page classes, and the exact Monitor
+v9 anchor set. Its route names the seven Page anchors. V1 copies carry no
+condition, so the route and class grant applies to **all** v1 Pages on
+that route. Only v2 can enforce an individual anchor. A local file establishes
+neither external delivery nor human receipt.
+
+For a direct NQ configuration, pin the reviewed file as described below
+and define the matching route using the existing inbox directory.
+
+```toml
+[[notification_routes]]
+reference = "site-notice-inbox"
+transport = "local_file"
+local_inbox_directory = "/var/lib/constellation-attention/inbox"
+```
+
+When Cartography renders both NQ instances, select the reviewed controller
+file with `source` and its exact `sha256` in each of the
+`[escalation_policy.main]` and `[escalation_policy.ops]` tables of `site.toml`.
+Share a file only when both instances have the same route set and grants.
+A separate Page route requires its own entry. With this single route, use
+`--route site-notice-inbox` in the registry check below.
+
+### Install and verify
 
 Install the reviewed regular JSON file beside the operator-owned routes
 configuration, readable by the NQ account and writable only by the operator:
@@ -173,10 +204,10 @@ effective `notification policy` digest. The estate pin is not enforced by NQ:
 NQ checks only its own configuration's pin and does not fetch or mutate the
 estate registry.
 
-Attention's current `NQ_V2_RULES`/`NQ_V2_COMPONENTS` mirror is not an independent
-authority. Before deployment its page-capable rule/component/class tuples and
-selected routes must be checked against the same installed document, using the
-effective policy export. `notification policy --check-registry FILE` validates
+Run `constellation-attention escalation-registry > registry.json` with the
+selected evaluator. Check every exported rule/component/class tuple and
+the selected Page route against the installed document.
+`notification policy --check-registry FILE` validates
 a bounded `nq.escalation_registry.v1` JSON export with `anchors` in the same
 shape as this document. Every exported tuple must be permitted by the policy.
 Each page tuple must also have at least one configured handler carrying its anchor and page

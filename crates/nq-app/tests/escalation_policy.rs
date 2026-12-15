@@ -26,6 +26,19 @@ fn success(output: &Output) -> Value {
 }
 
 fn config(root: &Path, pin: Option<&str>) -> String {
+    let mut text = base_config(root, pin);
+    text.push_str(
+        r#"[[notification_routes]]
+reference = "pagerduty-ops"
+transport = "pagerduty"
+routing_key_env = "NQ_FIXTURE_ROUTING_KEY"
+max_response_bytes = 4096
+"#,
+    );
+    text
+}
+
+fn base_config(root: &Path, pin: Option<&str>) -> String {
     let binding = pin.map_or_else(String::new, |digest| {
         format!(
             r#"
@@ -43,11 +56,6 @@ socket_path = "{0}/absent.sock"
 admissions_dir = "{0}/absent-admissions"
 helper_runtime_dir = "{0}/absent-helpers"
 {binding}
-[[notification_routes]]
-reference = "pagerduty-ops"
-transport = "pagerduty"
-routing_key_env = "NQ_FIXTURE_ROUTING_KEY"
-max_response_bytes = 4096
 "#,
         root.display()
     )
@@ -338,17 +346,48 @@ fn shipped_policy_covers_monitor_pages_on_pagerduty() {
         config(root.path(), Some(sha256_bytes(&bytes).as_str())),
     )
     .unwrap();
-    let mirror = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/notifications/nq-page-anchors.json");
-    success(&run(
-        &active,
-        &[
-            "notification",
-            "policy",
-            "--check-registry",
-            mirror.to_str().unwrap(),
-            "--route",
-            "pagerduty-ops",
-        ],
+    check_monitor_registry(&active, "pagerduty-ops");
+}
+
+#[test]
+fn local_policy_covers_monitor_pages_on_notice_route() {
+    let root = tempfile::tempdir().unwrap();
+    let active = root.path().join("nq.toml");
+    let bytes = include_bytes!("../../../examples/escalation-policy.local-inbox.json");
+    fs::write(root.path().join("policy.json"), bytes).unwrap();
+    let mut text = base_config(root.path(), Some(sha256_bytes(bytes).as_str()));
+    text.push_str(&format!(
+        r#"[[notification_routes]]
+reference = "site-notice-inbox"
+transport = "local_file"
+local_inbox_directory = "{}/inbox"
+"#,
+        root.path().display()
     ));
+    fs::write(&active, text).unwrap();
+    check_monitor_registry(&active, "site-notice-inbox");
+}
+
+fn check_monitor_registry(active: &Path, route: &str) {
+    // Monitor fbd957bb1f28f3404745acaa21e227415191384a, constellation-attention
+    // escalation-registry (v9), alongside its page-only conformance vector.
+    for fixture in [
+        "nq-page-anchors.json",
+        "monitor-escalation-registry-v9.json",
+    ] {
+        let mirror = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/notifications")
+            .join(fixture);
+        success(&run(
+            active,
+            &[
+                "notification",
+                "policy",
+                "--check-registry",
+                mirror.to_str().unwrap(),
+                "--route",
+                route,
+            ],
+        ));
+    }
 }
